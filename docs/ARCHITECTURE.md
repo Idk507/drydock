@@ -1,0 +1,151 @@
+# Architecture
+
+## 1. Layers
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│ Interfaces:  CLI (Typer) · GitHub webhook/App · MCP server · /ship   │
+├──────────────────────────────────────────────────────────────────────┤
+│ Pipelines:   FixIssue · ReviewPR · StewardPR · Approve              │
+├──────────────────────────────────────────────────────────────────────┤
+│ Orchestrator: run state machine · blackboard · budgets · fan-out/in  │
+├──────────────────────────────────────────────────────────────────────┤
+│ Harness core: Agent loop · Tool registry · Hooks · Skills · Plugins  │
+├──────────────────────────────────────────────────────────────────────┤
+│ Adapters:    LLMClient (Anthropic | Nebius) · GitHub · MCP client    │
+├──────────────────────────────────────────────────────────────────────┤
+│ Sandbox:     SandboxProvider → Docker | OpenShell | MXC | LocalUnsafe│
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+## 2. Package layout (target)
+
+```
+src/drydock/
+  config.py              # pydantic-settings, .env loading
+  cli.py                 # Typer entrypoint: fix / review / steward / approve / mcp-serve / eval
+  llm/
+    client.py            # LLMClient protocol + factory
+    anthropic_client.py
+    openai_compat.py     # Nebius AI Studio and any OpenAI-compatible endpoint
+    pricing.py           # cost ledger
+  core/
+    messages.py          # Message, ToolCall, ToolResult, AgentResult (pydantic)
+    tools.py             # @tool decorator, JSON-schema generation, ToolRegistry
+    agent.py             # Agent loop (think → tool → observe), budgets, stop conditions
+    subagent.py          # spawn(child_spec, task) -> AgentResult, isolated context
+    fanout.py            # fan_out(specs, tasks, max_parallel) + reducers
+    blackboard.py        # shared run state (typed), persisted to runs/<id>/state.json
+    trace.py             # JSONL tracer, replay
+    hooks.py             # HookBus + events + config loader
+    skills.py            # SKILL.md discovery + progressive loading
+    plugins.py           # plugin manifest + loader (entry points / folders)
+  sandbox/
+    policy.py            # SandboxPolicy (unified, deny-by-default)
+    base.py              # SandboxProvider / Sandbox protocols
+    docker_provider.py
+    openshell_provider.py
+    mxc_provider.py
+    local_unsafe.py      # tests only
+  tools/                 # tools agents can call (all routed through a Sandbox)
+    fs.py  search.py  shell.py  git.py  tests.py  github.py
+  agents/                # agent specs: system prompt + tools + output schema
+    triage.py explorer.py localizer.py reproducer.py fixer.py verifier.py
+    reviewer.py review_checker.py pr_author.py steward.py approvals.py
+  pipelines/
+    fix_issue.py  review_pr.py  steward_pr.py  approve_pr.py
+  integrations/
+    github_api.py  webhook_server.py  mcp_client.py  mcp_server.py
+  eval/
+    swebench_lite.py  seeded_bugs.py  report.py
+.drydock/                # per-target-repo config, like .claude/
+  settings.yaml  hooks.yaml  approvals.yml  skills/  agents/
+```
+
+## 3. Run state machine (FixIssue pipeline)
+
+```
+INTAKE → TRIAGED → EXPLORED → LOCALIZED → REPRODUCED → FIXING → VERIFIED → REVIEWED → PR_OPENED
+                                   │            │           │          │
+                                   └──── NEEDS_INFO ◀───────┘          └── NO_VALID_FIX
+```
+
+- Every transition is written to `runs/<run_id>/state.json` so a run can **resume** after a crash.
+- Each state has a budget (turns, tokens, $). Exceeding it moves to a terminal failure state with a report.
+
+## 4. Fan-out / fan-in patterns
+
+| Stage | Fan-out | Fan-in (reducer) |
+|---|---|---|
+| Explore | N explorers, each with a different *strategy* (stack-trace grep, symbol search, test-file mapping, git-blame on recent changes) | Localizer agent ranks candidate locations with evidence |
+| Fix | K fixers, each in its **own sandbox**, with different hints (minimal patch / root-cause refactor / alternative location) | Verifier: deterministic test results first, then LLM tie-break on diff quality |
+| Review | 4 reviewers: correctness, security, tests/edge-cases, maintainability | Adversarial checker tries to *disprove* each finding; only surviving findings are posted |
+
+`fanout.py` contract:
+
+```python
+async def fan_out(spec: AgentSpec, tasks: list[Task], *, max_parallel: int, reducer: Reducer[T]) -> T
+```
+
+Cancelation: when a fixer produces a verified patch and `first_valid_wins=True`, the other tasks are cancelled.
+
+## 5. Hooks
+
+Configured in `.drydock/hooks.yaml`:
+
+```yaml
+PreToolUse:
+  - match: { tool: "shell.run" }
+    run: "drydock.hooks.builtin:block_dangerous_commands"   # can return {decision: block, reason}
+PostToolUse:
+  - match: { tool: "fs.write" }
+    run: "drydock.hooks.builtin:ruff_format_changed_file"
+SubagentStop:
+  - run: "drydock.hooks.builtin:record_cost"
+SessionEnd:
+  - run: "drydock.hooks.builtin:write_html_report"
+```
+
+Hook result: `allow | block(reason) | modify(new_input)`. Hooks run **outside** the agent's context and output.
+
+## 6. Skills (progressive disclosure)
+
+```
+.drydock/skills/python-pytest-repro/SKILL.md
+---
+name: python-pytest-repro
+description: How to write a minimal failing pytest that reproduces a reported bug.
+---
+<body: steps, templates, pitfalls>
+```
+
+At agent start only `name + description` of every skill goes into the system prompt. The agent calls
+`skills.load(name)` to pull the body (and optional `scripts/`, `templates/`) when it decides it needs it.
+
+## 7. MCP
+
+- **Client**: agents can use tools from any MCP server listed in `.drydock/settings.yaml` (e.g. GitHub MCP server).
+  MCP tools are wrapped into the ToolRegistry, and they still pass through hooks.
+- **Server**: `drydock mcp-serve` exposes `fix_issue`, `review_diff`, `run_in_sandbox` so **Claude Code itself** can call Drydock.
+
+## 8. Plugins
+
+```
+drydock-plugin-js/
+  plugin.yaml        # name, version, provides: [agents, skills, hooks, mcp]
+  skills/jest-repro/SKILL.md
+  agents/js_fixer.yaml
+  hooks.yaml
+```
+
+Loaded from `.drydock/plugins/` or installed Python packages exposing entry point group `drydock.plugins`.
+
+## 9. Claude Ship parity map
+
+| Claude Ship | Drydock |
+|---|---|
+| Code Review (multi-angle, adversarial verification, severity-ranked inline comments, Quick/Standard/Deep) | `ReviewPR` pipeline, `--depth quick|standard|deep` |
+| PR Steward (fix CI failures, conflicts, review comments; comment what changed + how to undo; `@claude stop`; never approves/merges) | `StewardPR` pipeline, `@drydock` / `@drydock stop` |
+| Claude Approvals (policy file in repo, observe mode first, classifiers) | `.drydock/approvals.yml`, `observe: true` default |
+| `/ship` command | `drydock ship` (local branch → PR → review → steward loop) |
+| *(not in Ship)* issue → repro → fix | `FixIssue` pipeline, Drydock's core addition |

@@ -1,0 +1,79 @@
+# Roadmap: phases → sessions → files
+
+Rule: **one file per step, one session ≈ 2–4 files**. Each session ends with green tests and a Progress-log entry.
+"✅ Done when" is the acceptance check for that phase.
+
+---
+
+## Phase 0: Plan & scaffold *(this phase)*
+**Session 0.1**: `README.md`, `CLAUDE.md`, `docs/*` (these files)
+**Session 0.2**: `pyproject.toml` → `.gitignore` → `.env.example` → `src/drydock/__init__.py` → `tests/test_smoke.py`
+**Session 0.3**: `.github/workflows/ci.yml` (ruff + pytest on `windows-latest` and `ubuntu-latest`)
+✅ Done when: `uv run pytest` is green locally and in CI; repo is public on GitHub with the README.
+
+## Phase 1: Harness core (single agent)
+**1.1** `config.py` → `core/messages.py` → tests
+**1.2** `llm/client.py` → `llm/anthropic_client.py` → `llm/openai_compat.py` (Nebius) → `llm/pricing.py`
+**1.3** `core/tools.py` (decorator + JSON schema + registry) → `tools/fs.py` → `tools/search.py`
+**1.4** `core/agent.py` (loop, budgets, stop conditions) → `core/trace.py`
+**1.5** `sandbox/local_unsafe.py` (temporary) → `cli.py` with `drydock ask --repo PATH "question"`
+✅ Done when: one agent can answer "where is X implemented?" on a local repo, with a JSONL trace and cost printed.
+
+## Phase 2: Sandbox layer
+**2.1** `sandbox/policy.py` → `sandbox/base.py` → `sandbox/docker_provider.py` → `tests/sandbox/test_conformance.py`
+**2.2** `sandbox/openshell_provider.py` (WSL2) + conformance run
+**2.3** `sandbox/mxc_provider.py` (native Windows) + conformance run + `drydock sandbox learn`
+**2.4** `tools/shell.py`, `tools/tests.py`, `tools/git.py` (all sandbox-routed); remove LocalUnsafe from default path
+✅ Done when: the conformance suite passes on Docker and at least one of OpenShell/MXC; agent can run `pytest` in a sandbox.
+
+## Phase 3: Multi-agent orchestration
+**3.1** `core/subagent.py` → `core/blackboard.py`
+**3.2** `core/fanout.py` (TaskGroup, max_parallel, cancellation, reducers) + tests with fake agents
+**3.3** `agents/triage.py` → `agents/explorer.py` → `agents/localizer.py`
+**3.4** `agents/reproducer.py` + `pipelines/fix_issue.py` (up to REPRODUCED) + state machine + resume
+✅ Done when: given a local repo + issue text, Drydock produces a failing repro test with 4 explorers running in parallel.
+
+## Phase 4: Fix & verify
+**4.1** `agents/fixer.py` (+ hint variants) → sandbox `snapshot()` fork per fixer
+**4.2** `agents/verifier.py` (deterministic scoring + tie-break) → finish `fix_issue.py` to VERIFIED
+**4.3** `eval/seeded_bugs.py`: 10 small repos with injected bugs → first resolve-rate number
+✅ Done when: `drydock fix --local ./repo --issue-file bug.md` outputs a verified diff on ≥6/10 seeded bugs.
+
+## Phase 5: Hooks, skills, plugins
+**5.1** `core/hooks.py` + builtin hooks (dangerous-command blocker, secret redactor, cost recorder)
+**5.2** `core/skills.py` + 3 starter skills (`python-pytest-repro`, `minimal-diff`, `read-stack-trace`)
+**5.3** `core/plugins.py` + example `plugins/drydock-plugin-js` (jest repro skill + JS fixer spec)
+✅ Done when: a hook can block `rm -rf /`; a skill is loaded on demand (visible in trace); the JS plugin fixes a seeded JS bug.
+
+## Phase 6: GitHub + MCP
+**6.1** `integrations/github_api.py` → `tools/github.py` (get issue, create branch, push, open draft PR)
+**6.2** `agents/pr_author.py` → finish `fix_issue.py` to PR_OPENED
+**6.3** `integrations/mcp_client.py` (wrap MCP tools into registry, hooks still apply)
+**6.4** `integrations/mcp_server.py`: `drydock mcp-serve` so Claude Code can call `fix_issue`
+✅ Done when: `drydock fix --repo owner/name --issue N` opens a real draft PR on your own test repo; Claude Code can invoke Drydock over MCP.
+
+## Phase 7: Review agents (Code Review parity)
+**7.1** `agents/reviewer.py` (4 angles) → `agents/review_checker.py` (adversarial)
+**7.2** `pipelines/review_pr.py` with `--depth quick|standard|deep`, severity-ranked inline comments
+**7.3** labeled review set (20 diffs with known bugs) → precision/recall numbers
+✅ Done when: review runs on any PR URL and posts only CONFIRMED findings; you have a precision number.
+
+## Phase 8: Steward, Approvals, `ship`
+**8.1** `integrations/webhook_server.py` (FastAPI; check_run, issue_comment, pull_request events) + GitHub App setup doc
+**8.2** `agents/steward.py` + `pipelines/steward_pr.py` (CI failure → fix → push → "what changed / how to undo"; `@drydock stop`)
+**8.3** `agents/approvals.py` + `.drydock/approvals.yml` schema + observe mode → GitHub check run
+**8.4** `drydock ship` command (local branch → push → PR → review → steward loop)
+✅ Done when: break CI on a test PR → Steward fixes it unattended; Approvals check shows the policy decision in observe mode.
+
+## Phase 9: Evaluation, observability, polish
+**9.1** `eval/swebench_lite.py`: 50-task subset runner (Docker backend), results CSV
+**9.2** `eval/report.py`: HTML report (resolve rate, $/task, time/task, per-stage failure funnel, fan-out ablation K=1 vs K=3)
+**9.3** README numbers, architecture diagram image, 3-minute demo video, blog post
+✅ Done when: README shows real metrics and the ablation chart; demo video linked.
+
+---
+
+## Progress log
+| Date | Session | Files | Notes |
+|---|---|---|---|
+| 2026-11-29 | 0.1 | README, CLAUDE.md, docs/* | Plan drafted |
