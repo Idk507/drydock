@@ -77,3 +77,4 @@ Rule: **one file per step, one session ≈ 2–4 files**. Each session ends with
 | Date | Session | Files | Notes |
 |---|---|---|---|
 | 2026-11-29 | 0.1 | README, CLAUDE.md, docs/* | Plan drafted |
+| 2026-11-30 | 0.2 | pyproject.toml, uv.lock, .gitignore, .env.example, src/drydock/__init__.py, tests/test_smoke.py | 2 tests, ruff and `mypy --strict` green on Windows, Python 3.12.12 (CI is 0.3). Ruff skips `*.md`. `drydock` command fails until `cli.py` (1.5). 1.1: set `env_ignore_empty=True`. `mcp` locked at 2.3.0: check SDK docs before 6.3. |

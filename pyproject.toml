@@ -1,0 +1,73 @@
+[project]
+name = "drydock"
+version = "0.1.0"
+description = "Multi-agent harness: issue in, verified pull request out."
+readme = "README.md"
+# CLAUDE.md pins Python 3.12. The upper bound stops uv from picking 3.13.
+requires-python = ">=3.12,<3.13"
+# Lower bounds only where we rely on them; exact versions live in uv.lock.
+dependencies = [
+    "anthropic",
+    "httpx",
+    "mcp",
+    "openai",
+    "pydantic>=2",
+    "pydantic-settings",
+    "rich",
+    "structlog",
+    "typer",
+]
+
+[project.scripts]
+# drydock.cli arrives in Session 1.5; until then this command fails at runtime.
+drydock = "drydock.cli:app"
+
+# Dev tools: installed by `uv sync`, not shipped with the package.
+[dependency-groups]
+dev = [
+    "mypy",
+    "pytest",
+    "pytest-asyncio",
+    "ruff",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.32,<0.12"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+# Snippets in the docs are hand-aligned sketches; don't let ruff rewrite them.
+extend-exclude = ["*.md"]
+
+[tool.ruff.lint]
+select = [
+    "E",     # pycodestyle errors
+    "W",     # pycodestyle warnings
+    "F",     # pyflakes
+    "I",     # import sorting
+    "UP",    # modern Python syntax
+    "B",     # likely bugs
+    "SIM",   # simplifications
+    "ASYNC", # blocking calls inside async code
+    "PTH",   # use pathlib instead of os.path
+    "RUF",   # ruff-specific rules
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# importlib mode lets mirrored test folders reuse file names.
+addopts = ["--import-mode=importlib", "--strict-markers", "--strict-config"]
+# `async def` tests run without a per-test marker.
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+# Shared settings only. Strictness is passed on the command line:
+#   uv run mypy --strict src/drydock/core src/drydock/sandbox
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "src"
+plugins = ["pydantic.mypy"]
+warn_unused_configs = true
