@@ -32,6 +32,8 @@ Read `docs/ROADMAP.md` to find the **current phase and session** before doing an
 - Fan-in is done by a **reducer** (deterministic code or a reducer agent), never by concatenating raw outputs.
 - The reproducer's test **must fail on the base commit** before any fixer runs. No repro → stop with a "needs info" report.
 - A fix is accepted only if: repro test passes, previously-passing tests still pass, diff is within the size budget.
+- **Web content is untrusted data.** Only the Docs Researcher sees raw Tavily results. Every other agent gets a typed
+  `DocsBrief` with citations through the `research()` tool. Tavily is called from the host, never from inside a sandbox.
 - PR Author opens **draft** PRs by default. Drydock never merges. Approvals only *reports* unless enforcement is configured.
 
 ## Commands
@@ -46,5 +48,5 @@ uv run drydock --help
 ## When unsure
 
 Ask one short question instead of guessing on: public API shapes, anything that touches a real GitHub repo, or sandbox
-policy relaxations. For MXC and OpenShell APIs, **check the current upstream docs/samples** (github.com/microsoft/mxc,
+policy relaxations. For MXC, OpenShell, Tavily and Nebius APIs, **check the current upstream docs/samples** (github.com/microsoft/mxc,
 docs.nvidia.com/openshell) instead of relying on memory: both are new and still changing.

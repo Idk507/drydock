@@ -32,6 +32,7 @@ network:
   mode: allowlist            # none | allowlist | open
   allow: ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org"]
   allow_inference: false     # agent LLM calls happen on the host, never from inside the sandbox
+                             # same for Tavily web search: host-side only, never allowlist api.tavily.com here
 process:
   run_as_root: false
   max_cpu: 2

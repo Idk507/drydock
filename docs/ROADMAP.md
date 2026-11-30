@@ -31,7 +31,9 @@ Rule: **one file per step, one session ≈ 2–4 files**. Each session ends with
 **3.2** `core/fanout.py` (TaskGroup, max_parallel, cancellation, reducers) + tests with fake agents
 **3.3** `agents/triage.py` → `agents/explorer.py` → `agents/localizer.py`
 **3.4** `agents/reproducer.py` + `pipelines/fix_issue.py` (up to REPRODUCED) + state machine + resume
-✅ Done when: given a local repo + issue text, Drydock produces a failing repro test with 4 explorers running in parallel.
+**3.5** Web research: `integrations/tavily_client.py` → `tools/web.py` → `tools/deps.py` → `agents/docs_researcher.py` → `tools/research.py`
+✅ Done when: given a local repo + issue text, Drydock produces a failing repro test with 4 explorers running in parallel,
+and the trace shows at least one `research()` call returning a cited DocsBrief for the pinned library version.
 
 ## Phase 4: Fix & verify
 **4.1** `agents/fixer.py` (+ hint variants) → sandbox `snapshot()` fork per fixer
@@ -67,7 +69,8 @@ Rule: **one file per step, one session ≈ 2–4 files**. Each session ends with
 
 ## Phase 9: Evaluation, observability, polish
 **9.1** `eval/swebench_lite.py`: 50-task subset runner (Docker backend), results CSV
-**9.2** `eval/report.py`: HTML report (resolve rate, $/task, time/task, per-stage failure funnel, fan-out ablation K=1 vs K=3)
+**9.2** `eval/report.py`: HTML report (resolve rate, $/task, time/task, per-stage failure funnel, fan-out ablation K=1 vs K=3,
+web-research ablation: research on vs off)
 **9.3** README numbers, architecture diagram image, 3-minute demo video, blog post
 ✅ Done when: README shows real metrics and the ablation chart; demo video linked.
 
@@ -77,4 +80,5 @@ Rule: **one file per step, one session ≈ 2–4 files**. Each session ends with
 | Date | Session | Files | Notes |
 |---|---|---|---|
 | 2026-11-29 | 0.1 | README, CLAUDE.md, docs/* | Plan drafted |
+| 2026-11-29 | 0.1 | ARCHITECTURE §9, AGENTS #13, ROADMAP 3.5 | Added Tavily web research (Docs Researcher subagent) |
 | 2026-11-30 | 0.2 | pyproject.toml, uv.lock, .gitignore, .env.example, src/drydock/__init__.py, tests/test_smoke.py | 2 tests, ruff and `mypy --strict` green on Windows, Python 3.12.12 (CI is 0.3). Ruff skips `*.md`. `drydock` command fails until `cli.py` (1.5). 1.1: set `env_ignore_empty=True`. `mcp` locked at 2.3.0: check SDK docs before 6.3. |

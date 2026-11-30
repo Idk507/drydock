@@ -12,7 +12,7 @@
 ├──────────────────────────────────────────────────────────────────────┤
 │ Harness core: Agent loop · Tool registry · Hooks · Skills · Plugins  │
 ├──────────────────────────────────────────────────────────────────────┤
-│ Adapters:    LLMClient (Anthropic | Nebius) · GitHub · MCP client    │
+│ Adapters:    LLMClient (Anthropic | Nebius) · Tavily · GitHub · MCP  │
 ├──────────────────────────────────────────────────────────────────────┤
 │ Sandbox:     SandboxProvider → Docker | OpenShell | MXC | LocalUnsafe│
 └──────────────────────────────────────────────────────────────────────┘
@@ -49,13 +49,18 @@ src/drydock/
     local_unsafe.py      # tests only
   tools/                 # tools agents can call (all routed through a Sandbox)
     fs.py  search.py  shell.py  git.py  tests.py  github.py
+    web.py               # web.search / web.extract (Tavily), run on the HOST, never in the sandbox
+    deps.py              # read pinned versions from uv.lock / requirements / package-lock
+    research.py          # research(question) → spawns Docs Researcher subagent, returns DocsBrief
   agents/                # agent specs: system prompt + tools + output schema
     triage.py explorer.py localizer.py reproducer.py fixer.py verifier.py
     reviewer.py review_checker.py pr_author.py steward.py approvals.py
+    docs_researcher.py   # the only agent that sees raw web content
   pipelines/
     fix_issue.py  review_pr.py  steward_pr.py  approve_pr.py
   integrations/
     github_api.py  webhook_server.py  mcp_client.py  mcp_server.py
+    tavily_client.py     # thin async wrapper over tavily-python (AsyncTavilyClient), cache + budget
   eval/
     swebench_lite.py  seeded_bugs.py  report.py
 .drydock/                # per-target-repo config, like .claude/
@@ -140,7 +145,43 @@ drydock-plugin-js/
 
 Loaded from `.drydock/plugins/` or installed Python packages exposing entry point group `drydock.plugins`.
 
-## 9. Claude Ship parity map
+## 9. Web research (Tavily)
+
+Agents often need **current** docs: a library's API changed, an error message is new, a deprecation landed
+after the model's training cutoff. Drydock adds this without letting web pages steer the fixing agents.
+
+```
+Fixer / Reproducer / Triage / Steward
+        │  research("How does pydantic 2.9 handle X?")
+        ▼
+  tools/research.py ── spawns ──▶ Docs Researcher (subagent, fresh context, read-only)
+                                    │  deps.version("pydantic") → "2.9.2"
+                                    │  web.search(q, include_domains=[docs.pydantic.dev, github.com/pydantic])
+                                    │  web.extract(top urls, query=q)
+                                    ▼
+                               DocsBrief { answer, citations[{url, snippet}], versions_checked, confidence }
+        ◀───────────────────────────┘   (only this typed summary returns; raw pages stay in the subagent)
+```
+
+Design rules:
+- **Version-aware queries.** The researcher first reads the pinned version from the target repo's lockfile and
+  puts it in the query, so it reads docs for *the version in use*, not whatever is newest.
+- **Domain preference.** `.drydock/settings.yaml → web.preferred_domains` is filled automatically from the
+  dependency's metadata (homepage / docs / repo URLs), plus docs.python.org, peps.python.org and github.com issues.
+  Searches try these domains first and widen only if nothing useful comes back.
+- **Untrusted content.** Web text is data. A `PostToolUse` hook wraps every web result in
+  `<untrusted_web_content source=...>` and strips anything that looks like instructions to the agent. Only the
+  Docs Researcher ever sees it, and it has no write, shell or GitHub tools.
+- **Citations required.** A DocsBrief without at least one citation is returned as `confidence: low`.
+  The Fixer's `Patch.rationale` must cite the brief's URLs when it relied on one, and they go into the PR body.
+- **Host-side only.** Tavily calls go from the host. The sandbox network policy stays `none`/allowlist and never
+  needs `api.tavily.com`.
+- **Cache + budget.** Results are cached in `runs/<id>/web_cache/` (keyed by query + params) and reused across
+  parallel fixers. Per-run cap on searches and extracts (`budgets.web`), and the credit cost goes to the cost ledger.
+- **Fan-out friendly.** When K fixers ask near-identical questions, `research.py` deduplicates by normalized query
+  so you pay for one search.
+
+## 10. Claude Ship parity map
 
 | Claude Ship | Drydock |
 |---|---|

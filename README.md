@@ -60,20 +60,21 @@ GitHub Issue
 | **Skills** | `SKILL.md` folders loaded progressively (name + description first, body on demand) |
 | **MCP** | Client (consume GitHub MCP / others) **and** server (expose Drydock as tools to Claude Code) |
 | **Plugins** | Installable bundles of agents + skills + hooks + MCP servers |
+| **Web research** | Tavily search + extract behind a read-only *Docs Researcher* subagent: version-aware, cited, cached, injection-isolated |
 | **Observability** | Per-run JSONL trace, cost ledger, replayable transcripts, HTML run report |
 | **Evaluation** | Resolve-rate on a SWE-bench-Lite subset + a custom "seeded bugs" set |
 
 ## Tech stack
 
-Python 3.12 · `uv` · Typer (CLI) · Pydantic v2 · asyncio · Anthropic SDK + OpenAI-compatible client (Nebius AI Studio) ·
+Python 3.12 · `uv` · Typer (CLI) · Pydantic v2 · asyncio · Anthropic SDK + OpenAI-compatible client (Nebius AI Studio) · Tavily (web search) ·
 Docker / OpenShell / MXC · GitHub REST via `httpx` · MCP Python SDK · pytest · Rich
 
 ## Quick start (Windows, PowerShell) - available after Phase 2
 
 ```powershell
-git clone https://github.com/<you>/drydock; cd drydock
+git clone https://github.com/Idk507/drydock; cd drydock
 uv sync
-copy .env.example .env   # add ANTHROPIC_API_KEY or NEBIUS_API_KEY, GITHUB_TOKEN
+copy .env.example .env   # add NEBIUS_API_KEY (or ANTHROPIC_API_KEY), TAVILY_API_KEY, GITHUB_TOKEN
 uv run drydock fix --repo https://github.com/<owner>/<repo> --issue 42 --sandbox docker
 ```
 
@@ -91,4 +92,5 @@ uv run drydock fix --repo https://github.com/<owner>/<repo> --issue 42 --sandbox
 - Built **Drydock**, a multi-agent issue-to-PR system (11 specialized agents, parallel fan-out/fan-in) that resolved **__%** of a 50-task SWE-bench-Lite subset at **$__/task**.
 - Designed a **sandbox abstraction** over Docker, NVIDIA OpenShell and Microsoft Execution Containers with a single deny-by-default policy model (filesystem, network, process).
 - Implemented a Claude-Code-style **harness**: hooks, progressive-disclosure skills, plugins, MCP client + server, and replayable JSONL traces.
+- Added **version-aware web research** (Tavily) through an isolated, citation-enforcing subagent; ablation showed **+__%** resolve rate on tasks involving recent library changes.
 - Shipped an **adversarial code-review pipeline** (4 reviewer angles + verifier) that cut false-positive findings by **__%** on a labeled set.
