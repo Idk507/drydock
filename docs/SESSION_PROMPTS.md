@@ -16,7 +16,7 @@ At the end, update the Progress log.
 
 ```
 Session 0.2. Create pyproject.toml for a uv-managed Python 3.12 package "drydock" (src layout),
-with deps: pydantic>=2, pydantic-settings, typer, rich, httpx, structlog, anthropic, openai, mcp;
+with deps: pydantic>=2, pydantic-settings, typer, rich, httpx, structlog, anthropic, openai, mcp, tavily-python;
 dev deps: pytest, pytest-asyncio, ruff, mypy. Add a [project.scripts] entry drydock = "drydock.cli:app".
 One file at a time: pyproject.toml first. Explain each section. Give Windows PowerShell commands.
 ```
@@ -64,6 +64,23 @@ SandboxPolicy onto it and list any rules it cannot enforce.
 Session 3.2. Implement core/fanout.py: fan_out(spec, tasks, max_parallel, reducer, first_valid_wins=False)
 using asyncio.TaskGroup and a Semaphore. Child failures become AgentResult(status="error"), not crashes.
 Support cancellation of siblings when first_valid_wins. Test with fake agents that sleep / fail / succeed.
+```
+
+## Session 3.5: web research with Tavily
+
+```
+Session 3.5. First read the current Tavily Python SDK docs (docs.tavily.com/sdk/python/reference) and summarise
+the search() and extract() parameters we'll use (query, search_depth, max_results, include_domains,
+include_raw_content; extract urls, query, extract_depth). Then, one file at a time:
+1. integrations/tavily_client.py: AsyncTavilyClient wrapper, disk cache in runs/<id>/web_cache, per-run budget,
+   credit usage into the cost ledger, TAVILY_API_KEY from config.
+2. tools/web.py: web.search and web.extract tools. Results are wrapped as untrusted content.
+3. tools/deps.py: read pinned versions + docs/homepage URLs from uv.lock, requirements*.txt, pyproject, package-lock.
+4. agents/docs_researcher.py: read-only spec, output DocsBrief with citations; low confidence if uncited.
+5. tools/research.py: research(question) spawns the researcher as a subagent, dedupes identical questions
+   across parallel callers.
+Tests must use a FakeTavilyClient: no real network in pytest.
+Also confirm the Nebius model we use for this agent supports tool calling.
 ```
 
 ## Session 7.1: adversarial review
