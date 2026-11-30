@@ -23,9 +23,8 @@ __pycache__/
 .coverage.*
 htmlcov/
 
-# Claude Code: local settings and git worktrees stay on this machine
-.claude/settings.local.json
-.claude/worktrees/
+# Local assistant folder: nothing inside it is ever pushed
+.claude/
 
 # Editors and OS
 .vscode/
