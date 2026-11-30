@@ -15,6 +15,7 @@ dependencies = [
     "pydantic-settings",
     "rich",
     "structlog",
+    "tavily-python",
     "typer",
 ]
 
