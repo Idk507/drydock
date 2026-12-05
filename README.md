@@ -66,7 +66,7 @@ GitHub Issue
 
 ## Tech stack
 
-Python 3.12 · `uv` · Typer (CLI) · Pydantic v2 · asyncio · Anthropic SDK + OpenAI-compatible client (Nebius AI Studio) · Tavily (web search) ·
+Python 3.12 · `uv` · Typer (CLI) · Pydantic v2 · asyncio · Anthropic SDK + OpenAI-compatible client (OpenAI, Hugging Face, Nebius, any compatible endpoint) · Tavily (web search) ·
 Docker / OpenShell / MXC · GitHub REST via `httpx` · MCP Python SDK · pytest · Rich
 
 ## Quick start (Windows, PowerShell) - available after Phase 2

@@ -26,9 +26,10 @@ One file at a time: pyproject.toml first. Explain each section. Give Windows Pow
 ```
 Session 1.2. Design LLMClient as a Protocol with one async method:
 complete(messages, tools, model_tier, max_tokens) -> LLMResponse (text, tool_calls, usage).
-Implement Anthropic first, then an OpenAI-compatible client pointed at Nebius AI Studio (base_url from config).
-Map model_tier fast/standard/strong to model ids in config. No vendor types may leak out of llm/.
-Tests use a FakeLLMClient. Check the current Anthropic and Nebius docs for model ids instead of guessing.
+Implement Anthropic first, then one OpenAI-compatible client for every other provider (OpenAI, Hugging Face,
+Nebius, any compatible endpoint). Both read their connection from config.Settings.llm_endpoint().
+Map model_tier fast/standard/strong to model ids per provider in config. No vendor types may leak out of llm/.
+Tests use a FakeLLMClient. Check each provider's current docs for model ids instead of guessing.
 ```
 
 ## Session 1.4: agent loop

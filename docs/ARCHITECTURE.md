@@ -12,7 +12,7 @@
 ├──────────────────────────────────────────────────────────────────────┤
 │ Harness core: Agent loop · Tool registry · Hooks · Skills · Plugins  │
 ├──────────────────────────────────────────────────────────────────────┤
-│ Adapters:    LLMClient (Anthropic | Nebius) · Tavily · GitHub · MCP  │
+│ Adapters:    LLM (Anthropic | OpenAI-compat) · Tavily · GitHub · MCP │
 ├──────────────────────────────────────────────────────────────────────┤
 │ Sandbox:     SandboxProvider → Docker | OpenShell | MXC | LocalUnsafe│
 └──────────────────────────────────────────────────────────────────────┘
@@ -27,7 +27,7 @@ src/drydock/
   llm/
     client.py            # LLMClient protocol + factory
     anthropic_client.py
-    openai_compat.py     # Nebius AI Studio and any OpenAI-compatible endpoint
+    openai_compat.py     # OpenAI, Hugging Face, Nebius and any OpenAI-compatible endpoint
     pricing.py           # cost ledger
   core/
     messages.py          # Message, ToolCall, ToolResult, AgentResult (pydantic)

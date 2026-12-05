@@ -1,7 +1,7 @@
 # Agent contracts
 
 Every agent = `AgentSpec(name, model_tier, system_prompt, tools, output_schema, budget)`.
-`model_tier` is `fast | standard | strong` so it maps onto either Anthropic or Nebius models via config.
+`model_tier` is `fast | standard | strong` so it maps onto the chosen provider's models (Anthropic, OpenAI, Hugging Face, Nebius, any OpenAI-compatible endpoint) via config.
 All outputs are Pydantic models. Agents marked **read-only** get no write/shell-mutating tools.
 
 | # | Agent | Tier | Tools | Input → Output |
