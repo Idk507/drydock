@@ -1,0 +1,242 @@
+"""Tests for drydock.config. They never read the developer's real `.env`."""
+
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from drydock.config import PRESETS, ConfigError, Settings
+
+ENV_NAMES = [
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "HF_TOKEN",
+    "NEBIUS_API_KEY",
+    "TAVILY_API_KEY",
+    "GITHUB_TOKEN",
+    "DRYDOCK_LLM_PROVIDER",
+    "DRYDOCK_LLM_BASE_URL",
+    "DRYDOCK_LLM_API_KEY",
+    "DRYDOCK_RUNS_DIR",
+    "DRYDOCK_LOG_LEVEL",
+    "RUNS_DIR",
+    "LOG_LEVEL",
+]
+
+FAKE_KEY = "test-not-a-real-key-123"
+ENV_EXAMPLE = Path(__file__).resolve().parents[1] / ".env.example"
+
+
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A key set on the developer's machine or in CI must not change the results.
+    for name in ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+
+
+def write_env(tmp_path: Path, text: str) -> Path:
+    env_file = tmp_path / ".env"
+    env_file.write_text(text, encoding="utf-8")
+    return env_file
+
+
+def test_defaults_without_env_file() -> None:
+    settings = Settings(_env_file=None)
+
+    assert settings.anthropic_api_key is None
+    assert settings.github_token is None
+    assert settings.runs_dir == Path("runs")
+    assert settings.log_level == "INFO"
+
+
+def test_empty_values_count_as_not_set(tmp_path: Path) -> None:
+    # The shape of `.env.example` after a plain copy.
+    env_file = write_env(tmp_path, "ANTHROPIC_API_KEY=\nNEBIUS_API_KEY=\nTAVILY_API_KEY=\n")
+
+    settings = Settings(_env_file=env_file)
+
+    assert settings.anthropic_api_key is None
+    assert settings.nebius_api_key is None
+    assert settings.tavily_api_key is None
+
+
+def test_reads_env_file(tmp_path: Path) -> None:
+    env_file = write_env(tmp_path, f"TAVILY_API_KEY={FAKE_KEY}\nDRYDOCK_LOG_LEVEL=debug\n")
+
+    settings = Settings(_env_file=env_file)
+
+    assert settings.tavily_api_key is not None
+    assert settings.tavily_api_key.get_secret_value() == FAKE_KEY
+    assert settings.log_level == "DEBUG"
+
+
+def test_environment_overrides_env_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env_file = write_env(tmp_path, "GITHUB_TOKEN=from-file\n")
+    monkeypatch.setenv("GITHUB_TOKEN", "from-environment")
+
+    settings = Settings(_env_file=env_file)
+
+    assert settings.github_token is not None
+    assert settings.github_token.get_secret_value() == "from-environment"
+
+
+def test_secrets_are_hidden_when_printed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_KEY)
+
+    settings = Settings(_env_file=None)
+
+    assert FAKE_KEY not in repr(settings)
+    assert FAKE_KEY not in str(settings)
+    assert FAKE_KEY not in settings.model_dump_json()
+
+
+def test_drydock_options_need_the_prefix(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("RUNS_DIR", "ignored")
+    monkeypatch.setenv("LOG_LEVEL", "ERROR")
+    assert Settings(_env_file=None).runs_dir == Path("runs")
+    assert Settings(_env_file=None).log_level == "INFO"
+
+    runs = tmp_path / "runs"
+    monkeypatch.setenv("DRYDOCK_RUNS_DIR", str(runs))
+    assert Settings(_env_file=None).runs_dir == runs
+
+
+def test_rejects_unknown_log_level(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DRYDOCK_LOG_LEVEL", "LOUD")
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+
+
+# --- LLM providers ---
+
+
+@pytest.mark.parametrize(
+    ("provider", "key_env", "protocol", "base_url"),
+    [
+        ("anthropic", "ANTHROPIC_API_KEY", "anthropic", None),
+        ("openai", "OPENAI_API_KEY", "openai", "https://api.openai.com/v1/"),
+        ("huggingface", "HF_TOKEN", "openai", "https://router.huggingface.co/v1"),
+        ("nebius", "NEBIUS_API_KEY", "openai", "https://api.tokenfactory.nebius.com/v1/"),
+    ],
+)
+def test_presets_resolve(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    key_env: str,
+    protocol: str,
+    base_url: str | None,
+) -> None:
+    monkeypatch.setenv("DRYDOCK_LLM_PROVIDER", provider)
+    monkeypatch.setenv(key_env, FAKE_KEY)
+
+    endpoint = Settings(_env_file=None).llm_endpoint()
+
+    assert endpoint.provider == provider
+    assert endpoint.protocol == protocol
+    assert endpoint.base_url == base_url
+    assert endpoint.api_key is not None
+    assert endpoint.api_key.get_secret_value() == FAKE_KEY
+    assert FAKE_KEY not in repr(endpoint)
+
+
+def test_every_preset_is_tested() -> None:
+    # A new provider row needs a test row above (openai_compatible has its own tests).
+    assert set(PRESETS) == {"anthropic", "openai", "huggingface", "nebius", "openai_compatible"}
+
+
+def test_default_provider_is_anthropic(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_KEY)
+
+    assert Settings(_env_file=None).llm_endpoint().provider == "anthropic"
+
+
+def test_provider_name_ignores_case(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DRYDOCK_LLM_PROVIDER", "OpenAI")
+
+    assert Settings(_env_file=None).llm_provider == "openai"
+
+
+def test_rejects_unknown_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DRYDOCK_LLM_PROVIDER", "made-up")
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+
+
+def test_missing_key_names_the_variable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DRYDOCK_LLM_PROVIDER", "huggingface")
+    settings = Settings(_env_file=None)  # loading still works without the key
+
+    with pytest.raises(ConfigError, match="HF_TOKEN"):
+        settings.llm_endpoint()
+
+
+def test_base_url_overrides_preset(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DRYDOCK_LLM_PROVIDER", "openai")
+    monkeypatch.setenv("OPENAI_API_KEY", FAKE_KEY)
+    monkeypatch.setenv("DRYDOCK_LLM_BASE_URL", "https://proxy.example.com/v1")
+
+    assert Settings(_env_file=None).llm_endpoint().base_url == "https://proxy.example.com/v1"
+
+
+def test_openai_compatible_needs_a_base_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DRYDOCK_LLM_PROVIDER", "openai_compatible")
+
+    with pytest.raises(ConfigError, match="DRYDOCK_LLM_BASE_URL"):
+        Settings(_env_file=None).llm_endpoint()
+
+
+def test_openai_compatible_works_without_a_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    # e.g. a local Ollama server.
+    monkeypatch.setenv("DRYDOCK_LLM_PROVIDER", "openai_compatible")
+    monkeypatch.setenv("DRYDOCK_LLM_BASE_URL", "http://localhost:11434/v1")
+
+    endpoint = Settings(_env_file=None).llm_endpoint()
+
+    assert endpoint.protocol == "openai"
+    assert endpoint.base_url == "http://localhost:11434/v1"
+    assert endpoint.api_key is None
+
+
+def test_openai_compatible_uses_drydock_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DRYDOCK_LLM_PROVIDER", "openai_compatible")
+    monkeypatch.setenv("DRYDOCK_LLM_BASE_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setenv("DRYDOCK_LLM_API_KEY", FAKE_KEY)
+
+    endpoint = Settings(_env_file=None).llm_endpoint()
+
+    assert endpoint.api_key is not None
+    assert endpoint.api_key.get_secret_value() == FAKE_KEY
+
+
+def env_example_entries() -> dict[str, str]:
+    lines = ENV_EXAMPLE.read_text(encoding="utf-8").splitlines()
+    pairs = (line.split("=", 1) for line in lines if line.strip() and not line.startswith("#"))
+    return {name.strip(): value.strip() for name, value in pairs}
+
+
+def test_env_example_lists_every_setting() -> None:
+    # Each setting's variable name: its DRYDOCK_ alias, or the field name in capitals.
+    expected = {
+        str(field.validation_alias) if field.validation_alias else name.upper()
+        for name, field in Settings.model_fields.items()
+    }
+
+    assert set(env_example_entries()) == expected
+
+
+def test_env_example_has_no_values() -> None:
+    # Git tracks this file: a real secret must never be written into it.
+    assert all(value == "" for value in env_example_entries().values())
+
+
+def test_env_example_loads_as_defaults() -> None:
+    assert Settings(_env_file=ENV_EXAMPLE) == Settings(_env_file=None)
+
+
+def test_rejects_base_url_without_scheme(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DRYDOCK_LLM_BASE_URL", "localhost:11434/v1")
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)

@@ -1,0 +1,163 @@
+"""Settings and secrets, read from the environment and `.env`.
+
+This is the only module that reads environment variables. Secrets are `SecretStr`, so printing or
+logging a `Settings` shows `**********`; code that really needs a value calls `.get_secret_value()`.
+
+LLM providers: Drydock speaks two wire protocols, Anthropic's Messages API and OpenAI's Chat
+Completions. Every provider other than Anthropic is reached through the OpenAI-compatible protocol
+at its own base URL, so adding one is a new row in `PRESETS`, not a new client.
+"""
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal, NamedTuple
+
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
+LLMProvider = Literal["anthropic", "openai", "huggingface", "nebius", "openai_compatible"]
+LLMProtocol = Literal["anthropic", "openai"]
+
+
+class ConfigError(ValueError):
+    """A setting needed for the requested action is missing or wrong."""
+
+
+class _Preset(NamedTuple):
+    protocol: LLMProtocol
+    # None: use the SDK's default (Anthropic) or require DRYDOCK_LLM_BASE_URL (openai_compatible).
+    base_url: str | None
+    key_field: str
+    key_env: str
+    key_required: bool
+
+
+# Base URLs are from each provider's docs, checked 2026-12-05.
+PRESETS: dict[LLMProvider, _Preset] = {
+    "anthropic": _Preset(
+        protocol="anthropic",
+        base_url=None,
+        key_field="anthropic_api_key",
+        key_env="ANTHROPIC_API_KEY",
+        key_required=True,
+    ),
+    "openai": _Preset(
+        protocol="openai",
+        base_url="https://api.openai.com/v1/",
+        key_field="openai_api_key",
+        key_env="OPENAI_API_KEY",
+        key_required=True,
+    ),
+    "huggingface": _Preset(
+        protocol="openai",
+        base_url="https://router.huggingface.co/v1",
+        key_field="hf_token",
+        key_env="HF_TOKEN",
+        key_required=True,
+    ),
+    "nebius": _Preset(
+        protocol="openai",
+        base_url="https://api.tokenfactory.nebius.com/v1/",
+        key_field="nebius_api_key",
+        key_env="NEBIUS_API_KEY",
+        key_required=True,
+    ),
+    # Groq, Together, Ollama, vLLM, LM Studio...: any server that speaks Chat Completions.
+    # Local servers often need no key.
+    "openai_compatible": _Preset(
+        protocol="openai",
+        base_url=None,
+        key_field="llm_api_key",
+        key_env="DRYDOCK_LLM_API_KEY",
+        key_required=False,
+    ),
+}
+
+
+class LLMEndpoint(BaseModel):
+    """Everything an LLM client needs to connect. Built by `Settings.llm_endpoint()`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    provider: LLMProvider
+    protocol: LLMProtocol
+    base_url: str | None
+    api_key: SecretStr | None
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        # `.env.example` has lines like `ANTHROPIC_API_KEY=`: treat them as "not set", not "".
+        env_ignore_empty=True,
+        # Other tools' variables in `.env` are not our business.
+        extra="ignore",
+        frozen=True,
+    )
+
+    # Secrets keep their standard names, matching `.env.example`. A missing key is not an
+    # error here: it is reported when something needs it (`llm_endpoint()`, Tavily, GitHub).
+    anthropic_api_key: SecretStr | None = None
+    openai_api_key: SecretStr | None = None
+    hf_token: SecretStr | None = None
+    nebius_api_key: SecretStr | None = None
+    tavily_api_key: SecretStr | None = None
+    github_token: SecretStr | None = None
+
+    # Drydock's own options use a DRYDOCK_ prefix, so a generic LOG_LEVEL can't leak in.
+    llm_provider: LLMProvider = Field(default="anthropic", validation_alias="DRYDOCK_LLM_PROVIDER")
+    llm_base_url: str | None = Field(default=None, validation_alias="DRYDOCK_LLM_BASE_URL")
+    llm_api_key: SecretStr | None = Field(default=None, validation_alias="DRYDOCK_LLM_API_KEY")
+    runs_dir: Path = Field(default=Path("runs"), validation_alias="DRYDOCK_RUNS_DIR")
+    log_level: LogLevel = Field(default="INFO", validation_alias="DRYDOCK_LOG_LEVEL")
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _upper_log_level(cls, value: object) -> object:
+        # Accept `debug` as well as `DEBUG`.
+        return value.upper() if isinstance(value, str) else value
+
+    @field_validator("llm_provider", mode="before")
+    @classmethod
+    def _lower_provider(cls, value: object) -> object:
+        # Accept `OpenAI` as well as `openai`.
+        return value.lower() if isinstance(value, str) else value
+
+    @field_validator("llm_base_url")
+    @classmethod
+    def _check_base_url(cls, value: str | None) -> str | None:
+        if value is not None and not value.startswith(("http://", "https://")):
+            raise ValueError("DRYDOCK_LLM_BASE_URL must start with http:// or https://")
+        return value
+
+    def llm_endpoint(self) -> LLMEndpoint:
+        """Resolve the chosen provider to a URL and key, or say exactly what is missing."""
+        preset = PRESETS[self.llm_provider]
+        base_url = self.llm_base_url or preset.base_url
+        if base_url is None and self.llm_provider == "openai_compatible":
+            raise ConfigError(
+                "DRYDOCK_LLM_PROVIDER=openai_compatible needs DRYDOCK_LLM_BASE_URL, "
+                "e.g. http://localhost:11434/v1 for Ollama."
+            )
+
+        api_key: SecretStr | None = getattr(self, preset.key_field)
+        if api_key is None and preset.key_required:
+            raise ConfigError(
+                f"DRYDOCK_LLM_PROVIDER={self.llm_provider} needs {preset.key_env} "
+                "in the environment or in .env."
+            )
+
+        return LLMEndpoint(
+            provider=self.llm_provider,
+            protocol=preset.protocol,
+            base_url=base_url,
+            api_key=api_key,
+        )
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """The process-wide settings, read once. Tests build `Settings(...)` directly instead."""
+    return Settings()

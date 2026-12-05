@@ -13,7 +13,7 @@ Rule: **one file per step, one session ≈ 2–4 files**. Each session ends with
 
 ## Phase 1: Harness core (single agent)
 **1.1** `config.py` → `core/messages.py` → tests
-**1.2** `llm/client.py` → `llm/anthropic_client.py` → `llm/openai_compat.py` (Nebius) → `llm/pricing.py`
+**1.2** `llm/client.py` → `llm/anthropic_client.py` → `llm/openai_compat.py` (OpenAI, Hugging Face, Nebius, any compatible endpoint) → `llm/pricing.py`
 **1.3** `core/tools.py` (decorator + JSON schema + registry) → `tools/fs.py` → `tools/search.py`
 **1.4** `core/agent.py` (loop, budgets, stop conditions) → `core/trace.py`
 **1.5** `sandbox/local_unsafe.py` (temporary) → `cli.py` with `drydock ask --repo PATH "question"`
@@ -83,3 +83,5 @@ web-research ablation: research on vs off)
 | 2026-11-29 | 0.1 | ARCHITECTURE §9, AGENTS #13, ROADMAP 3.5 | Added Tavily web research (Docs Researcher subagent) |
 | 2026-11-30 | 0.2 | pyproject.toml, uv.lock, .gitignore, .env.example, src/drydock/__init__.py, tests/test_smoke.py | 2 tests, ruff and `mypy --strict` green on Windows, Python 3.12.12 (CI is 0.3). Ruff skips `*.md`. `drydock` command fails until `cli.py` (1.5). 1.1: set `env_ignore_empty=True`. `mcp` locked at 2.3.0: check SDK docs before 6.3. |
 | 2026-12-05 | 0.3 | .github/workflows/ci.yml | Windows + Ubuntu, `uv sync --locked`, ruff check/format, pytest; actions pinned by SHA (checkout v7.0.1, setup-uv v10.4.0), uv 0.11.32. The four commands pass locally on Windows; actionlint not run (download blocked), first CI run happens on the PR. mypy joins in 1.1. |
+| 2026-12-05 | 0.3 | (PR #1 merged) | CI green on Windows + Ubuntu for the PR and on `main`. Phase 0 done. |
+| 2026-12-05 | 1.1 | config.py, .env.example, core/messages.py, ci.yml (mypy), docs | Any LLM provider: `DRYDOCK_LLM_PROVIDER` = anthropic / openai / huggingface / nebius / openai_compatible, resolved by `Settings.llm_endpoint()`; two wire protocols (Anthropic, OpenAI Chat Completions). Base URLs checked 2026-12-05; Nebius AI Studio is now Nebius Token Factory (`api.tokenfactory.nebius.com`). Messages: ToolCall, ToolResult, Message, Usage, AgentResult[T] (output only when `final`). 54 tests; ruff and `mypy --strict` on core + config green on Windows; CI now runs mypy. 1.2: model ids per tier per provider, from current docs. |

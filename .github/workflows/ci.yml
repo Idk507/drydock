@@ -46,6 +46,9 @@ jobs:
       - name: Check formatting
         run: uv run ruff format --check .
 
-      # mypy joins in Session 1.1, when src/drydock/core exists.
+      # Strict typing on the harness core and the settings. sandbox/ joins in Phase 2.
+      - name: Type check
+        run: uv run mypy --strict src/drydock/core src/drydock/config.py
+
       - name: Test
         run: uv run pytest -q
