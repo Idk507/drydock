@@ -1,0 +1,51 @@
+name: CI
+
+# Pull requests are checked before merge, main after it.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# The jobs only read the code.
+permissions:
+  contents: read
+
+# A newer commit on the same branch or pull request cancels the older run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      # Both systems finish, so a failure on one doesn't hide the other's result.
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+
+    steps:
+      # Actions are pinned to commit SHAs because a tag can be moved.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.11.32"
+          python-version: "3.12"
+
+      # --locked fails if uv.lock is out of date with pyproject.toml.
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Check formatting
+        run: uv run ruff format --check .
+
+      # mypy joins in Session 1.1, when src/drydock/core exists.
+      - name: Test
+        run: uv run pytest -q

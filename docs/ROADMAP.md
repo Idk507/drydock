@@ -82,3 +82,4 @@ web-research ablation: research on vs off)
 | 2026-11-29 | 0.1 | README, CLAUDE.md, docs/* | Plan drafted |
 | 2026-11-29 | 0.1 | ARCHITECTURE §9, AGENTS #13, ROADMAP 3.5 | Added Tavily web research (Docs Researcher subagent) |
 | 2026-11-30 | 0.2 | pyproject.toml, uv.lock, .gitignore, .env.example, src/drydock/__init__.py, tests/test_smoke.py | 2 tests, ruff and `mypy --strict` green on Windows, Python 3.12.12 (CI is 0.3). Ruff skips `*.md`. `drydock` command fails until `cli.py` (1.5). 1.1: set `env_ignore_empty=True`. `mcp` locked at 2.3.0: check SDK docs before 6.3. |
+| 2026-12-05 | 0.3 | .github/workflows/ci.yml | Windows + Ubuntu, `uv sync --locked`, ruff check/format, pytest; actions pinned by SHA (checkout v7.0.1, setup-uv v10.4.0), uv 0.11.32. The four commands pass locally on Windows; actionlint not run (download blocked), first CI run happens on the PR. mypy joins in 1.1. |
