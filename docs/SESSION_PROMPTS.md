@@ -63,7 +63,7 @@ SandboxPolicy onto it and list any rules it cannot enforce.
 
 ```
 Session 3.2. Implement core/fanout.py: fan_out(spec, tasks, max_parallel, reducer, first_valid_wins=False)
-using asyncio.TaskGroup and a Semaphore. Child failures become AgentResult(status="error"), not crashes.
+using asyncio.TaskGroup and a Semaphore. Child failures become AgentResult(stop_reason="error", output=None), not crashes.
 Support cancellation of siblings when first_valid_wins. Test with fake agents that sleep / fail / succeed.
 ```
 

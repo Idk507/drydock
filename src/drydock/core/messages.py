@@ -1,37 +1,74 @@
 """Messages that cross agent, tool and LLM-client boundaries.
 
 These are provider-neutral: `llm/` translates them to and from Anthropic's and OpenAI's formats,
-and nothing outside `llm/` sees a vendor type. Every model is frozen (history can't be edited after
-the fact), rejects unknown fields (a misspelt field fails loudly), and round-trips through JSON
-(traces and resume depend on that).
+and nothing outside `llm/` sees a vendor type. Every model is frozen all the way down (history
+can't be edited after it was logged, so a replay matches the trace), rejects unknown fields (a
+misspelt field fails loudly), and round-trips through JSON (traces and resume depend on that).
 """
 
-from typing import Literal, Self
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Any, Literal, Self
 
 from pydantic import (
     BaseModel,
     ConfigDict,
+    Field,
     JsonValue,
     NonNegativeFloat,
     NonNegativeInt,
+    field_serializer,
+    field_validator,
     model_validator,
 )
 
 
-class _Frozen(BaseModel):
+class FrozenModel(BaseModel):
+    """Base for records that cross a boundary. Agent output schemas should inherit from it."""
+
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 
-class ToolCall(_Frozen):
+def _freeze(value: Any) -> Any:
+    """Read-only copy of JSON data: dicts become mapping proxies, lists become tuples."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _freeze(item) for key, item in value.items()})
+    if isinstance(value, list | tuple):
+        return tuple(_freeze(item) for item in value)
+    return value
+
+
+def _thaw(value: Any) -> Any:
+    """Plain dicts and lists again, for JSON output."""
+    if isinstance(value, Mapping):
+        return {key: _thaw(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw(item) for item in value]
+    return value
+
+
+class ToolCall(FrozenModel):
     """The model asking for a tool to be run."""
 
     id: str  # the provider's call id; the matching ToolResult echoes it
     name: str  # e.g. "fs.read"
     # The one free-form field: each tool validates it against its own schema (Session 1.3).
-    arguments: dict[str, JsonValue] = {}
+    # Stored read-only, nested values included.
+    arguments: Mapping[str, JsonValue] = Field(default_factory=dict)
+
+    @field_validator("arguments", mode="after")
+    @classmethod
+    def _freeze_arguments(cls, value: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+        frozen: Mapping[str, JsonValue] = _freeze(value)
+        return frozen
+
+    @field_serializer("arguments")
+    def _thaw_arguments(self, value: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+        thawed: dict[str, JsonValue] = _thaw(value)
+        return thawed
 
 
-class ToolResult(_Frozen):
+class ToolResult(FrozenModel):
     """What a tool returned. Tool failures come back here with `is_error`, they are not raised."""
 
     call_id: str
@@ -42,7 +79,7 @@ class ToolResult(_Frozen):
 Role = Literal["system", "user", "assistant", "tool"]
 
 
-class Message(_Frozen):
+class Message(FrozenModel):
     """One turn of a conversation.
 
     The shape follows OpenAI's (a `tool` role per result); the Anthropic client regroups tool
@@ -69,10 +106,14 @@ class Message(_Frozen):
             raise ValueError(f"a {self.role} message needs text")
         if self.role == "assistant" and not self.text and not self.tool_calls:
             raise ValueError("an assistant message needs text or tool_calls")
+        ids = [call.id for call in self.tool_calls]
+        if len(ids) != len(set(ids)):
+            # Each result is matched to its call by id, so ids must be unique.
+            raise ValueError(f"tool_calls repeat an id: {ids}")
         return self
 
 
-class Usage(_Frozen):
+class Usage(FrozenModel):
     """Token counts from one or more model calls. Cost is worked out in llm/pricing.py."""
 
     input_tokens: NonNegativeInt = 0
@@ -93,12 +134,13 @@ class Usage(_Frozen):
 StopReason = Literal["final", "max_turns", "budget", "error"]
 
 
-class AgentResult[T: BaseModel](_Frozen):
+class AgentResult[T: BaseModel](FrozenModel):
     """The typed summary a subagent hands its parent. The parent never sees the transcript."""
 
     agent: str
     stop_reason: StopReason
     # The agent's output schema, e.g. AgentResult[TriageReport]. Set only when it finished.
+    # It must be a frozen model, and the result keeps its own deep copy.
     output: T | None = None
     summary: str  # a short note for the parent, also shown in reports
     usage: Usage = Usage()
@@ -111,4 +153,12 @@ class AgentResult[T: BaseModel](_Frozen):
             raise ValueError("a final result needs output")
         if self.stop_reason != "final" and self.output is not None:
             raise ValueError(f"a result that stopped on {self.stop_reason!r} can't carry output")
+        if self.output is not None:
+            if not type(self.output).model_config.get("frozen"):
+                raise ValueError(
+                    f"{type(self.output).__name__} must be frozen; inherit from FrozenModel"
+                )
+            # The caller may still hold the object it passed in: keep a copy it can't reach.
+            # object.__setattr__ because the model itself is frozen.
+            object.__setattr__(self, "output", self.output.model_copy(deep=True))
         return self

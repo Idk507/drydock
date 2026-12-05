@@ -1,15 +1,25 @@
 """Tests for drydock.core.messages."""
 
+from collections.abc import Mapping
+
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, JsonValue, ValidationError
 
-from drydock.core.messages import AgentResult, Message, ToolCall, ToolResult, Usage
+from drydock.core.messages import (
+    AgentResult,
+    FrozenModel,
+    Message,
+    ToolCall,
+    ToolResult,
+    Usage,
+)
 
 
-class Report(BaseModel):
+class Report(FrozenModel):
     """Stands in for a real output schema such as TriageReport."""
 
     verdict: str
+    notes: dict[str, str] = Field(default_factory=dict)
 
 
 CALL = ToolCall(id="call_1", name="fs.read", arguments={"path": "src/app.py", "lines": [1, 20]})
@@ -120,6 +130,72 @@ def test_result_checks_the_output_type() -> None:
         AgentResult[Report].model_validate(
             {"agent": "triage", "stop_reason": "final", "output": {"wrong": 1}, "summary": "s"}
         )
+
+
+def test_result_rejects_a_mutable_output_model() -> None:
+    class LooseReport(BaseModel):
+        verdict: str
+
+    with pytest.raises(ValidationError, match="must be frozen"):
+        AgentResult[LooseReport](
+            agent="triage", stop_reason="final", output=LooseReport(verdict="bug"), summary="s"
+        )
+
+
+def test_result_keeps_its_own_copy_of_output() -> None:
+    report = Report(verdict="bug", notes={"file": "src/app.py"})
+    result = AgentResult[Report](agent="triage", stop_reason="final", output=report, summary="s")
+
+    report.notes["file"] = "changed by the caller"
+
+    assert result.output is not None
+    assert result.output is not report
+    assert result.output.notes == {"file": "src/app.py"}
+
+
+# --- Duplicate tool-call ids ---
+
+
+def test_assistant_rejects_repeated_tool_call_ids() -> None:
+    with pytest.raises(ValidationError, match="repeat an id"):
+        Message(role="assistant", tool_calls=(CALL, CALL))
+
+
+# --- Frozen all the way down ---
+
+
+def test_tool_arguments_are_read_only() -> None:
+    call = ToolCall(id="c", name="fs.read", arguments={"path": "a.py", "opts": {"lines": [1, 2]}})
+
+    with pytest.raises(TypeError):
+        call.arguments["path"] = "b.py"  # type: ignore[index]
+    nested = call.arguments["opts"]
+    assert isinstance(nested, Mapping)
+    with pytest.raises(TypeError):
+        nested["lines"] = []  # type: ignore[index]
+    assert nested["lines"] == (1, 2)  # lists become tuples
+
+
+def test_tool_arguments_ignore_later_changes_to_the_input() -> None:
+    arguments: dict[str, JsonValue] = {"path": "a.py", "lines": [1, 2]}
+    call = ToolCall(id="c", name="fs.read", arguments=arguments)
+
+    arguments["path"] = "b.py"
+    lines = arguments["lines"]
+    assert isinstance(lines, list)
+    lines.append(3)
+
+    assert call.arguments["path"] == "a.py"
+    assert call.arguments["lines"] == (1, 2)
+
+
+def test_tool_arguments_serialise_as_plain_json() -> None:
+    call = ToolCall(id="c", name="fs.read", arguments={"opts": {"lines": [1, 2]}})
+
+    assert call.model_dump()["arguments"] == {"opts": {"lines": [1, 2]}}
+    assert call.model_dump_json() == (
+        '{"id":"c","name":"fs.read","arguments":{"opts":{"lines":[1,2]}}}'
+    )
 
 
 # --- Frozen and strict ---

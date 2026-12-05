@@ -6,14 +6,26 @@ logging a `Settings` shows `**********`; code that really needs a value calls `.
 LLM providers: Drydock speaks two wire protocols, Anthropic's Messages API and OpenAI's Chat
 Completions. Every provider other than Anthropic is reached through the OpenAI-compatible protocol
 at its own base URL, so adding one is a new row in `PRESETS`, not a new client.
+
+`.env` is read only from Drydock's own folder, never from the current directory: Drydock runs
+against other people's repositories, and a `.env` in one of them must not be able to point a key
+at a server of its choosing.
 """
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import Any, Literal, NamedTuple
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# src/drydock/config.py -> the checkout root, where `.env.example` lives.
+DRYDOCK_ROOT = Path(__file__).resolve().parents[2]
+ENV_FILE = DRYDOCK_ROOT / ".env"
+
+# Plain http:// is allowed only to this machine, so a key never crosses a network unencrypted.
+LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 LLMProvider = Literal["anthropic", "openai", "huggingface", "nebius", "openai_compatible"]
@@ -88,7 +100,8 @@ class LLMEndpoint(BaseModel):
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        # An absolute path: Drydock's own `.env`, wherever the process happens to run.
+        env_file=ENV_FILE,
         env_file_encoding="utf-8",
         # `.env.example` has lines like `ANTHROPIC_API_KEY=`: treat them as "not set", not "".
         env_ignore_empty=True,
@@ -113,6 +126,18 @@ class Settings(BaseSettings):
     runs_dir: Path = Field(default=Path("runs"), validation_alias="DRYDOCK_RUNS_DIR")
     log_level: LogLevel = Field(default="INFO", validation_alias="DRYDOCK_LOG_LEVEL")
 
+    def __init__(self, **values: Any) -> None:
+        # Let Python callers write `Settings(llm_provider="openai")`. This is done here, not with
+        # `validate_by_name`, because that would also let a bare LLM_PROVIDER environment
+        # variable through and undo the DRYDOCK_ prefix rule.
+        for name, field in type(self).model_fields.items():
+            alias = field.validation_alias
+            if name in values and isinstance(alias, str):
+                if alias in values:
+                    raise TypeError(f"give {name} or {alias}, not both")
+                values[alias] = values.pop(name)
+        super().__init__(**values)
+
     @field_validator("log_level", mode="before")
     @classmethod
     def _upper_log_level(cls, value: object) -> object:
@@ -128,9 +153,17 @@ class Settings(BaseSettings):
     @field_validator("llm_base_url")
     @classmethod
     def _check_base_url(cls, value: str | None) -> str | None:
-        if value is not None and not value.startswith(("http://", "https://")):
-            raise ValueError("DRYDOCK_LLM_BASE_URL must start with http:// or https://")
-        return value
+        if value is None:
+            return value
+        url = urlsplit(value)
+        if url.scheme == "https" and url.hostname:
+            return value
+        if url.scheme == "http" and url.hostname in LOCAL_HOSTS:
+            return value
+        raise ValueError(
+            "DRYDOCK_LLM_BASE_URL must be an https:// URL, or http:// to localhost, "
+            "127.0.0.1 or [::1], so keys never travel unencrypted"
+        )
 
     def llm_endpoint(self) -> LLMEndpoint:
         """Resolve the chosen provider to a URL and key, or say exactly what is missing."""
