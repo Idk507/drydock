@@ -515,3 +515,39 @@ def test_colliding_tool_names_are_rejected_before_sending() -> None:
             max_tokens=10,
             fallbacks=False,
         )
+
+
+def test_declined_fallback_attempts_are_reported_for_billing() -> None:
+    reply = {
+        "model": "claude-opus-4-8",
+        "stop_reason": "end_turn",
+        "content": [
+            {"type": "fallback", "from": {"model": "claude-fable-5"}, "to": {"model": "x"}},
+            {"type": "text", "text": "Hi"},
+        ],
+        "usage": {
+            "input_tokens": 412,
+            "output_tokens": 264,
+            "iterations": [
+                {
+                    "type": "message",
+                    "model": "claude-fable-5",
+                    "input_tokens": 535,
+                    "output_tokens": 7,
+                },
+                {
+                    "type": "fallback_message",
+                    "model": "claude-opus-4-8",
+                    "input_tokens": 412,
+                    "output_tokens": 264,
+                },
+            ],
+        },
+    }
+
+    response = parse_response(reply)
+
+    assert response.usage.input_tokens == 412
+    assert [
+        (a.model, a.usage.input_tokens, a.usage.output_tokens) for a in response.other_attempts
+    ] == [("claude-fable-5", 535, 7)]

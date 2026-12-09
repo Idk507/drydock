@@ -2,7 +2,8 @@
 
 import pytest
 
-from drydock.core.messages import Usage
+from drydock.core.messages import Message, Usage
+from drydock.llm.client import AttemptUsage, LLMResponse
 from drydock.llm.pricing import PRICES, CostLedger, ModelPrice, cost_usd, find_price
 
 MILLION = 1_000_000
@@ -96,3 +97,25 @@ def test_by_model_is_a_copy() -> None:
 def test_negative_prices_are_rejected() -> None:
     with pytest.raises(ValueError, match="greater than or equal to 0"):
         ModelPrice(input=-1, output=1, cache_read=0, cache_write=0)
+
+
+def test_record_response_counts_every_attempt() -> None:
+    ledger = CostLedger()
+    answered = LLMResponse(
+        message=Message(role="assistant", text="ok"),
+        stop_reason="end_turn",
+        usage=Usage(input_tokens=1000, output_tokens=100),
+        model="claude-opus-5-5",
+        other_attempts=(
+            AttemptUsage(model="claude-sonnet-5-5", usage=Usage(input_tokens=500, output_tokens=5)),
+        ),
+    )
+
+    total = ledger.record_response(answered)
+
+    assert total == pytest.approx(
+        cost_usd("claude-opus-5-5", answered.usage)
+        + cost_usd("claude-sonnet-5-5", answered.other_attempts[0].usage)
+    )
+    assert ledger.usage.input_tokens == 1500
+    assert set(ledger.by_model) == {"claude-opus-5-5", "claude-sonnet-5-5"}

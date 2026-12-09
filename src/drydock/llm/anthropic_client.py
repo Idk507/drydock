@@ -14,6 +14,7 @@ from anthropic import AsyncAnthropic
 from drydock.config import LLMEndpoint, ModelTier
 from drydock.core.messages import Message, ProviderBlocks, ToolCall, Usage, thaw_json
 from drydock.llm.client import (
+    AttemptUsage,
     LLMError,
     LLMResponse,
     LLMStopReason,
@@ -173,18 +174,33 @@ def parse_response(reply: Mapping[str, Any], tools: Sequence[ToolDefinition] = (
         text = f"[no content returned; stop_reason={reply.get('stop_reason')}]"
 
     usage = reply.get("usage") or {}
+    # Top-level usage covers only the model that answered. After a fallback, `usage.iterations`
+    # lists every attempt, and each can be billed at its own model's rates. The answering one
+    # is the "fallback_message" entry (already counted above); the rest are other attempts.
+    # A declined attempt with no output may be unbilled for some refusal categories, but the
+    # reply doesn't say which, so it is counted: a budget errs high, not low.
+    other_attempts = tuple(
+        AttemptUsage(model=str(entry["model"]), usage=_usage_of(entry))
+        for entry in usage.get("iterations") or []
+        if entry.get("type") != "fallback_message" and entry.get("model")
+    )
     return LLMResponse(
         message=Message(
             role="assistant", text=text, tool_calls=tool_calls, provider_blocks=provider_blocks
         ),
         stop_reason=stop,
-        usage=Usage(
-            input_tokens=usage.get("input_tokens") or 0,
-            output_tokens=usage.get("output_tokens") or 0,
-            cache_read_tokens=usage.get("cache_read_input_tokens") or 0,
-            cache_write_tokens=usage.get("cache_creation_input_tokens") or 0,
-        ),
+        usage=_usage_of(usage),
         model=str(reply["model"]),
+        other_attempts=other_attempts,
+    )
+
+
+def _usage_of(raw: Mapping[str, Any]) -> Usage:
+    return Usage(
+        input_tokens=raw.get("input_tokens") or 0,
+        output_tokens=raw.get("output_tokens") or 0,
+        cache_read_tokens=raw.get("cache_read_input_tokens") or 0,
+        cache_write_tokens=raw.get("cache_creation_input_tokens") or 0,
     )
 
 

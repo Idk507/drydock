@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from pydantic import NonNegativeFloat
 
 from drydock.core.messages import FrozenModel, Usage
+from drydock.llm.client import LLMResponse
 
 PRICES_AS_OF = "2026-12-09"
 
@@ -102,6 +103,16 @@ class CostLedger:
             return 0.0
         self._total_usd += cost
         self._by_model[model] = self._by_model.get(model, 0.0) + cost
+        return cost
+
+    def record_response(self, response: LLMResponse) -> float:
+        """Add a reply and every other attempt made for it (e.g. a declined fallback attempt).
+
+        Returns the total cost of all of them. Prefer this to `record()` for client replies.
+        """
+        cost = self.record(response.model, response.usage)
+        for attempt in response.other_attempts:
+            cost += self.record(attempt.model, attempt.usage)
         return cost
 
     @property

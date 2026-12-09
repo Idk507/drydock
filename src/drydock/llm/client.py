@@ -15,6 +15,7 @@ from drydock.config import ModelTier
 from drydock.core.messages import FrozenModel, Message, Usage, freeze_json, thaw_json
 
 __all__ = [
+    "AttemptUsage",
     "LLMClient",
     "LLMError",
     "LLMResponse",
@@ -73,13 +74,24 @@ class ToolDefinition(FrozenModel):
         return thawed
 
 
+class AttemptUsage(FrozenModel):
+    """Tokens one model used on a request that was not the one that answered."""
+
+    model: str
+    usage: Usage
+
+
 class LLMResponse(FrozenModel):
     """One model reply."""
 
     message: Message  # an assistant message, ready to append to the conversation
     stop_reason: LLMStopReason
-    usage: Usage
+    usage: Usage  # the answering model's tokens only
     model: str  # the model id that actually answered; pricing needs it
+    # Other attempts made for this reply (e.g. a model that declined before a server-side
+    # fallback answered). They can be billed too, at their own model's rates, so cost
+    # accounting must include them (`CostLedger.record_response` does).
+    other_attempts: tuple[AttemptUsage, ...] = ()
 
     @model_validator(mode="after")
     def _check(self) -> Self:
