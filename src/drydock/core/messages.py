@@ -177,7 +177,6 @@ _IMMUTABLE_LEAVES = (
     float,
     complex,
     bool,
-    Enum,
     Decimal,
     UUID,
     PurePath,
@@ -216,6 +215,9 @@ def _mutable_part(value: Any, path: str) -> str | None:
             if found is not None:
                 return found
         return None
+    if isinstance(value, Enum):
+        # A member's value can be a mutable list or dict, so check what backs it.
+        return _mutable_part(value.value, f"{path}.value")
     if value is None or isinstance(value, _IMMUTABLE_LEAVES):
         return None
     # Anything else (a user-defined object, say) is unknown: it may be changed later.

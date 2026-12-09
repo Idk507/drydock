@@ -364,3 +364,21 @@ def test_result_rejects_unknown_mutable_objects_but_allows_plain_values() -> Non
 
     for good in (None, "x", 1, 2.5, True, b"b", Decimal("1.5"), datetime(2026, 1, 1), (1, "a")):
         AgentResult(agent="a", stop_reason="final", output=Wrapped(value=good), summary="s")
+
+
+def test_result_checks_what_backs_an_enum() -> None:
+    from enum import Enum
+
+    class Plain(Enum):
+        A = "a"
+
+    class Backed(Enum):
+        A = [1, 2]  # noqa: RUF012
+
+    class Wrapped(FrozenModel):
+        model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
+        choice: Any
+
+    AgentResult(agent="a", stop_reason="final", output=Wrapped(choice=Plain.A), summary="s")
+    with pytest.raises(ValidationError, match="mutable list"):
+        AgentResult(agent="a", stop_reason="final", output=Wrapped(choice=Backed.A), summary="s")
