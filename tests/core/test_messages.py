@@ -1,9 +1,10 @@
 """Tests for drydock.core.messages."""
 
 from collections.abc import Mapping
+from types import MappingProxyType
 
 import pytest
-from pydantic import BaseModel, Field, JsonValue, ValidationError
+from pydantic import BaseModel, Field, JsonValue, ValidationError, field_serializer, field_validator
 
 from drydock.core.messages import (
     AgentResult,
@@ -20,7 +21,18 @@ class Report(FrozenModel):
     """Stands in for a real output schema such as TriageReport."""
 
     verdict: str
-    notes: dict[str, str] = Field(default_factory=dict)
+    # validate_default: a default is not validated otherwise, so it would stay a plain dict.
+    notes: Mapping[str, str] = Field(default_factory=dict, validate_default=True)
+    files: tuple[str, ...] = ()
+
+    @field_validator("notes", mode="after")
+    @classmethod
+    def _freeze_notes(cls, value: Mapping[str, str]) -> Mapping[str, str]:
+        return MappingProxyType(dict(value))  # a read-only copy
+
+    @field_serializer("notes")
+    def _thaw_notes(self, value: Mapping[str, str]) -> dict[str, str]:
+        return dict(value)  # back to plain JSON
 
 
 CALL = ToolCall(id="call_1", name="fs.read", arguments={"path": "src/app.py", "lines": [1, 20]})
@@ -137,21 +149,66 @@ def test_result_rejects_a_mutable_output_model() -> None:
     class LooseReport(BaseModel):
         verdict: str
 
-    with pytest.raises(ValidationError, match="must be frozen"):
+    with pytest.raises(ValidationError, match="not a frozen model"):
         AgentResult[LooseReport](
             agent="triage", stop_reason="final", output=LooseReport(verdict="bug"), summary="s"
         )
 
 
-def test_result_keeps_its_own_copy_of_output() -> None:
-    report = Report(verdict="bug", notes={"file": "src/app.py"})
-    result = AgentResult[Report](agent="triage", stop_reason="final", output=report, summary="s")
+def test_a_valid_output_cannot_be_changed_afterwards() -> None:
+    notes = {"file": "src/app.py"}
+    result = AgentResult[Report](
+        agent="triage",
+        stop_reason="final",
+        output=Report(verdict="bug", notes=notes),
+        summary="s",
+    )
 
-    report.notes["file"] = "changed by the caller"
+    notes["file"] = "changed by the caller"  # the model took its own read-only copy
 
     assert result.output is not None
-    assert result.output is not report
     assert result.output.notes == {"file": "src/app.py"}
+    with pytest.raises(TypeError):
+        result.output.notes["file"] = "changed"  # type: ignore[index]
+
+
+def test_result_rejects_mutable_containers_in_the_output() -> None:
+    class ListReport(FrozenModel):
+        files: list[str]
+
+    class DictReport(FrozenModel):
+        notes: dict[str, str]
+
+    class Inner(FrozenModel):
+        tags: set[str]
+
+    class Nested(FrozenModel):
+        inner: tuple[Inner, ...]
+
+    outputs: list[BaseModel] = [
+        ListReport(files=["a.py"]),
+        DictReport(notes={"k": "v"}),
+        Nested(inner=(Inner(tags={"x"}),)),
+    ]
+    for output in outputs:
+        with pytest.raises(ValidationError, match="deeply immutable"):
+            AgentResult(agent="triage", stop_reason="final", output=output, summary="s")
+
+
+def test_result_rejects_a_mutable_model_nested_in_the_output() -> None:
+    class Loose(BaseModel):
+        verdict: str
+
+    class Holder(FrozenModel):
+        loose: Loose
+
+    with pytest.raises(ValidationError, match="not a frozen model"):
+        AgentResult(
+            agent="triage",
+            stop_reason="final",
+            output=Holder(loose=Loose(verdict="x")),
+            summary="s",
+        )
 
 
 # --- Duplicate tool-call ids ---

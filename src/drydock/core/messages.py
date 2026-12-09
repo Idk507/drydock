@@ -169,13 +169,40 @@ class Usage(FrozenModel):
 StopReason = Literal["final", "max_turns", "budget", "error"]
 
 
+def _mutable_part(value: Any, path: str) -> str | None:
+    """Describe the first part of `value` that can still be changed, or None if there is none."""
+    if isinstance(value, BaseModel):
+        if not type(value).model_config.get("frozen"):
+            return f"{path} is not a frozen model"
+        for name in type(value).model_fields:
+            found = _mutable_part(getattr(value, name), f"{path}.{name}")
+            if found is not None:
+                return found
+        return None
+    if isinstance(value, list | dict | set | bytearray):
+        return f"{path} is a mutable {type(value).__name__}"
+    if isinstance(value, Mapping):  # a read-only mapping: check what it holds
+        for key, item in value.items():
+            found = _mutable_part(item, f"{path}[{key!r}]")
+            if found is not None:
+                return found
+        return None
+    if isinstance(value, tuple | frozenset):
+        for index, item in enumerate(value):
+            found = _mutable_part(item, f"{path}[{index}]")
+            if found is not None:
+                return found
+    return None
+
+
 class AgentResult[T: BaseModel](FrozenModel):
     """The typed summary a subagent hands its parent. The parent never sees the transcript."""
 
     agent: str
     stop_reason: StopReason
     # The agent's output schema, e.g. AgentResult[TriageReport]. Set only when it finished.
-    # It must be a frozen model, and the result keeps its own deep copy.
+    # It must be deeply immutable: a frozen model holding only tuples, frozensets and read-only
+    # mappings (checked below).
     output: T | None = None
     summary: str  # a short note for the parent, also shown in reports
     usage: Usage = Usage()
@@ -189,11 +216,13 @@ class AgentResult[T: BaseModel](FrozenModel):
         if self.stop_reason != "final" and self.output is not None:
             raise ValueError(f"a result that stopped on {self.stop_reason!r} can't carry output")
         if self.output is not None:
-            if not type(self.output).model_config.get("frozen"):
+            # Deeply immutable, so a reference the caller kept can't change the result later and
+            # the trace of it stays true. (Nothing is copied: there is nothing to change.)
+            problem = _mutable_part(self.output, type(self.output).__name__)
+            if problem is not None:
                 raise ValueError(
-                    f"{type(self.output).__name__} must be frozen; inherit from FrozenModel"
+                    f"{problem}. An agent's output must be deeply immutable: inherit from "
+                    "FrozenModel and use tuples, frozensets or read-only mappings "
+                    "(such as MappingProxyType) instead of lists, dicts and sets"
                 )
-            # The caller may still hold the object it passed in: keep a copy it can't reach.
-            # object.__setattr__ because the model itself is frozen.
-            object.__setattr__(self, "output", self.output.model_copy(deep=True))
         return self
