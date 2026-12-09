@@ -7,7 +7,15 @@ from types import MappingProxyType
 from typing import Any
 
 import pytest
-from pydantic import BaseModel, Field, JsonValue, ValidationError, field_serializer, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    ValidationError,
+    field_serializer,
+    field_validator,
+)
 
 from drydock.core.messages import (
     AgentResult,
@@ -336,3 +344,23 @@ def test_result_rejects_mappings_that_are_not_frozen_dicts() -> None:
         summary="s",
     )
     assert ok.output is not None
+
+
+def test_result_rejects_unknown_mutable_objects_but_allows_plain_values() -> None:
+    class Box:
+        def __init__(self) -> None:
+            self.items: list[int] = []
+
+    class Wrapped(FrozenModel):
+        model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
+        value: Any
+
+    for bad in (Box(), (1, Box()), frozenset({("a", Box())})):
+        with pytest.raises(ValidationError, match="immutable"):
+            AgentResult(agent="a", stop_reason="final", output=Wrapped(value=bad), summary="s")
+
+    from datetime import datetime
+    from decimal import Decimal
+
+    for good in (None, "x", 1, 2.5, True, b"b", Decimal("1.5"), datetime(2026, 1, 1), (1, "a")):
+        AgentResult(agent="a", stop_reason="final", output=Wrapped(value=good), summary="s")
