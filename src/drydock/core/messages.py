@@ -175,12 +175,16 @@ def _mutable_part(value: Any, path: str) -> str | None:
         return None
     if isinstance(value, list | dict | set | bytearray):
         return f"{path} is a mutable {type(value).__name__}"
-    if isinstance(value, Mapping):  # a read-only mapping: check what it holds
+    if isinstance(value, FrozenDict):  # the one mapping known to be read-only: check its values
         for key, item in value.items():
             found = _mutable_part(item, f"{path}[{key!r}]")
             if found is not None:
                 return found
         return None
+    if isinstance(value, Mapping):
+        # UserDict and friends can be changed; even a MappingProxyType only hides a dict that
+        # whoever made it may still hold. Only FrozenDict owns its data.
+        return f"{path} is a {type(value).__name__}, which may be mutable"
     if isinstance(value, tuple | frozenset):
         for index, item in enumerate(value):
             found = _mutable_part(item, f"{path}[{index}]")
@@ -195,8 +199,8 @@ class AgentResult[T: FrozenModel](FrozenModel):
     agent: str
     stop_reason: StopReason
     # The agent's output schema, e.g. AgentResult[TriageReport]. Set only when it finished.
-    # It must be deeply immutable: a frozen model holding only tuples, frozensets and read-only
-    # mappings (checked below).
+    # It must be deeply immutable: a frozen model holding only tuples, frozensets and FrozenDicts
+    # (checked below).
     output: T | None = None
     summary: str  # a short note for the parent, also shown in reports
     usage: Usage = Usage()
@@ -216,7 +220,7 @@ class AgentResult[T: FrozenModel](FrozenModel):
             if problem is not None:
                 raise ValueError(
                     f"{problem}. An agent's output must be deeply immutable: inherit from "
-                    "FrozenModel and use tuples, frozensets or read-only mappings "
-                    "(such as FrozenDict) instead of lists, dicts and sets"
+                    "FrozenModel and use tuples, frozensets and FrozenDict instead of "
+                    "lists, dicts, sets and other mappings"
                 )
         return self

@@ -1,7 +1,10 @@
 """Tests for drydock.core.messages."""
 
 import pickle
+from collections import UserDict
 from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Any
 
 import pytest
 from pydantic import BaseModel, Field, JsonValue, ValidationError, field_serializer, field_validator
@@ -311,3 +314,25 @@ def test_a_final_result_can_hold_a_deep_copied_output() -> None:
     report = Report(verdict="bug", notes={"file": "a.py"})
 
     assert report.model_copy(deep=True) == report
+
+
+def test_result_rejects_mappings_that_are_not_frozen_dicts() -> None:
+    class Wrapped(FrozenModel):
+        notes: Any
+
+    for notes in (UserDict({"k": "v"}), MappingProxyType({"k": "v"})):
+        with pytest.raises(ValidationError, match="may be mutable"):
+            AgentResult(
+                agent="triage",
+                stop_reason="final",
+                output=Wrapped(notes=notes),
+                summary="s",
+            )
+
+    ok = AgentResult(
+        agent="triage",
+        stop_reason="final",
+        output=Wrapped(notes=FrozenDict({"k": ("v",)})),
+        summary="s",
+    )
+    assert ok.output is not None
