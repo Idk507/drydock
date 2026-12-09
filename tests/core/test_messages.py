@@ -1,13 +1,14 @@
 """Tests for drydock.core.messages."""
 
+import pickle
 from collections.abc import Mapping
-from types import MappingProxyType
 
 import pytest
 from pydantic import BaseModel, Field, JsonValue, ValidationError, field_serializer, field_validator
 
 from drydock.core.messages import (
     AgentResult,
+    FrozenDict,
     FrozenModel,
     Message,
     ToolCall,
@@ -27,7 +28,7 @@ class Report(FrozenModel):
     @field_validator("notes", mode="after")
     @classmethod
     def _freeze_notes(cls, value: Mapping[str, str]) -> Mapping[str, str]:
-        return MappingProxyType(dict(value))  # a read-only copy
+        return FrozenDict(value)  # a read-only copy
 
     @field_serializer("notes")
     def _thaw_notes(self, value: Mapping[str, str]) -> dict[str, str]:
@@ -149,7 +150,7 @@ def test_result_rejects_a_mutable_output_model() -> None:
         verdict: str
 
     with pytest.raises(ValidationError, match="not a frozen model"):
-        AgentResult[LooseReport](
+        AgentResult[LooseReport](  # type: ignore[type-var]  # T is bound to FrozenModel
             agent="triage", stop_reason="final", output=LooseReport(verdict="bug"), summary="s"
         )
 
@@ -277,3 +278,36 @@ def test_models_are_frozen() -> None:
 def test_unknown_fields_are_rejected(model: type[BaseModel], fields: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
         model.model_validate(fields)
+
+
+# --- Review fixes: copies, defaults, bounds ---
+
+
+def test_a_tool_call_can_be_deep_copied_and_stays_read_only() -> None:
+    call = ToolCall(id="c", name="fs.read", arguments={"path": "a.py", "lines": [1, 2]})
+
+    copied = call.model_copy(deep=True)
+
+    assert copied == call
+    assert copied.arguments is not call.arguments
+    with pytest.raises(TypeError):
+        copied.arguments["path"] = "b.py"  # type: ignore[index]
+
+
+def test_a_tool_call_survives_pickling() -> None:
+    call = ToolCall(id="c", name="fs.read", arguments={"path": "a.py"})
+
+    assert pickle.loads(pickle.dumps(call)) == call
+
+
+def test_default_tool_arguments_are_read_only_too() -> None:
+    call = ToolCall(id="c", name="git.status")
+
+    with pytest.raises(TypeError):
+        call.arguments["x"] = 1  # type: ignore[index]
+
+
+def test_a_final_result_can_hold_a_deep_copied_output() -> None:
+    report = Report(verdict="bug", notes={"file": "a.py"})
+
+    assert report.model_copy(deep=True) == report

@@ -156,6 +156,10 @@ class Settings(BaseSettings):
         if value is None:
             return value
         url = urlsplit(value)
+        try:
+            url.port  # noqa: B018  # raises ValueError for a non-numeric or out-of-range port
+        except ValueError:
+            raise ValueError("DRYDOCK_LLM_BASE_URL has an invalid port") from None
         if url.scheme == "https" and url.hostname:
             return value
         if url.scheme == "http" and url.hostname in LOCAL_HOSTS:

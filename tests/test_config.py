@@ -306,3 +306,22 @@ def test_accepts_field_names_in_python(tmp_path: Path) -> None:
 def test_rejects_field_name_and_alias_together() -> None:
     with pytest.raises(TypeError, match="not both"):
         Settings(_env_file=None, llm_provider="openai", DRYDOCK_LLM_PROVIDER="nebius")
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://example.com:notaport/v1", "https://example.com:99999/v1", "http://localhost:-1/v1"],
+)
+def test_base_url_with_an_invalid_port_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    monkeypatch.setenv("DRYDOCK_LLM_BASE_URL", url)
+
+    with pytest.raises(ValidationError, match="invalid port"):
+        Settings(_env_file=None)
+
+
+def test_base_url_with_a_valid_port_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DRYDOCK_LLM_BASE_URL", "http://localhost:11434/v1")
+
+    assert Settings(_env_file=None).llm_base_url == "http://localhost:11434/v1"
