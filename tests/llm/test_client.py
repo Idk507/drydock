@@ -12,6 +12,8 @@ from drydock.llm.client import (
     LLMResponse,
     ModelTier,
     ToolDefinition,
+    redact_key,
+    wire_name_map,
 )
 
 READ_FILE = ToolDefinition(
@@ -131,3 +133,48 @@ async def test_a_client_fits_the_protocol_structurally() -> None:
 
     assert response.message.text == "ping"
     assert response.model == "echo-fast"
+
+
+# --- Tool names on the wire ---
+
+
+def tool(name: str) -> ToolDefinition:
+    return ToolDefinition(name=name, description="d", input_schema={"type": "object"})
+
+
+def test_wire_names_map_back_to_the_real_names() -> None:
+    assert wire_name_map([tool("fs.read"), tool("search")]) == {
+        "fs__read": "fs.read",
+        "search": "search",
+    }
+
+
+@pytest.mark.parametrize(("a", "b"), [("fs.read", "fs__read"), ("a._b", "a_.b")])
+def test_tools_that_share_a_wire_name_are_rejected(a: str, b: str) -> None:
+    with pytest.raises(ValueError, match="both go to the provider as"):
+        wire_name_map([tool(a), tool(b)])
+
+
+@pytest.mark.parametrize("name", ["", "has space", "slash/name", "x" * 64 + ".y"])
+def test_bad_tool_names_are_rejected(name: str) -> None:
+    with pytest.raises(ValidationError, match="tool name"):
+        tool(name)
+
+
+# --- Keeping the API key out of errors ---
+
+
+def test_redact_key_removes_an_echoed_key() -> None:
+    error = LLMError("401: bad key sk-secret-123", provider="x")
+
+    assert redact_key(error, "sk-secret-123") is True
+    assert "sk-secret-123" not in str(error)
+    assert "[redacted]" in str(error)
+
+
+def test_redact_key_leaves_clean_errors_alone() -> None:
+    error = LLMError("429: slow down", provider="x")
+
+    assert redact_key(error, "sk-secret-123") is False
+    assert redact_key(error, None) is False
+    assert str(error) == "429: slow down"

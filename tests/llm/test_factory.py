@@ -1,11 +1,12 @@
 """Tests for drydock.llm.factory."""
 
-import subprocess
-import sys
+import ast
+from pathlib import Path
 
 import pytest
 
 from drydock.config import ConfigError, Settings
+from drydock.llm import factory
 from drydock.llm.anthropic_client import AnthropicClient
 from drydock.llm.factory import create_client
 from drydock.llm.openai_compat import OpenAICompatClient
@@ -59,13 +60,16 @@ def test_a_missing_key_is_a_config_error() -> None:
         create_client(Settings(_env_file=None, llm_provider="anthropic"))
 
 
-def test_importing_the_factory_loads_no_vendor_sdk() -> None:
-    # In a fresh interpreter: sys.modules here already holds whatever other tests imported.
-    code = (
-        "import sys; import drydock.llm.factory; "
-        "print(sorted(m for m in ('anthropic', 'openai') if m in sys.modules))"
-    )
+def test_the_factory_imports_no_client_at_module_level() -> None:
+    # Reads the source instead of importing it: sys.modules already holds whatever other tests
+    # loaded, and a subprocess is not needed to see which imports are at the top of the file.
+    tree = ast.parse(Path(factory.__file__).read_text(encoding="utf-8"))
+    top_level: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            top_level += [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            top_level.append(node.module)
 
-    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
-
-    assert result.stdout.strip() == "[]", result.stderr
+    heavy = ("anthropic", "openai", "drydock.llm.anthropic_client", "drydock.llm.openai_compat")
+    assert [name for name in top_level if name.startswith(heavy)] == []

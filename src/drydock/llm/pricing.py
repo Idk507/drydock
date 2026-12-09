@@ -5,10 +5,16 @@ Prices are USD per million tokens, copied from Anthropic's pricing page
 check that page before trusting a number. Models not in the table (OpenAI, Hugging Face,
 local servers...) have no price here: they are reported as unpriced, never guessed at.
 Pass your own `prices` for them.
+
+Known gap: a cost is counted from the reply we received. If an SDK retry followed a lost
+connection and the provider had already billed the first attempt, that usage is invisible to
+us, so the real bill can be slightly higher than the ledger. Plan budgets with some margin.
 """
 
 import re
 from collections.abc import Mapping
+
+from pydantic import NonNegativeFloat
 
 from drydock.core.messages import FrozenModel, Usage
 
@@ -18,10 +24,11 @@ PRICES_AS_OF = "2026-12-09"
 class ModelPrice(FrozenModel):
     """USD per million tokens."""
 
-    input: float
-    output: float
-    cache_read: float
-    cache_write: float  # the 5-minute cache write, which is what the Anthropic client uses
+    # Never negative: a bad price must not make recorded spend go down.
+    input: NonNegativeFloat
+    output: NonNegativeFloat
+    cache_read: NonNegativeFloat
+    cache_write: NonNegativeFloat  # the 5-minute cache write, which the Anthropic client uses
     # Claude Haiku 5.5 costs more for a prompt over 100K tokens; the whole request is repriced.
     long_prompt: "ModelPrice | None" = None
 

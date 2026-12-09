@@ -91,3 +91,8 @@ def test_by_model_is_a_copy() -> None:
     ledger.by_model["claude-haiku-5-5"] = 99.0
 
     assert ledger.by_model["claude-haiku-5-5"] < 1
+
+
+def test_negative_prices_are_rejected() -> None:
+    with pytest.raises(ValueError, match="greater than or equal to 0"):
+        ModelPrice(input=-1, output=1, cache_read=0, cache_write=0)

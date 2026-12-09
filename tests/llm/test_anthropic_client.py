@@ -446,3 +446,72 @@ def test_rejects_an_endpoint_for_another_protocol() -> None:
 
     with pytest.raises(ValueError, match="anthropic endpoint"):
         AnthropicClient(wrong)
+
+
+# --- Review fixes ---
+
+
+def test_thinking_only_turn_for_another_model_is_not_sent_empty() -> None:
+    thinking_only = Message(
+        role="assistant",
+        provider_blocks=ProviderBlocks(protocol="anthropic", model=OPUS, blocks=(THINKING,)),
+    )
+
+    sent = request_for([Message(role="user", text="Hi"), thinking_only], model=HAIKU)
+
+    assert sent["messages"][1]["content"] == [{"type": "text", "text": "[no visible content]"}]
+
+
+async def test_an_echoed_api_key_never_reaches_the_error() -> None:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            401,
+            json={
+                "type": "error",
+                "error": {"type": "authentication_error", "message": "bad key test-not-a-real-key"},
+            },
+        )
+
+    with pytest.raises(LLMError) as raised:
+        await client_with(handler).complete(
+            [Message(role="user", text="Hi")], model_tier="fast", max_tokens=8
+        )
+
+    assert "test-not-a-real-key" not in str(raised.value)
+    assert raised.value.__cause__ is None  # the vendor error still holds the key
+
+
+async def test_the_client_keeps_its_own_copy_of_the_model_mapping() -> None:
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, content=text_stream("ok", HAIKU)
+        )
+
+    endpoint = ENDPOINT.model_copy(update={"models": dict(ANTHROPIC_MODELS)})
+    sdk = anthropic.AsyncAnthropic(
+        api_key="k",
+        max_retries=0,
+        http_client=anthropic.DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
+    )
+    client = AnthropicClient(endpoint, sdk=sdk)
+
+    endpoint.models["fast"] = "some-other-model"  # changed after the client was built
+    await client.complete([Message(role="user", text="Hi")], model_tier="fast", max_tokens=8)
+
+    assert bodies[0]["model"] == HAIKU
+
+
+def test_colliding_tool_names_are_rejected_before_sending() -> None:
+    clash = ToolDefinition(name="fs__read", description="d", input_schema={"type": "object"})
+
+    with pytest.raises(ValueError, match="both go to the provider as"):
+        build_request(
+            [Message(role="user", text="Hi")],
+            [READ_FILE, clash],
+            model=OPUS,
+            max_tokens=10,
+            fallbacks=False,
+        )

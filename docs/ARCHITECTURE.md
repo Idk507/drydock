@@ -27,7 +27,7 @@ src/drydock/
   llm/
     client.py            # LLMClient protocol + factory
     anthropic_client.py
-    openai_compat.py     # OpenAI, Hugging Face, Nebius and any OpenAI-compatible endpoint
+    openai_compat.py     # OpenAI, Hugging Face, Nebius, NVIDIA and any OpenAI-compatible endpoint
     pricing.py           # cost ledger
   core/
     messages.py          # Message, ToolCall, ToolResult, AgentResult (pydantic)

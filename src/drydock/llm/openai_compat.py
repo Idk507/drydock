@@ -15,7 +15,15 @@ from openai import AsyncOpenAI
 
 from drydock.config import LLMEndpoint, ModelTier
 from drydock.core.messages import Message, ToolCall, Usage, thaw_json
-from drydock.llm.client import LLMError, LLMResponse, LLMStopReason, ToolDefinition, wire_name
+from drydock.llm.client import (
+    LLMError,
+    LLMResponse,
+    LLMStopReason,
+    ToolDefinition,
+    redact_key,
+    wire_name,
+    wire_name_map,
+)
 
 PROTOCOL = "openai"
 
@@ -47,6 +55,7 @@ def build_request(
     # the older `max_tokens`.
     request["max_completion_tokens" if provider == "openai" else "max_tokens"] = max_tokens
     if tools:
+        wire_name_map(tools)  # raises if two tools would share a provider-side name
         request["tools"] = [
             {
                 "type": "function",
@@ -108,7 +117,7 @@ def parse_response(
     tool_calls = _parse_tool_calls(
         message.get("tool_calls") or [],
         provider=provider,
-        names={wire_name(tool.name): tool.name for tool in tools},
+        names=wire_name_map(tools),
         cut_off=stop == "max_tokens",
     )
     # Some servers say "stop" even when they ask for tools.
@@ -208,7 +217,7 @@ class OpenAICompatClient:
                 f"OpenAICompatClient needs an openai endpoint, got {endpoint.protocol}"
             )
         self._provider = endpoint.provider
-        self._models = endpoint.models
+        self._models = dict(endpoint.models)  # our own copy: later changes can't reroute calls
         self._key = endpoint.api_key.get_secret_value() if endpoint.api_key else None
         if sdk is None:
             # Local servers need no key but the SDK insists on one. The placeholder also stops
@@ -233,10 +242,9 @@ class OpenAICompatClient:
             completion = await self._sdk.chat.completions.create(**request)
         except openai.OpenAIError as error:
             wrapped = map_error(error, provider=self._provider)
-            if self._key and self._key in str(wrapped):  # a server that echoes the key back
-                wrapped.args = (str(wrapped).replace(self._key, "[redacted]"),)
-                raise wrapped from None  # the original error still holds the key
-            raise wrapped from error
+            # A server that echoes the key back must not leak it, here or via the chained error.
+            leaked = redact_key(wrapped, self._key)
+            raise wrapped from (None if leaked else error)
         if not isinstance(completion, openai.BaseModel):
             raise LLMError(
                 f"{self._provider} did not return JSON; check the base URL", provider=self._provider

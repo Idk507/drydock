@@ -13,7 +13,15 @@ from anthropic import AsyncAnthropic
 
 from drydock.config import LLMEndpoint, ModelTier
 from drydock.core.messages import Message, ProviderBlocks, ToolCall, Usage, thaw_json
-from drydock.llm.client import LLMError, LLMResponse, LLMStopReason, ToolDefinition, wire_name
+from drydock.llm.client import (
+    LLMError,
+    LLMResponse,
+    LLMStopReason,
+    ToolDefinition,
+    redact_key,
+    wire_name,
+    wire_name_map,
+)
 
 PROTOCOL = "anthropic"
 
@@ -63,6 +71,7 @@ def build_request(
     if system:
         request["system"] = system
     if tools:
+        wire_name_map(tools)  # raises if two tools would share a provider-side name
         request["tools"] = [
             {
                 "name": wire_name(tool.name),
@@ -123,6 +132,10 @@ def _assistant_content(message: Message, model: str) -> list[dict[str, Any]]:
                 "input": thaw_json(call.arguments),
             }
         )
+    if not content:
+        # A reply that held only thinking blocks, now going to a model that can't read them.
+        # The API rejects an empty assistant turn.
+        content.append({"type": "text", "text": "[no visible content]"})
     return content
 
 
@@ -131,7 +144,7 @@ def _assistant_content(message: Message, model: str) -> list[dict[str, Any]]:
 
 def parse_response(reply: Mapping[str, Any], tools: Sequence[ToolDefinition] = ()) -> LLMResponse:
     """Build an `LLMResponse` from a Messages API reply (as a plain dict)."""
-    names = {wire_name(tool.name): tool.name for tool in tools}  # "fs__read" -> "fs.read"
+    names = wire_name_map(tools)  # "fs__read" -> "fs.read"
     blocks: list[dict[str, Any]] = list(reply.get("content") or [])
     stop = _STOP_REASONS.get(str(reply.get("stop_reason")), "other")
 
@@ -212,11 +225,11 @@ class AnthropicClient:
             raise ValueError(
                 f"AnthropicClient needs an anthropic endpoint, got {endpoint.protocol}"
             )
-        self._models = endpoint.models
+        self._models = dict(endpoint.models)  # our own copy: later changes can't reroute calls
         self._fallbacks = fallbacks
+        self._key = endpoint.api_key.get_secret_value() if endpoint.api_key else None
         if sdk is None:
-            key = endpoint.api_key.get_secret_value() if endpoint.api_key else None
-            sdk = AsyncAnthropic(api_key=key, base_url=endpoint.base_url)
+            sdk = AsyncAnthropic(api_key=self._key, base_url=endpoint.base_url)
         self._sdk = sdk
 
     async def complete(
@@ -239,5 +252,8 @@ class AnthropicClient:
             async with self._sdk.beta.messages.stream(**request) as stream:
                 final = await stream.get_final_message()
         except anthropic.AnthropicError as error:
-            raise map_error(error) from error
+            wrapped = map_error(error)
+            # A server that echoes the key back must not leak it, here or via the chained error.
+            leaked = redact_key(wrapped, self._key)
+            raise wrapped from (None if leaked else error)
         return parse_response(final.to_dict(), tools)

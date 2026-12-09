@@ -119,7 +119,15 @@ class LLMEndpoint(BaseModel):
     protocol: LLMProtocol
     base_url: str | None
     api_key: SecretStr | None
-    models: dict[ModelTier, str]  # every tier is present
+    models: dict[ModelTier, str]  # every tier is present (checked below); clients copy it
+
+    @field_validator("models")
+    @classmethod
+    def _every_tier(cls, value: dict[ModelTier, str]) -> dict[ModelTier, str]:
+        missing = [tier for tier in MODEL_TIERS if not value.get(tier)]
+        if missing:
+            raise ValueError(f"models needs an id for every tier; missing {missing}")
+        return value
 
 
 class Settings(BaseSettings):

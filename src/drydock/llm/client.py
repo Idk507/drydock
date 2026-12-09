@@ -5,6 +5,7 @@ back. Which vendor answered is invisible outside `llm/`: vendor types never leav
 and vendor errors are wrapped in `LLMError`.
 """
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import Literal, Protocol, Self
 
@@ -20,11 +21,18 @@ __all__ = [
     "LLMStopReason",
     "ModelTier",
     "ToolDefinition",
+    "redact_key",
+    "wire_name",
+    "wire_name_map",
 ]
 
 # Vendors' stop reasons, normalised. A refusal is a normal result: the agent loop decides
 # what to do with it.
 LLMStopReason = Literal["end_turn", "tool_use", "max_tokens", "refusal", "other"]
+
+
+_TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+_MAX_WIRE_NAME = 64  # the shortest limit among the APIs
 
 
 def wire_name(tool_name: str) -> str:
@@ -37,6 +45,17 @@ class ToolDefinition(FrozenModel):
 
     name: str
     description: str
+
+    @field_validator("name")
+    @classmethod
+    def _check_name(cls, value: str) -> str:
+        if not _TOOL_NAME.fullmatch(value) or len(wire_name(value)) > _MAX_WIRE_NAME:
+            raise ValueError(
+                f"tool name {value!r} must use only letters, digits, '_', '-' and '.', and be "
+                f"at most {_MAX_WIRE_NAME} characters once each '.' becomes '__'"
+            )
+        return value
+
     # JSON Schema of the tool's input object. Stored read-only.
     input_schema: Mapping[str, JsonValue]
 
@@ -71,6 +90,23 @@ class LLMResponse(FrozenModel):
         return self
 
 
+def wire_name_map(tools: Sequence[ToolDefinition]) -> dict[str, str]:
+    """Wire name -> real name for the offered tools. Raises if two tools share a wire name.
+
+    Dots become "__", so "fs.read" and "fs__read" (or "a._b" and "a_.b") would be told apart
+    by us but not by the provider, and a call could reach the wrong tool.
+    """
+    names: dict[str, str] = {}
+    for tool in tools:
+        wire = wire_name(tool.name)
+        if wire in names and names[wire] != tool.name:
+            raise ValueError(
+                f"tools {names[wire]!r} and {tool.name!r} both go to the provider as {wire!r}"
+            )
+        names[wire] = tool.name
+    return names
+
+
 class LLMError(Exception):
     """Any failure talking to a provider, after the SDK's own retries.
 
@@ -90,6 +126,18 @@ class LLMError(Exception):
         self.provider = provider
         self.status_code = status_code
         self.retryable = retryable
+
+
+def redact_key(error: LLMError, key: str | None) -> bool:
+    """Remove the API key from `error`'s message if a server echoed it back.
+
+    Returns True if it was there. The caller must then not chain the vendor exception
+    (`raise error from None`): that exception still holds the key.
+    """
+    if not key or key not in str(error):
+        return False
+    error.args = (str(error).replace(key, "[redacted]"),)
+    return True
 
 
 class LLMClient(Protocol):

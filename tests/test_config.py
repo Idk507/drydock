@@ -5,7 +5,14 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from drydock.config import ANTHROPIC_MODELS, DRYDOCK_ROOT, PRESETS, ConfigError, Settings
+from drydock.config import (
+    ANTHROPIC_MODELS,
+    DRYDOCK_ROOT,
+    PRESETS,
+    ConfigError,
+    LLMEndpoint,
+    Settings,
+)
 
 ENV_NAMES = [
     "ANTHROPIC_API_KEY",
@@ -367,3 +374,14 @@ def test_accepts_field_names_in_python(tmp_path: Path) -> None:
 def test_rejects_field_name_and_alias_together() -> None:
     with pytest.raises(TypeError, match="not both"):
         Settings(_env_file=None, llm_provider="openai", DRYDOCK_LLM_PROVIDER="nebius")
+
+
+def test_an_endpoint_needs_every_model_tier() -> None:
+    with pytest.raises(ValidationError, match="every tier"):
+        LLMEndpoint(
+            provider="openai",
+            protocol="openai",
+            base_url=None,
+            api_key=None,
+            models={"fast": "small"},  # type: ignore[dict-item]
+        )
