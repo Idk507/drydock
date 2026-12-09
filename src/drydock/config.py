@@ -9,9 +9,11 @@ at its own base URL, so adding one is a new row in `PRESETS`, not a new client.
 
 `.env` is read only from Drydock's own folder, never from the current directory: Drydock runs
 against other people's repositories, and a `.env` in one of them must not be able to point a key
-at a server of its choosing.
+at a server of its choosing. An installed copy, which has no checkout, sets `DRYDOCK_ENV_FILE`
+(an absolute path, in the real environment) to name its `.env`.
 """
 
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
@@ -23,6 +25,23 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # src/drydock/config.py -> the checkout root, where `.env.example` lives.
 DRYDOCK_ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE = DRYDOCK_ROOT / ".env"
+# For an installed (non-editable) copy, where DRYDOCK_ROOT is inside site-packages: point at the
+# `.env` to use. Read from the process environment only, never from a `.env` file itself.
+ENV_FILE_VARIABLE = "DRYDOCK_ENV_FILE"
+
+
+def resolve_env_file() -> Path:
+    """The `.env` to read: `DRYDOCK_ENV_FILE` if set (absolute, must exist), else Drydock's own."""
+    chosen = os.environ.get(ENV_FILE_VARIABLE)
+    if not chosen:
+        return ENV_FILE
+    path = Path(chosen)
+    if not path.is_absolute():
+        raise ConfigError(f"{ENV_FILE_VARIABLE} must be an absolute path, got {chosen!r}")
+    if not path.is_file():
+        raise ConfigError(f"{ENV_FILE_VARIABLE} points at {path}, which is not a file")
+    return path
+
 
 # Plain http:// is allowed only to this machine, so a key never crosses a network unencrypted.
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -136,6 +155,8 @@ class Settings(BaseSettings):
                 if alias in values:
                     raise TypeError(f"give {name} or {alias}, not both")
                 values[alias] = values.pop(name)
+        # Tests pass `_env_file=None` to skip `.env`; otherwise honour DRYDOCK_ENV_FILE.
+        values.setdefault("_env_file", resolve_env_file())
         super().__init__(**values)
 
     @field_validator("log_level", mode="before")

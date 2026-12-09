@@ -5,7 +5,14 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from drydock.config import DRYDOCK_ROOT, PRESETS, ConfigError, Settings
+from drydock.config import (
+    DRYDOCK_ROOT,
+    ENV_FILE,
+    PRESETS,
+    ConfigError,
+    Settings,
+    resolve_env_file,
+)
 
 ENV_NAMES = [
     "ANTHROPIC_API_KEY",
@@ -325,3 +332,36 @@ def test_base_url_with_a_valid_port_is_accepted(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setenv("DRYDOCK_LLM_BASE_URL", "http://localhost:11434/v1")
 
     assert Settings(_env_file=None).llm_base_url == "http://localhost:11434/v1"
+
+
+def test_env_file_variable_names_the_env_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    env = tmp_path / "custom.env"
+    env.write_text("DRYDOCK_LOG_LEVEL=DEBUG\n", encoding="utf-8")
+    monkeypatch.delenv("DRYDOCK_LOG_LEVEL", raising=False)
+    monkeypatch.setenv("DRYDOCK_ENV_FILE", str(env))
+
+    assert Settings().log_level == "DEBUG"
+
+
+def test_env_file_variable_must_be_absolute(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DRYDOCK_ENV_FILE", "relative.env")
+
+    with pytest.raises(ConfigError, match="absolute"):
+        Settings()
+
+
+def test_env_file_variable_must_point_at_a_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("DRYDOCK_ENV_FILE", str(tmp_path / "missing.env"))
+
+    with pytest.raises(ConfigError, match="not a file"):
+        Settings()
+
+
+def test_without_the_variable_the_checkout_env_is_used(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DRYDOCK_ENV_FILE", raising=False)
+
+    assert resolve_env_file() == ENV_FILE
