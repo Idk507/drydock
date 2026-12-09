@@ -6,8 +6,8 @@ can't be edited after it was logged, so a replay matches the trace), rejects unk
 misspelt field fails loudly), and round-trips through JSON (traces and resume depend on that).
 """
 
-from collections.abc import Mapping
-from types import MappingProxyType
+import copy
+from collections.abc import Iterator, Mapping
 from typing import Any, Literal, Self
 
 from pydantic import (
@@ -29,10 +29,38 @@ class FrozenModel(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 
+class FrozenDict(Mapping[str, Any]):
+    """A read-only dict. Unlike `MappingProxyType` it can be deep-copied and pickled, which
+    `model_copy(deep=True)` and replay tooling need."""
+
+    __slots__ = ("_data",)
+
+    def __init__(self, data: Mapping[str, Any]) -> None:
+        self._data = dict(data)
+
+    def __getitem__(self, key: str) -> Any:
+        return self._data[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __repr__(self) -> str:
+        return f"FrozenDict({self._data!r})"
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "FrozenDict":
+        return FrozenDict(copy.deepcopy(self._data, memo))
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (FrozenDict, (self._data,))
+
+
 def freeze_json(value: Any) -> Any:
-    """Read-only copy of JSON data: dicts become mapping proxies, lists become tuples."""
+    """Read-only copy of JSON data: dicts become FrozenDicts, lists become tuples."""
     if isinstance(value, Mapping):
-        return MappingProxyType({key: freeze_json(item) for key, item in value.items()})
+        return FrozenDict({key: freeze_json(item) for key, item in value.items()})
     if isinstance(value, list | tuple):
         return tuple(freeze_json(item) for item in value)
     return value
@@ -53,8 +81,9 @@ class ToolCall(FrozenModel):
     id: str  # the provider's call id; the matching ToolResult echoes it
     name: str  # e.g. "fs.read"
     # The one free-form field: each tool validates it against its own schema (Session 1.3).
-    # Stored read-only, nested values included.
-    arguments: Mapping[str, JsonValue] = Field(default_factory=dict)
+    # Stored read-only, nested values included. validate_default: a default isn't validated
+    # otherwise, so an empty one would stay a plain, writable dict.
+    arguments: Mapping[str, JsonValue] = Field(default_factory=dict, validate_default=True)
 
     @field_validator("arguments", mode="after")
     @classmethod
@@ -195,7 +224,7 @@ def _mutable_part(value: Any, path: str) -> str | None:
     return None
 
 
-class AgentResult[T: BaseModel](FrozenModel):
+class AgentResult[T: FrozenModel](FrozenModel):
     """The typed summary a subagent hands its parent. The parent never sees the transcript."""
 
     agent: str
@@ -223,6 +252,6 @@ class AgentResult[T: BaseModel](FrozenModel):
                 raise ValueError(
                     f"{problem}. An agent's output must be deeply immutable: inherit from "
                     "FrozenModel and use tuples, frozensets or read-only mappings "
-                    "(such as MappingProxyType) instead of lists, dicts and sets"
+                    "(such as FrozenDict) instead of lists, dicts and sets"
                 )
         return self
