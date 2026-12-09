@@ -28,12 +28,24 @@ ENV_FILE = DRYDOCK_ROOT / ".env"
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
-LLMProvider = Literal["anthropic", "openai", "huggingface", "nebius", "openai_compatible"]
+LLMProvider = Literal["anthropic", "openai", "huggingface", "nebius", "nvidia", "openai_compatible"]
 LLMProtocol = Literal["anthropic", "openai"]
+# Agents ask for a tier, not a model id (docs/AGENTS.md); settings map tiers to ids.
+ModelTier = Literal["fast", "standard", "strong"]
+MODEL_TIERS: tuple[ModelTier, ...] = ("fast", "standard", "strong")
 
 
 class ConfigError(ValueError):
     """A setting needed for the requested action is missing or wrong."""
+
+
+# From Anthropic's current model list, checked 2026-12-05. Other providers have no defaults:
+# their catalogues are large and change often, so DRYDOCK_MODEL_* must be set for them.
+ANTHROPIC_MODELS: dict[ModelTier, str] = {
+    "fast": "claude-haiku-5-5",
+    "standard": "claude-sonnet-5-5",
+    "strong": "claude-opus-5-5",
+}
 
 
 class _Preset(NamedTuple):
@@ -43,6 +55,7 @@ class _Preset(NamedTuple):
     key_field: str
     key_env: str
     key_required: bool
+    default_models: dict[ModelTier, str] | None = None
 
 
 # Base URLs are from each provider's docs, checked 2026-12-05.
@@ -53,6 +66,7 @@ PRESETS: dict[LLMProvider, _Preset] = {
         key_field="anthropic_api_key",
         key_env="ANTHROPIC_API_KEY",
         key_required=True,
+        default_models=ANTHROPIC_MODELS,
     ),
     "openai": _Preset(
         protocol="openai",
@@ -73,6 +87,15 @@ PRESETS: dict[LLMProvider, _Preset] = {
         base_url="https://api.tokenfactory.nebius.com/v1/",
         key_field="nebius_api_key",
         key_env="NEBIUS_API_KEY",
+        key_required=True,
+    ),
+    # NVIDIA's hosted API (build.nvidia.com). The base URL is the root: the SDK adds
+    # /chat/completions itself.
+    "nvidia": _Preset(
+        protocol="openai",
+        base_url="https://integrate.api.nvidia.com/v1",
+        key_field="nvidia_api_key",
+        key_env="NVIDIA_API_KEY",
         key_required=True,
     ),
     # Groq, Together, Ollama, vLLM, LM Studio...: any server that speaks Chat Completions.
@@ -96,6 +119,7 @@ class LLMEndpoint(BaseModel):
     protocol: LLMProtocol
     base_url: str | None
     api_key: SecretStr | None
+    models: dict[ModelTier, str]  # every tier is present
 
 
 class Settings(BaseSettings):
@@ -116,6 +140,7 @@ class Settings(BaseSettings):
     openai_api_key: SecretStr | None = None
     hf_token: SecretStr | None = None
     nebius_api_key: SecretStr | None = None
+    nvidia_api_key: SecretStr | None = None
     tavily_api_key: SecretStr | None = None
     github_token: SecretStr | None = None
 
@@ -123,6 +148,13 @@ class Settings(BaseSettings):
     llm_provider: LLMProvider = Field(default="anthropic", validation_alias="DRYDOCK_LLM_PROVIDER")
     llm_base_url: str | None = Field(default=None, validation_alias="DRYDOCK_LLM_BASE_URL")
     llm_api_key: SecretStr | None = Field(default=None, validation_alias="DRYDOCK_LLM_API_KEY")
+    # Model id per tier. Override the provider's default, or required where it has none.
+    model_fast: str | None = Field(default=None, validation_alias="DRYDOCK_MODEL_FAST")
+    model_standard: str | None = Field(default=None, validation_alias="DRYDOCK_MODEL_STANDARD")
+    model_strong: str | None = Field(default=None, validation_alias="DRYDOCK_MODEL_STRONG")
+    # Claude's safety classifiers can decline a request; with this on, the API re-runs a declined
+    # request on another model server-side (only for models that support it).
+    anthropic_fallbacks: bool = Field(default=True, validation_alias="DRYDOCK_ANTHROPIC_FALLBACKS")
     runs_dir: Path = Field(default=Path("runs"), validation_alias="DRYDOCK_RUNS_DIR")
     log_level: LogLevel = Field(default="INFO", validation_alias="DRYDOCK_LOG_LEVEL")
 
@@ -182,10 +214,26 @@ class Settings(BaseSettings):
                 "in the environment or in .env."
             )
 
+        defaults = preset.default_models or {}
+        models: dict[ModelTier, str] = {}
+        missing: list[str] = []
+        for tier in MODEL_TIERS:
+            model = getattr(self, f"model_{tier}") or defaults.get(tier)
+            if model is None:
+                missing.append(f"DRYDOCK_MODEL_{tier.upper()}")
+            else:
+                models[tier] = model
+        if missing:
+            raise ConfigError(
+                f"DRYDOCK_LLM_PROVIDER={self.llm_provider} has no default models: "
+                f"set {', '.join(missing)} to model ids from the provider's catalogue."
+            )
+
         return LLMEndpoint(
             provider=self.llm_provider,
             protocol=preset.protocol,
             base_url=base_url,
+            models=models,
             api_key=api_key,
         )
 

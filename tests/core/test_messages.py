@@ -9,6 +9,7 @@ from drydock.core.messages import (
     AgentResult,
     FrozenModel,
     Message,
+    ProviderBlocks,
     ToolCall,
     ToolResult,
     Usage,
@@ -220,3 +221,42 @@ def test_models_are_frozen() -> None:
 def test_unknown_fields_are_rejected(model: type[BaseModel], fields: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
         model.model_validate(fields)
+
+
+# --- Provider blocks (opaque vendor content, e.g. thinking blocks) ---
+
+BLOCKS = ProviderBlocks(
+    protocol="anthropic",
+    model="claude-opus-5-5",
+    blocks=({"type": "thinking", "thinking": "", "signature": "abc"},),
+)
+
+
+def test_provider_blocks_round_trip() -> None:
+    message = Message(role="assistant", text="Done.", tool_calls=(CALL,), provider_blocks=BLOCKS)
+
+    assert Message.model_validate_json(message.model_dump_json()) == message
+
+
+def test_assistant_may_carry_only_provider_blocks() -> None:
+    # e.g. a reply cut off at max_tokens while the model was still thinking.
+    assert Message(role="assistant", provider_blocks=BLOCKS).text is None
+
+
+@pytest.mark.parametrize("role", ["user", "system", "tool"])
+def test_only_assistant_carries_provider_blocks(role: str) -> None:
+    fields: dict[str, object] = {"role": role, "provider_blocks": BLOCKS}
+    if role == "tool":
+        fields["tool_result"] = RESULT
+    else:
+        fields["text"] = "hi"
+
+    with pytest.raises(ValidationError, match="provider_blocks"):
+        Message.model_validate(fields)
+
+
+def test_provider_blocks_are_read_only() -> None:
+    block = BLOCKS.blocks[0]
+
+    with pytest.raises(TypeError):
+        block["signature"] = "forged"  # type: ignore[index]

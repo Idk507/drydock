@@ -46,9 +46,9 @@ jobs:
       - name: Check formatting
         run: uv run ruff format --check .
 
-      # Strict typing on the harness core and the settings. sandbox/ joins in Phase 2.
+      # Strict typing on the harness core, the settings and the LLM clients. sandbox/ joins in Phase 2.
       - name: Type check
-        run: uv run mypy --strict src/drydock/core src/drydock/config.py
+        run: uv run mypy --strict src/drydock/core src/drydock/config.py src/drydock/llm
 
       - name: Test
         run: uv run pytest -q

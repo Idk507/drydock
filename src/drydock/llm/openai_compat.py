@@ -1,0 +1,246 @@
+"""The Chat Completions client: OpenAI and every server that speaks its API.
+
+OpenAI, Hugging Face, Nebius, Groq, Together, Ollama, vLLM... differ only in base URL, key and
+model ids, all of which `Settings.llm_endpoint()` supplies. These servers don't all support the
+same extras, so this client sends the smallest common request and reads the reply forgivingly.
+"""
+
+import json
+import uuid
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+import openai
+from openai import AsyncOpenAI
+
+from drydock.config import LLMEndpoint, ModelTier
+from drydock.core.messages import Message, ToolCall, Usage, thaw_json
+from drydock.llm.client import LLMError, LLMResponse, LLMStopReason, ToolDefinition, wire_name
+
+PROTOCOL = "openai"
+
+_STOP_REASONS: dict[str, LLMStopReason] = {
+    "stop": "end_turn",
+    "tool_calls": "tool_use",
+    "length": "max_tokens",
+    "content_filter": "refusal",
+}
+
+
+# --- Drydock messages -> Chat Completions request ---
+
+
+def build_request(
+    messages: Sequence[Message],
+    tools: Sequence[ToolDefinition],
+    *,
+    provider: str,
+    model: str,
+    max_tokens: int,
+) -> dict[str, Any]:
+    """Keyword arguments for `client.chat.completions.create(...)`."""
+    request: dict[str, Any] = {
+        "model": model,
+        "messages": [_convert_message(message) for message in messages],
+    }
+    # OpenAI's newer models only take `max_completion_tokens`; many other servers only know
+    # the older `max_tokens`.
+    request["max_completion_tokens" if provider == "openai" else "max_tokens"] = max_tokens
+    if tools:
+        request["tools"] = [
+            {
+                "type": "function",
+                "function": {
+                    "name": wire_name(tool.name),
+                    "description": tool.description,
+                    "parameters": thaw_json(tool.input_schema),
+                },
+            }
+            for tool in tools
+        ]
+    return request
+
+
+def _convert_message(message: Message) -> dict[str, Any]:
+    if message.role == "tool":
+        assert message.tool_result is not None  # guaranteed by Message
+        content = message.tool_result.content
+        if message.tool_result.is_error:
+            content = f"Error: {content}"  # the API has no error flag
+        return {"role": "tool", "tool_call_id": message.tool_result.call_id, "content": content}
+
+    converted: dict[str, Any] = {"role": message.role, "content": message.text}
+    if message.tool_calls:
+        converted["tool_calls"] = [
+            {
+                "id": call.id,
+                "type": "function",
+                "function": {
+                    "name": wire_name(call.name),
+                    "arguments": json.dumps(thaw_json(call.arguments)),
+                },
+            }
+            for call in message.tool_calls
+        ]
+    elif message.text is None:
+        converted["content"] = ""  # another provider's reply that held only its own blocks
+    return converted
+
+
+# --- Chat Completions reply -> LLMResponse ---
+
+
+def parse_response(
+    reply: Mapping[str, Any],
+    *,
+    provider: str,
+    model: str,
+    tools: Sequence[ToolDefinition] = (),
+) -> LLMResponse:
+    """Build an `LLMResponse` from a reply (as a plain dict). `model` is the one requested."""
+    choices = reply.get("choices")
+    if not choices:
+        raise LLMError(f"{provider} returned no choices", provider=provider, retryable=True)
+    message = choices[0].get("message") or {}
+    finish = str(choices[0].get("finish_reason"))
+    stop = _STOP_REASONS.get(finish, "other")
+
+    tool_calls = _parse_tool_calls(
+        message.get("tool_calls") or [],
+        provider=provider,
+        names={wire_name(tool.name): tool.name for tool in tools},
+        cut_off=stop == "max_tokens",
+    )
+    # Some servers say "stop" even when they ask for tools.
+    if tool_calls and stop == "end_turn":
+        stop = "tool_use"
+    elif not tool_calls and stop == "tool_use":
+        stop = "other"
+
+    text = message.get("content") or None
+    if message.get("refusal"):
+        stop = "refusal"
+        text = text or message["refusal"]
+    if text is None and not tool_calls:
+        text = f"[no content returned; finish_reason={finish}]"
+
+    usage = reply.get("usage") or {}
+    details = usage.get("prompt_tokens_details") or {}
+    cache_read = details.get("cached_tokens") or 0
+    cache_write = details.get("cache_write_tokens") or 0
+    # `prompt_tokens` includes the cached ones; Usage counts them separately.
+    uncached = max((usage.get("prompt_tokens") or 0) - cache_read - cache_write, 0)
+
+    return LLMResponse(
+        message=Message(role="assistant", text=text, tool_calls=tool_calls),
+        stop_reason=stop,
+        usage=Usage(
+            input_tokens=uncached,
+            output_tokens=usage.get("completion_tokens") or 0,
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
+        ),
+        model=str(reply.get("model") or model),
+    )
+
+
+def _parse_tool_calls(
+    raw_calls: Sequence[Mapping[str, Any]],
+    *,
+    provider: str,
+    names: Mapping[str, str],
+    cut_off: bool,
+) -> tuple[ToolCall, ...]:
+    calls: list[ToolCall] = []
+    seen: set[str] = set()
+    for raw in raw_calls:
+        function = raw.get("function") or {}
+        name = str(function.get("name") or "")
+        try:
+            arguments = json.loads(function.get("arguments") or "{}")
+        except json.JSONDecodeError:
+            arguments = None
+        if not name or not isinstance(arguments, dict):
+            if cut_off:
+                continue  # half-written when the token limit hit; stop_reason says so
+            raise LLMError(
+                f"{provider} returned a malformed tool call for {name or '(no name)'}",
+                provider=provider,
+                retryable=True,  # the model may get it right on another try
+            )
+        call_id = str(raw.get("id") or "")
+        if not call_id or call_id in seen:  # some local servers omit or repeat ids
+            call_id = f"call_{uuid.uuid4().hex}"
+        seen.add(call_id)
+        calls.append(ToolCall(id=call_id, name=names.get(name, name), arguments=arguments))
+    return tuple(calls)
+
+
+# --- Errors ---
+
+
+def map_error(error: openai.OpenAIError, *, provider: str) -> LLMError:
+    """Wrap an SDK error. The SDK has already retried; `retryable` says if later may work."""
+    if isinstance(error, openai.APIStatusError):
+        status = error.status_code
+        return LLMError(
+            f"{provider} API error {status}: {error.message}",
+            provider=provider,
+            status_code=status,
+            retryable=status in (408, 409, 429) or status >= 500,
+        )
+    if isinstance(error, openai.APIConnectionError):  # includes timeouts
+        return LLMError(
+            f"Could not reach {provider}: {error.message}", provider=provider, retryable=True
+        )
+    return LLMError(f"{provider} client error: {error}", provider=provider)
+
+
+# --- The client ---
+
+
+class OpenAICompatClient:
+    """`LLMClient` for any Chat Completions server."""
+
+    def __init__(self, endpoint: LLMEndpoint, *, sdk: AsyncOpenAI | None = None) -> None:
+        if endpoint.protocol != PROTOCOL:
+            raise ValueError(
+                f"OpenAICompatClient needs an openai endpoint, got {endpoint.protocol}"
+            )
+        self._provider = endpoint.provider
+        self._models = endpoint.models
+        self._key = endpoint.api_key.get_secret_value() if endpoint.api_key else None
+        if sdk is None:
+            # Local servers need no key but the SDK insists on one. The placeholder also stops
+            # the SDK picking up OPENAI_API_KEY and sending it to someone else's server.
+            sdk = AsyncOpenAI(api_key=self._key or "not-needed", base_url=endpoint.base_url)
+        self._sdk = sdk
+
+    async def complete(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolDefinition] = (),
+        model_tier: ModelTier,
+        max_tokens: int,
+    ) -> LLMResponse:
+        model = self._models[model_tier]
+        request = build_request(
+            messages, tools, provider=self._provider, model=model, max_tokens=max_tokens
+        )
+        try:
+            # Not streamed: support for streamed tool calls and usage varies between servers.
+            completion = await self._sdk.chat.completions.create(**request)
+        except openai.OpenAIError as error:
+            wrapped = map_error(error, provider=self._provider)
+            if self._key and self._key in str(wrapped):  # a server that echoes the key back
+                wrapped.args = (str(wrapped).replace(self._key, "[redacted]"),)
+                raise wrapped from None  # the original error still holds the key
+            raise wrapped from error
+        if not isinstance(completion, openai.BaseModel):
+            raise LLMError(
+                f"{self._provider} did not return JSON; check the base URL", provider=self._provider
+            )
+        return parse_response(
+            completion.to_dict(), provider=self._provider, model=model, tools=tools
+        )

@@ -29,21 +29,21 @@ class FrozenModel(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 
-def _freeze(value: Any) -> Any:
+def freeze_json(value: Any) -> Any:
     """Read-only copy of JSON data: dicts become mapping proxies, lists become tuples."""
     if isinstance(value, Mapping):
-        return MappingProxyType({key: _freeze(item) for key, item in value.items()})
+        return MappingProxyType({key: freeze_json(item) for key, item in value.items()})
     if isinstance(value, list | tuple):
-        return tuple(_freeze(item) for item in value)
+        return tuple(freeze_json(item) for item in value)
     return value
 
 
-def _thaw(value: Any) -> Any:
+def thaw_json(value: Any) -> Any:
     """Plain dicts and lists again, for JSON output."""
     if isinstance(value, Mapping):
-        return {key: _thaw(item) for key, item in value.items()}
+        return {key: thaw_json(item) for key, item in value.items()}
     if isinstance(value, tuple):
-        return [_thaw(item) for item in value]
+        return [thaw_json(item) for item in value]
     return value
 
 
@@ -59,12 +59,12 @@ class ToolCall(FrozenModel):
     @field_validator("arguments", mode="after")
     @classmethod
     def _freeze_arguments(cls, value: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
-        frozen: Mapping[str, JsonValue] = _freeze(value)
+        frozen: Mapping[str, JsonValue] = freeze_json(value)
         return frozen
 
     @field_serializer("arguments")
     def _thaw_arguments(self, value: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
-        thawed: dict[str, JsonValue] = _thaw(value)
+        thawed: dict[str, JsonValue] = thaw_json(value)
         return thawed
 
 
@@ -74,6 +74,31 @@ class ToolResult(FrozenModel):
     call_id: str
     content: str
     is_error: bool = False
+
+
+class ProviderBlocks(FrozenModel):
+    """Vendor content a client must send back unchanged on later requests.
+
+    Example: Claude's thinking blocks, which the API wants replayed within a tool loop. Only the
+    client that wrote them reads them; other clients skip them and agents never look inside.
+    """
+
+    protocol: str  # the client that produced them, e.g. "anthropic"
+    model: str  # such blocks are tied to the model that wrote them
+    blocks: tuple[Mapping[str, JsonValue], ...]
+
+    @field_validator("blocks", mode="after")
+    @classmethod
+    def _freeze_blocks(
+        cls, value: tuple[Mapping[str, JsonValue], ...]
+    ) -> tuple[Mapping[str, JsonValue], ...]:
+        frozen: tuple[Mapping[str, JsonValue], ...] = freeze_json(value)
+        return frozen
+
+    @field_serializer("blocks")
+    def _thaw_blocks(self, value: tuple[Mapping[str, JsonValue], ...]) -> list[JsonValue]:
+        thawed: list[JsonValue] = thaw_json(value)
+        return thawed
 
 
 Role = Literal["system", "user", "assistant", "tool"]
@@ -90,11 +115,15 @@ class Message(FrozenModel):
     text: str | None = None
     tool_calls: tuple[ToolCall, ...] = ()
     tool_result: ToolResult | None = None
+    # Opaque; written and read only inside llm/.
+    provider_blocks: ProviderBlocks | None = None
 
     @model_validator(mode="after")
     def _check_shape(self) -> Self:
         if self.tool_calls and self.role != "assistant":
             raise ValueError("only an assistant message can carry tool_calls")
+        if self.provider_blocks is not None and self.role != "assistant":
+            raise ValueError("only an assistant message can carry provider_blocks")
         if self.role == "tool":
             if self.tool_result is None:
                 raise ValueError("a tool message needs a tool_result")
@@ -104,8 +133,14 @@ class Message(FrozenModel):
             raise ValueError("only a tool message can carry a tool_result")
         if self.role in ("system", "user") and not self.text:
             raise ValueError(f"a {self.role} message needs text")
-        if self.role == "assistant" and not self.text and not self.tool_calls:
-            raise ValueError("an assistant message needs text or tool_calls")
+        if (
+            self.role == "assistant"
+            and not self.text
+            and not self.tool_calls
+            and self.provider_blocks is None
+        ):
+            # provider_blocks alone is allowed: a reply cut off at max_tokens may hold only them.
+            raise ValueError("an assistant message needs text, tool_calls or provider_blocks")
         ids = [call.id for call in self.tool_calls]
         if len(ids) != len(set(ids)):
             # Each result is matched to its call by id, so ids must be unique.
