@@ -8,7 +8,12 @@ misspelt field fails loudly), and round-trips through JSON (traces and resume de
 
 import copy
 from collections.abc import Iterator, Mapping
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
+from enum import Enum
+from pathlib import PurePath
 from typing import Any, Literal, Self
+from uuid import UUID
 
 from pydantic import (
     BaseModel,
@@ -198,6 +203,26 @@ class Usage(FrozenModel):
 StopReason = Literal["final", "max_turns", "budget", "error"]
 
 
+# Leaf values that can't be changed in place. Anything not listed here (or a container handled
+# below) is rejected, since an unknown object may be mutable.
+_IMMUTABLE_LEAVES = (
+    str,
+    bytes,
+    int,
+    float,
+    complex,
+    bool,
+    Enum,
+    Decimal,
+    UUID,
+    PurePath,
+    datetime,
+    date,
+    time,
+    timedelta,
+)
+
+
 def _mutable_part(value: Any, path: str) -> str | None:
     """Describe the first part of `value` that can still be changed, or None if there is none."""
     if isinstance(value, BaseModel):
@@ -225,7 +250,11 @@ def _mutable_part(value: Any, path: str) -> str | None:
             found = _mutable_part(item, f"{path}[{index}]")
             if found is not None:
                 return found
-    return None
+        return None
+    if value is None or isinstance(value, _IMMUTABLE_LEAVES):
+        return None
+    # Anything else (a user-defined object, say) is unknown: it may be changed later.
+    return f"{path} is a {type(value).__name__}, which isn't known to be immutable"
 
 
 class AgentResult[T: FrozenModel](FrozenModel):
