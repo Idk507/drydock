@@ -6,7 +6,7 @@ change is within the size budget. Among accepted patches the smallest wins.
 """
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from difflib import unified_diff
 from uuid import uuid4
 
@@ -76,10 +76,11 @@ async def verify(
     base: ExecSandbox,
     hint: str,
     changes: Mapping[str, str],
-    test_path: str,
+    test_paths: str | Sequence[str],
     baseline: Baseline,
 ) -> Attempt:
-    """`base` is the unfixed code plus the reproduction test."""
+    """`base` is the unfixed code plus the failing tests, found in `test_paths`."""
+    paths = [test_paths] if isinstance(test_paths, str) else list(test_paths)
     files_before, unreadable = await _originals(base, changes)
     # Keep each file's line endings and byte-order mark: a model writes plain "\n".
     changes = {path: _like(files_before.get(path), text) for path, text in changes.items()}
@@ -106,7 +107,7 @@ async def verify(
         return attempt("no source file was changed")
     if files > MAX_CHANGED_FILES or lines > MAX_CHANGED_LINES:
         return attempt(f"too large: {lines} lines in {files} files")
-    repro = await run_suite(base, changes, test_path)
+    repro = await run_suite(base, changes, *paths)
     # A skipped test isn't a passing one: every test that failed before must now pass.
     if repro is None or repro.code != 0 or not baseline.repro_failed <= set(repro.passed):
         return attempt("the reproduction test does not pass")
