@@ -1,0 +1,266 @@
+"""A sandbox in a locked-down Docker container.
+
+The repo is copied in, never mounted, so nothing inside can change the host. Secret files are not
+copied (the same rule the read tools use), nor is `.git`. The container has no network, a
+read-only root filesystem, a tmpfs workspace, no capabilities, an unprivileged user and limits on
+memory, CPU and processes. Commands are passed as argument lists, never through a host shell.
+
+`network="allowlist"` is refused: plain Docker can't enforce it, and a policy is never weakened
+silently.
+"""
+
+import asyncio
+import io
+import tarfile
+from collections.abc import Awaitable, Callable, Sequence
+from pathlib import Path
+from typing import NamedTuple
+from uuid import uuid4
+
+from drydock.sandbox.base import (
+    SKIPPED_DIRS,
+    ExecResult,
+    SandboxError,
+    is_secret_path,
+    relative_parts,
+)
+from drydock.sandbox.local_unsafe import LocalUnsafeSandbox
+from drydock.sandbox.policy import SandboxPolicy
+
+WORKSPACE = "/workspace"
+USER = "1000:1000"
+MAX_READ_BYTES = 1_000_000
+MAX_COPY_BYTES = 200_000_000
+_CONTROL_TIMEOUT_S = 120.0  # docker's own operations: run, copy, remove
+
+
+class RawResult(NamedTuple):
+    exit_code: int
+    stdout: bytes
+    stderr: bytes
+    timed_out: bool = False
+    truncated: bool = False
+
+
+# (docker arguments, stdin, timeout in seconds, bytes to keep per stream)
+Runner = Callable[[Sequence[str], bytes | None, float, int], Awaitable[RawResult]]
+
+
+async def run_docker(
+    args: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
+) -> RawResult:
+    """Run the `docker` CLI. Output beyond `limit` bytes per stream is read and thrown away."""
+    try:
+        process = await asyncio.create_subprocess_exec(
+            "docker",
+            *args,
+            stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError:
+        raise SandboxError("the docker command was not found; is Docker installed?") from None
+    truncated = False
+
+    async def drain(stream: asyncio.StreamReader | None) -> bytes:
+        nonlocal truncated
+        kept = bytearray()
+        while stream is not None and (chunk := await stream.read(65_536)):
+            room = limit - len(kept)
+            kept += chunk[:room]
+            truncated = truncated or len(chunk) > room
+        return bytes(kept)
+
+    async def feed() -> None:
+        if stdin is None or process.stdin is None:
+            return
+        try:
+            process.stdin.write(stdin)
+            await process.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # docker exited early; its exit code and stderr say why
+        finally:
+            process.stdin.close()
+
+    try:
+        async with asyncio.timeout(timeout_s):
+            _, stdout, stderr = await asyncio.gather(
+                feed(), drain(process.stdout), drain(process.stderr)
+            )
+            await process.wait()
+    except TimeoutError:
+        process.kill()
+        await process.wait()
+        return RawResult(-1, b"", b"", timed_out=True)
+    except asyncio.CancelledError:
+        process.kill()
+        raise
+    return RawResult(process.returncode or 0, stdout, stderr, truncated=truncated)
+
+
+def run_arguments(name: str, policy: SandboxPolicy) -> list[str]:
+    """`docker run` arguments that enforce `policy`."""
+    if policy.network != "none":
+        raise SandboxError("the Docker provider can't enforce a network allowlist; use 'none'")
+    tmpfs = f"rw,nosuid,nodev,size={policy.workspace_mb}m,uid=1000,gid=1000"
+    return [
+        "run",
+        "--detach",
+        "--name",
+        name,
+        "--pull=never",
+        "--network=none",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        f"--user={USER}",
+        f"--memory={policy.memory_mb}m",
+        f"--memory-swap={policy.memory_mb}m",
+        f"--cpus={policy.cpus}",
+        f"--pids-limit={policy.max_processes}",
+        f"--tmpfs={WORKSPACE}:{tmpfs},exec",
+        "--tmpfs=/tmp:rw,nosuid,nodev,size=256m",
+        "--env=HOME=/tmp",
+        "--env=PYTHONDONTWRITEBYTECODE=1",
+        f"--workdir={WORKSPACE}",
+        policy.image,
+        "sleep",
+        "infinity",
+    ]
+
+
+async def pack_repo(repo: Path) -> bytes:
+    """The repo as a tar, with the same files the read tools can see."""
+    source = LocalUnsafeSandbox(repo)
+    names = await source.list_files()
+
+    def build() -> bytes:
+        buffer = io.BytesIO()
+        total = 0
+        with tarfile.open(fileobj=buffer, mode="w") as archive:
+            for name in names:
+                data = (repo / name).read_bytes()
+                total += len(data)
+                if total > MAX_COPY_BYTES:
+                    raise SandboxError(f"the repo is larger than {MAX_COPY_BYTES} bytes")
+                entry = tarfile.TarInfo(name)
+                entry.size = len(data)
+                entry.uid = entry.gid = 1000
+                entry.mode = 0o755 if data.startswith(b"#!") else 0o644
+                archive.addfile(entry, io.BytesIO(data))
+        return buffer.getvalue()
+
+    return await asyncio.to_thread(build)
+
+
+class DockerSandbox:
+    """One running container. Create with `DockerSandbox.create`, always `close()` it."""
+
+    def __init__(self, name: str, policy: SandboxPolicy, runner: Runner = run_docker) -> None:
+        self.name = name
+        self.policy = policy
+        self._run = runner
+        self._closed = False
+
+    @classmethod
+    async def create(
+        cls, repo: Path, policy: SandboxPolicy | None = None, *, runner: Runner = run_docker
+    ) -> "DockerSandbox":
+        archive = await pack_repo(repo)
+        sandbox = await cls._start(policy or SandboxPolicy(), runner)
+        await sandbox._unpack(archive)
+        return sandbox
+
+    @classmethod
+    async def _start(cls, policy: SandboxPolicy, runner: Runner) -> "DockerSandbox":
+        sandbox = cls(f"drydock-{uuid4().hex[:12]}", policy, runner)
+        await sandbox._control(run_arguments(sandbox.name, policy), "start the container")
+        return sandbox
+
+    async def _control(
+        self, args: Sequence[str], what: str, stdin: bytes | None = None, limit: int = 65_536
+    ) -> RawResult:
+        result = await self._run(args, stdin, _CONTROL_TIMEOUT_S, limit)
+        if result.timed_out or result.exit_code != 0:
+            detail = result.stderr.decode("utf-8", errors="replace").strip()[:500]
+            raise SandboxError(f"docker could not {what}: {detail or 'timed out'}")
+        return result
+
+    async def _unpack(self, archive: bytes) -> None:
+        args = ["exec", "--interactive", self.name, "tar", "-xf", "-", "-C", WORKSPACE]
+        try:
+            await self._control(args, "copy the repo in", stdin=archive)
+        except BaseException:
+            await self.close()
+            raise
+
+    def _inside(self, path: str) -> str:
+        parts = relative_parts(path)
+        if is_secret_path("/".join(parts)):
+            raise SandboxError(f"refused: {path!r} may hold secrets")
+        return "/".join((WORKSPACE, *parts))
+
+    async def read_text(self, path: str) -> str:
+        target = self._inside(path)
+        args = ["exec", self.name, "head", "-c", str(MAX_READ_BYTES + 1), "--", target]
+        result = await self._run(args, None, _CONTROL_TIMEOUT_S, MAX_READ_BYTES + 1)
+        if result.exit_code != 0 or result.timed_out:
+            raise SandboxError(f"can't read {path!r}")
+        if len(result.stdout) > MAX_READ_BYTES:
+            raise SandboxError(f"{path!r} is larger than {MAX_READ_BYTES} bytes")
+        if b"\0" in result.stdout:
+            raise SandboxError(f"{path!r} looks binary")
+        return result.stdout.decode("utf-8-sig", errors="replace")
+
+    async def list_files(self) -> Sequence[str]:
+        args = ["exec", self.name, "find", WORKSPACE, "-type", "f", "-print0"]
+        result = await self._control(args, "list files", limit=5_000_000)
+        names = (
+            raw.decode("utf-8", errors="replace").removeprefix(f"{WORKSPACE}/")
+            for raw in result.stdout.split(b"\0")
+            if raw
+        )
+        return sorted(
+            name
+            for name in names
+            if not is_secret_path(name) and SKIPPED_DIRS.isdisjoint(name.split("/")[:-1])
+        )
+
+    async def write_text(self, path: str, text: str) -> None:
+        # The path is a positional argument ($1), never part of the script.
+        script = 'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"'
+        args = ["exec", "--interactive", self.name, "sh", "-c", script, "sh", self._inside(path)]
+        await self._control(args, f"write {path!r}", stdin=text.encode("utf-8"))
+
+    async def exec(self, argv: Sequence[str]) -> ExecResult:
+        if not argv:
+            raise SandboxError("nothing to run")
+        seconds = self.policy.exec_timeout_s
+        args = ["exec", self.name, "timeout", "--signal=KILL", f"{seconds:g}", *argv]
+        result = await self._run(args, None, seconds + 15, self.policy.max_output_bytes)
+        if result.timed_out:
+            # The container stopped answering; it can't be trusted for further commands.
+            await self.close()
+        return ExecResult(
+            exit_code=result.exit_code,
+            stdout=result.stdout.decode("utf-8", errors="replace"),
+            stderr=result.stderr.decode("utf-8", errors="replace"),
+            # `timeout -s KILL` ends the command with 137.
+            timed_out=result.timed_out or result.exit_code == 137,
+            truncated=result.truncated,
+        )
+
+    async def snapshot(self) -> "DockerSandbox":
+        args = ["exec", self.name, "tar", "-cf", "-", "-C", WORKSPACE, "."]
+        saved = await self._control(args, "snapshot the workspace", limit=MAX_COPY_BYTES)
+        if saved.truncated:
+            raise SandboxError("the workspace is too large to snapshot")
+        copy = await self._start(self.policy, self._run)
+        await copy._unpack(saved.stdout)
+        return copy
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        await self._run(["rm", "--force", self.name], None, _CONTROL_TIMEOUT_S, 4_096)

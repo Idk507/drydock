@@ -1,0 +1,165 @@
+"""Tests for the Docker provider with a fake `docker`, so they run without a daemon."""
+
+import io
+import tarfile
+from collections.abc import Sequence
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from drydock.sandbox.base import SandboxError
+from drydock.sandbox.docker_provider import DockerSandbox, RawResult, run_arguments
+from drydock.sandbox.policy import SandboxPolicy
+
+
+class FakeDocker:
+    def __init__(self, *results: RawResult) -> None:
+        self.calls: list[tuple[list[str], bytes | None]] = []
+        self.results = list(results)
+
+    async def __call__(
+        self, args: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
+    ) -> RawResult:
+        self.calls.append((list(args), stdin))
+        return self.results.pop(0) if self.results else RawResult(0, b"", b"")
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    (tmp_path / "app.py").write_text("print('hi')\n", encoding="utf-8")
+    (tmp_path / "run.sh").write_bytes(b"#!/bin/sh\n")
+    (tmp_path / ".env").write_text("KEY=not-real\n", encoding="utf-8")
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    return tmp_path
+
+
+def test_the_container_is_locked_down() -> None:
+    args = run_arguments("c1", SandboxPolicy(memory_mb=256, max_processes=32))
+
+    for flag in (
+        "--network=none",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--user=1000:1000",
+        "--memory=256m",
+        "--memory-swap=256m",
+        "--pids-limit=32",
+        "--pull=never",
+    ):
+        assert flag in args
+    assert not any(a.startswith(("--volume", "--mount", "--privileged", "-v")) for a in args)
+
+
+def test_an_allowlist_is_refused_not_ignored() -> None:
+    with pytest.raises(SandboxError, match="allowlist"):
+        run_arguments("c1", SandboxPolicy(network="allowlist", allow_hosts=("pypi.org",)))
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"network": "allowlist"},
+        {"allow_hosts": ("x",)},
+        {"image": "--privileged"},
+        {"image": "a b"},
+        {"memory_mb": 1},
+    ],
+)
+def test_bad_policies(fields: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        SandboxPolicy.model_validate(fields)
+
+
+async def test_create_copies_the_repo_without_secrets(repo: Path) -> None:
+    docker = FakeDocker()
+
+    await DockerSandbox.create(repo, runner=docker)
+
+    (start, _), (unpack, archive) = docker.calls
+    assert start[0] == "run" and unpack[-4:] == ["-xf", "-", "-C", "/workspace"]
+    assert archive is not None
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        modes = {member.name: member.mode for member in tar.getmembers()}
+    assert modes == {"app.py": 0o644, "run.sh": 0o755}
+
+
+async def test_a_failed_copy_removes_the_container(repo: Path) -> None:
+    docker = FakeDocker(RawResult(0, b"", b""), RawResult(2, b"", b"disk full"))
+
+    with pytest.raises(SandboxError, match="disk full"):
+        await DockerSandbox.create(repo, runner=docker)
+
+    assert docker.calls[-1][0][:2] == ["rm", "--force"]
+
+
+async def test_exec_passes_arguments_without_a_shell() -> None:
+    docker = FakeDocker(RawResult(1, b"out", b"err"))
+    sandbox = DockerSandbox("c1", SandboxPolicy(exec_timeout_s=5), docker)
+
+    result = await sandbox.exec(["pytest", "-q", "; rm -rf /"])
+
+    assert docker.calls[0][0] == [
+        "exec",
+        "c1",
+        "timeout",
+        "--signal=KILL",
+        "5",
+        "pytest",
+        "-q",
+        "; rm -rf /",
+    ]
+    assert (result.exit_code, result.stdout, result.stderr, result.timed_out) == (
+        1,
+        "out",
+        "err",
+        False,
+    )
+
+
+@pytest.mark.parametrize("raw", [RawResult(137, b"", b""), RawResult(-1, b"", b"", True)])
+async def test_exec_timeouts(raw: RawResult) -> None:
+    result = await DockerSandbox("c1", SandboxPolicy(), FakeDocker(raw)).exec(["sleep", "999"])
+
+    assert result.timed_out
+
+
+@pytest.mark.parametrize("path", ["../x", "/etc/passwd", ".env", "a/../../b", "C:x", ""])
+async def test_paths_are_checked_before_docker_runs(path: str) -> None:
+    docker = FakeDocker()
+    sandbox = DockerSandbox("c1", SandboxPolicy(), docker)
+
+    with pytest.raises(SandboxError):
+        await sandbox.read_text(path)
+    with pytest.raises(SandboxError):
+        await sandbox.write_text(path, "x")
+    assert docker.calls == []
+
+
+async def test_write_keeps_the_path_out_of_the_script() -> None:
+    docker = FakeDocker()
+
+    await DockerSandbox("c1", SandboxPolicy(), docker).write_text("a/$(id).py", "text")
+
+    args, stdin = docker.calls[0]
+    assert args[-1] == "/workspace/a/$(id).py" and "$(id)" not in args[-3]
+    assert stdin == b"text"
+
+
+async def test_list_files_hides_secrets() -> None:
+    listing = b"/workspace/a.py\0/workspace/.env\0/workspace/node_modules/x.js\0"
+    docker = FakeDocker(RawResult(0, listing, b""))
+
+    assert await DockerSandbox("c1", SandboxPolicy(), docker).list_files() == ["a.py"]
+
+
+async def test_close_is_idempotent() -> None:
+    docker = FakeDocker()
+    sandbox = DockerSandbox("c1", SandboxPolicy(), docker)
+
+    await sandbox.close()
+    await sandbox.close()
+
+    assert len(docker.calls) == 1
