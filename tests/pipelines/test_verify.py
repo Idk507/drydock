@@ -2,10 +2,14 @@
 
 import subprocess
 from pathlib import Path
+from typing import cast
 
 import pytest
 
-from drydock.pipelines.verify import BOM, _diff, _like
+from drydock.pipelines import verify as verify_module
+from drydock.pipelines.proof import SuiteResult
+from drydock.pipelines.verify import BOM, Baseline, _diff, _like
+from drydock.sandbox.base import ExecSandbox
 
 PAGE_BREAK, LINE_SEP = chr(12), chr(0x2028)  # str.splitlines breaks on both; git does not
 
@@ -48,3 +52,27 @@ def test_a_new_file_patch_applies(tmp_path: Path) -> None:
     git_apply(tmp_path, diff)
 
     assert (tmp_path / "pkg" / "new.py").read_text(encoding="utf-8") == "x = 1\n"
+
+
+@pytest.mark.parametrize(("in_full_suite", "accepted"), [("passed", True), ("skipped", False)])
+async def test_the_reproduction_must_pass_in_the_full_suite(
+    monkeypatch: pytest.MonkeyPatch, in_full_suite: str, accepted: bool
+) -> None:
+    repro = "tests/test_x.py::test_bug"
+
+    async def run_suite(base: object, changes: object, *paths: str) -> SuiteResult:
+        ran = bool(paths) or in_full_suite == "passed"
+        return SuiteResult(code=0, passed=(repro,) if ran else (), failed=())
+
+    class Empty:
+        async def list_files(self) -> list[str]:
+            return []
+
+    monkeypatch.setattr(verify_module, "run_suite", run_suite)
+    baseline = Baseline(passed=frozenset(), repro_failed=frozenset({repro}))
+
+    attempt = await verify_module.verify(
+        cast(ExecSandbox, Empty()), "minimal", {"new.py": "x = 1\n"}, "tests/test_x.py", baseline
+    )
+
+    assert attempt.ok is accepted
