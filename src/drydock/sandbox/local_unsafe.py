@@ -33,6 +33,7 @@ class LocalUnsafeSandbox:
         self._exclude = tuple(path.resolve() for path in exclude)
         self._max_file_bytes = max_file_bytes
         self._max_files = max_files
+        self.truncated = False  # the last listing hit a cap, so files are missing from it
 
     async def read_text(self, path: str) -> str:
         return await asyncio.to_thread(self._read, path)
@@ -84,6 +85,7 @@ class LocalUnsafeSandbox:
     def _list(self) -> list[str]:
         found: list[str] = []
         visited = 0
+        self.truncated = False
         for folder, directories, files in self._root.walk():
             # Never enter linked folders: walk() skips symlinks but follows Windows junctions,
             # which can lead out of the repo or back into it.
@@ -97,6 +99,7 @@ class LocalUnsafeSandbox:
             )
             visited += len(files) + len(directories)
             if visited > self._max_files * 5:
+                self.truncated = True
                 break  # an enormous tree: stop rather than walk it all
             for name in sorted(files):
                 if not (folder / name).is_file():
@@ -108,5 +111,6 @@ class LocalUnsafeSandbox:
                     continue
                 found.append(path)
                 if len(found) >= self._max_files:
+                    self.truncated = True
                     return sorted(found)
         return sorted(found)
