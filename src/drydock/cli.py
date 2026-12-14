@@ -1,4 +1,4 @@
-"""The `drydock` command. Session 1.5 has one subcommand: `ask`, a read-only question about a repo.
+"""The `drydock` command: `ask` (a read-only question) and `fix` (reproduce an issue).
 
 uv run drydock ask --repo . --i-know-this-is-unsafe "Where is the agent loop implemented?"
 """
@@ -13,13 +13,18 @@ from pydantic import SecretStr, ValidationError
 
 from drydock.config import ConfigError, ModelTier, Settings
 from drydock.core.agent import Agent, AgentSpec, Answer
+from drydock.core.blackboard import Blackboard
 from drydock.core.messages import AgentResult
+from drydock.core.subagent import Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.core.trace import Tracer, new_run_id, redact
 from drydock.llm.client import LLMError
 from drydock.llm.factory import create_client
+from drydock.pipelines.fix_issue import FixReport, fix_issue
 from drydock.sandbox.base import SandboxError
+from drydock.sandbox.docker_provider import DockerSandbox
 from drydock.sandbox.local_unsafe import LocalUnsafeSandbox
+from drydock.sandbox.policy import SandboxPolicy
 from drydock.tools.fs import fs_tools
 from drydock.tools.search import search_tools
 
@@ -97,6 +102,61 @@ def ask(
     except (LLMError, OSError) as error:
         _fail(redact(str(error), secrets))
     _report(result, tracer, secrets)
+
+
+@app.command()
+def fix(
+    repo: Annotated[Path, typer.Option("--repo", help="The repository with the bug")],
+    issue_file: Annotated[Path, typer.Option("--issue-file", help="The bug report, as text")],
+    image: Annotated[
+        str, typer.Option(help="Sandbox image, built from docker/sandbox.Dockerfile")
+    ] = "drydock-sandbox",
+) -> None:
+    """Reproduce a bug with a failing test, inside a sandbox. Fixing it is not built yet."""
+    _tolerant_output()
+    try:
+        issue = issue_file.read_text(encoding="utf-8-sig", errors="replace").strip()
+    except OSError as error:
+        _fail(f"can't read the issue file: {error}")
+    if not issue:
+        _fail("the issue file is empty")
+    if not repo.is_dir():
+        _fail(f"not a directory: {repo}")
+    try:
+        settings = Settings()
+        client = create_client(settings)
+    except (ConfigError, ValidationError) as error:
+        _fail(str(error))
+
+    secrets = _secret_values(settings)
+    run_id = new_run_id()
+    try:
+        tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
+        board = Blackboard.open(settings.runs_dir, run_id)
+        report = asyncio.run(
+            _fix(issue, repo, SandboxPolicy(image=image), Spawner(client, tracer), board)
+        )
+    except (LLMError, SandboxError, OSError) as error:
+        _fail(redact(str(error), secrets))
+
+    typer.echo(f"{report.stage}" + (f": {redact(report.reason, secrets)}" if report.reason else ""))
+    if report.repro is not None:
+        typer.echo(f"\nFailing test: {report.repro.test_path}")
+        typer.echo(redact(report.repro.explanation, secrets))
+        typer.echo(f"\n{redact(report.failure_output, secrets)}")
+    typer.echo(f"\ncost ${report.cost_usd:.4f}; run: {settings.runs_dir / run_id}", err=True)
+    if report.stage != "REPRODUCED":
+        raise typer.Exit(1)
+
+
+async def _fix(
+    issue: str, repo: Path, policy: SandboxPolicy, spawner: Spawner, board: Blackboard
+) -> FixReport:
+    sandbox = await DockerSandbox.create(repo, policy)
+    try:
+        return await fix_issue(issue, sandbox, spawner, board)
+    finally:
+        await sandbox.close()
 
 
 def _report(result: AgentResult[Answer], tracer: Tracer, secrets: list[str]) -> None:

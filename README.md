@@ -88,6 +88,23 @@ Once per clone, turn on the hook that blocks pushing secrets:
 git config core.hooksPath .githooks
 ```
 
+## In progress: reproduce a bug (`drydock fix`)
+
+`fix` triages an issue, sends four explorers over the code in parallel, localizes the cause and
+writes a failing test. The test only counts if Drydock runs it on an untouched copy of the repo
+and sees it fail. Fixing the bug comes next.
+
+It needs Docker running, and the sandbox image built once:
+
+```powershell
+docker build -t drydock-sandbox -f docker/sandbox.Dockerfile docker
+```
+
+```powershell
+uv run drydock fix --repo C:\path\to\project --issue-file bug.md
+```
+
+This path has only been tested with a scripted model and a fake Docker, not end to end.
 ## Quick start (Windows, PowerShell) - available after Phase 2
 
 ```powershell
