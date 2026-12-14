@@ -13,7 +13,7 @@ from pydantic import Field
 
 from drydock.core.messages import FrozenModel
 from drydock.core.tools import Tool, tool
-from drydock.sandbox.base import Sandbox, SandboxError, path_matches
+from drydock.sandbox.base import Sandbox, SandboxError, incomplete_note, path_matches
 
 MAX_LINE_CHARS = 500
 SEARCH_BUDGET_S = 20.0  # total time spent matching, per call
@@ -40,7 +40,9 @@ def search_tools(sandbox: Sandbox, *, budget_s: float = SEARCH_BUDGET_S) -> list
             raise ValueError(f"invalid regular expression: {error}") from None
         matches: list[str] = []
         left = budget_s
-        for path in await sandbox.list_files():
+        files = await sandbox.list_files()
+        partial = incomplete_note(sandbox)
+        for path in files:
             if not path_matches(path, args.glob):
                 continue
             try:
@@ -60,8 +62,9 @@ def search_tools(sandbox: Sandbox, *, budget_s: float = SEARCH_BUDGET_S) -> list
             left -= time.monotonic() - started
             if len(matches) > args.max_matches:
                 kept = "\n".join(matches[: args.max_matches])
-                return f"{kept}\n[more matches; narrow the pattern or glob]"
-        return "\n".join(matches) if matches else f"[no matches for {args.pattern!r}]"
+                return f"{kept}\n[more matches; narrow the pattern or glob]{partial}"
+        found = "\n".join(matches) if matches else f"[no matches for {args.pattern!r}]"
+        return found + partial
 
     return [grep]
 
@@ -76,9 +79,8 @@ def _matching_lines(
         left = deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError
-        cut = line[:MAX_LINE_CHARS]
-        if compiled.search(cut, timeout=left):
-            found.append(f"{path}:{number}: {cut.strip()}")
+        if compiled.search(line, timeout=left):
+            found.append(f"{path}:{number}: {line[:MAX_LINE_CHARS].strip()}")
             if len(found) >= limit:
                 break
     return found
