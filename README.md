@@ -111,8 +111,30 @@ To measure it, run the ten planted bugs (start with one; every case calls your m
 uv run drydock eval --case pagination
 ```
 
-The pipeline is tested end to end with real pytest and `git apply` and a scripted model. It has
-not yet been run with a real model or inside real Docker.
+The pipeline is tested end to end with real pytest and `git apply` and a scripted model, and the
+sandbox passes on real Docker. It has not yet been run with a real model.
+
+## Review a change (`drydock review`)
+
+Four reviewers read a diff from different angles (correctness, security, tests, maintainability).
+A second agent then tries to disprove each finding, and only what survives is reported, ranked
+important, nit or pre-existing.
+
+```powershell
+git diff main... --output change.diff
+```
+
+```powershell
+uv run drydock review --repo . --diff-file change.diff
+```
+
+- `--depth quick` runs one reviewer; `deep` lets the checker run code in the sandbox.
+- `--previous runs\<id>\review.json` reports only what is new and says what was resolved.
+- A `REVIEW.md` in the repository is followed, unless the diff itself changes it.
+- Added lines that look like keys are reported by pattern and are not sent to the model.
+- A reviewer that fails makes the review "incomplete", never clean.
+
+Review quality has not been measured: that needs a real model and a labelled set of diffs.
 ## Quick start (Windows, PowerShell) - available after Phase 2
 
 ```powershell
