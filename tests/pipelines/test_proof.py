@@ -7,14 +7,15 @@ from pathlib import Path
 import pytest
 
 from drydock.pipelines.proof import (
-    NONCE_FILE,
     SuiteResult,
     is_proven,
+    new_tag_file,
     parse_results,
     proof_command,
     suite_command,
 )
 
+TAG = ".tag"
 FAILING = "from app import add\n\ndef test_add():\n    assert add(1, 1) == 2\n"
 
 
@@ -23,8 +24,8 @@ def run(root: Path, test: str, extra: dict[str, str] | None = None) -> bool:
     for name, text in (files | (extra or {})).items():
         (root / name).parent.mkdir(exist_ok=True)
         (root / name).write_text(text, encoding="utf-8")
-    (root / NONCE_FILE).write_text("n1", encoding="ascii")
-    command = proof_command("tests/test_x.py", sys.executable)
+    (root / TAG).write_text("n1", encoding="ascii")
+    command = proof_command("tests/test_x.py", TAG, sys.executable)
     done = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=60)
     return is_proven(done.returncode, done.stdout, "n1")
 
@@ -59,8 +60,8 @@ def suite(root: Path, files: dict[str, str]) -> SuiteResult | None:
     for name, text in files.items():
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text(text, encoding="utf-8")
-    (root / NONCE_FILE).write_text("n1", encoding="ascii")
-    command = suite_command(python=sys.executable)
+    (root / TAG).write_text("n1", encoding="ascii")
+    command = suite_command(TAG, python=sys.executable)
     done = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=60)
     return parse_results(done.stdout, "n1")
 
@@ -104,7 +105,7 @@ def test_code_under_test_cannot_print_results_afterwards(tmp_path: Path) -> None
     result = suite(tmp_path, {"forger.py": FORGER, "tests/test_a.py": test})
 
     assert result is not None and result.passed == ("tests/test_a.py::test_tag",)
-    assert not (tmp_path / NONCE_FILE).exists()
+    assert not (tmp_path / TAG).exists()
 
 
 def test_a_second_results_line_is_distrusted() -> None:
@@ -134,3 +135,24 @@ def test_the_tag_is_not_a_global_a_test_can_read(tmp_path: Path) -> None:
     result = suite(tmp_path, {"tests/test_a.py": test})
 
     assert result is not None and result.passed == ("tests/test_a.py::test_x",)
+
+
+def test_a_run_never_takes_over_a_repo_file(tmp_path: Path) -> None:
+    # The repo's own file of the old fixed name is still there for the tests to read.
+    test = (
+        "from pathlib import Path\n\ndef test_x():\n"
+        "    assert Path('.drydock-results-tag').read_text() == 'mine'\n"
+    )
+    files = {".drydock-results-tag": "mine", "tests/test_a.py": test}
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    tag_file = new_tag_file()
+    (tmp_path / tag_file).write_text("n1", encoding="ascii")
+
+    command = suite_command(tag_file, python=sys.executable)
+    done = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=60)
+
+    result = parse_results(done.stdout, "n1")
+    assert result is not None and result.passed == ("tests/test_a.py::test_x",)
+    assert tag_file != new_tag_file()

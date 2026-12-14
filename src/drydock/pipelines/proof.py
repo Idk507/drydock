@@ -7,6 +7,8 @@ could still fake that, so a person should read the test (and the diff), and a fi
 it pass.
 """
 
+from uuid import uuid4
+
 from pydantic import ValidationError
 
 from drydock.core.messages import FrozenModel
@@ -14,8 +16,6 @@ from drydock.core.messages import FrozenModel
 PROVEN = 42
 
 _PROOF_MARK = "DRYDOCK-PROVEN"
-# Where a run's random tag is put for a script to pick up, relative to the repo root.
-NONCE_FILE = ".drydock-results-tag"
 
 _SCRIPT = f"""
 import os, sys
@@ -52,10 +52,16 @@ run()
 """
 
 
-def proof_command(test_path: str, python: str = "python") -> list[str]:
-    """Run it from the repo root, after writing a fresh random tag to `NONCE_FILE`. `-P` keeps
+def new_tag_file() -> str:
+    """Where a run's tag is put for the script to pick up (and delete), at the repo root. A new
+    name each time, so it can't be a file the repo already has."""
+    return f".drydock-tag-{uuid4().hex}"
+
+
+def proof_command(test_path: str, tag_file: str, python: str = "python") -> list[str]:
+    """Run it from the repo root, after writing a fresh random tag to `tag_file`. `-P` keeps
     the current folder off `sys.path` at first."""
-    return [python, "-P", "-c", _SCRIPT, NONCE_FILE, test_path]
+    return [python, "-P", "-c", _SCRIPT, tag_file, test_path]
 
 
 def is_proven(exit_code: int, stdout: str, nonce: str) -> bool:
@@ -116,10 +122,10 @@ class SuiteResult(FrozenModel):
     failed: tuple[str, ...] = ()
 
 
-def suite_command(*paths: str, python: str = "python") -> list[str]:
+def suite_command(tag_file: str, *paths: str, python: str = "python") -> list[str]:
     """Run tests (all of them, or `paths`) and report which passed. Write a fresh random tag to
-    `NONCE_FILE` first; the report line carries it."""
-    return [python, "-P", "-c", _SUITE, NONCE_FILE, *paths]
+    `tag_file` first; the report line carries it."""
+    return [python, "-P", "-c", _SUITE, tag_file, *paths]
 
 
 def parse_results(stdout: str, nonce: str) -> SuiteResult | None:
