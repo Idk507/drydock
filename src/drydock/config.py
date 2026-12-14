@@ -30,11 +30,18 @@ ENV_FILE = DRYDOCK_ROOT / ".env"
 ENV_FILE_VARIABLE = "DRYDOCK_ENV_FILE"
 
 
-def resolve_env_file() -> Path:
-    """The `.env` to read: `DRYDOCK_ENV_FILE` if set (absolute, must exist), else Drydock's own."""
+def _is_checkout() -> bool:
+    """True when Drydock runs from its source tree. An installed copy lives in site-packages,
+    where `DRYDOCK_ROOT` is some unrelated shared folder whose `.env` must not be read."""
+    return (DRYDOCK_ROOT / "pyproject.toml").is_file()
+
+
+def resolve_env_file() -> Path | None:
+    """The `.env` to read: `DRYDOCK_ENV_FILE` if set (absolute, must exist), else the checkout's
+    own, else none (an installed copy then uses real environment variables only)."""
     chosen = os.environ.get(ENV_FILE_VARIABLE)
     if not chosen:
-        return ENV_FILE
+        return ENV_FILE if _is_checkout() else None
     path = Path(chosen)
     if not path.is_absolute():
         raise ConfigError(f"{ENV_FILE_VARIABLE} must be an absolute path, got {chosen!r}")
