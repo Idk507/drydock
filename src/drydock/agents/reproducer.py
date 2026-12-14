@@ -1,0 +1,57 @@
+"""Reproducer: writes a test that fails because of the bug. It may only add new test files."""
+
+import re
+from collections.abc import Collection
+
+from pydantic import Field
+
+from drydock.agents import UNTRUSTED
+from drydock.core.agent import AgentSpec
+from drydock.core.messages import FrozenModel
+from drydock.core.tools import Tool, tool
+from drydock.sandbox.base import ExecSandbox
+
+_TEST_PATH = re.compile(r"tests/(?:[A-Za-z0-9_]+/)*test_[A-Za-z0-9_]+\.py")
+
+
+class Repro(FrozenModel):
+    test_path: str
+    explanation: str = Field(description="Why this test fails because of the reported bug")
+
+
+class WriteTestArgs(FrozenModel):
+    path: str = Field(description="A new file, e.g. tests/test_issue_12.py")
+    content: str = Field(max_length=20_000)
+
+
+def write_test_tool(sandbox: ExecSandbox, existing: Collection[str]) -> Tool:
+    """Write a new test file. Existing files are off limits, so no test can be weakened."""
+    taken = {path.lower() for path in existing}
+
+    @tool("tests.write", "Create or rewrite your reproduction test under tests/.")
+    async def write_test(args: WriteTestArgs) -> str:
+        if not _TEST_PATH.fullmatch(args.path):
+            raise ValueError("write only new files named tests/.../test_<name>.py")
+        if args.path.lower() in taken:
+            raise ValueError(f"{args.path} already exists; choose a new file name")
+        await sandbox.write_text(args.path, args.content)
+        return f"wrote {args.path}"
+
+    return write_test
+
+
+REPRODUCER = AgentSpec(
+    name="reproducer",
+    model_tier="standard",
+    max_turns=25,
+    max_usd=0.40,
+    system_prompt=f"""You write one pytest test that fails because of a reported bug.
+
+Write it with tests.write and run it with tests.run until it fails for the reported reason: an
+assertion or the reported exception, not an import or syntax error. Never change the code under
+test. The test must pass once the bug is fixed.
+
+Deliverable: a Repro, submitted with submit_result.
+
+{UNTRUSTED}""",
+)
