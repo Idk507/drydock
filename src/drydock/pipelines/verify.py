@@ -19,6 +19,12 @@ MAX_CHANGED_FILES = 5
 MAX_CHANGED_LINES = 200
 
 
+class FileChange(FrozenModel):
+    path: str
+    before: str | None  # None for a new file
+    after: str
+
+
 class Attempt(FrozenModel):
     hint: str
     ok: bool
@@ -27,6 +33,7 @@ class Attempt(FrozenModel):
     changed_lines: int = 0
     changed_files: int = 0
     rationale: str = ""
+    changes: tuple[FileChange, ...] = ()  # the patch as whole files, for publishing
 
 
 class Baseline(FrozenModel):
@@ -86,6 +93,11 @@ async def verify(
             diff=diff,
             changed_lines=lines,
             changed_files=files,
+            changes=tuple(
+                FileChange(path=path, before=files_before.get(path), after=text)
+                for path, text in sorted(changes.items())
+                if files_before.get(path) != text
+            ),
         )
 
     if unreadable:

@@ -320,8 +320,9 @@ def _dedupe(candidates: list[_Candidate]) -> list[_Candidate]:
     return kept
 
 
-def render(report: ReviewReport) -> str:
-    """The report as Markdown, for the terminal or a PR comment."""
+def render(report: ReviewReport, *, listed: tuple[ReviewFinding, ...] | None = None) -> str:
+    """The report as Markdown. `listed` limits which new findings are written out in full (the
+    rest are inline comments); the counts are always of all of them."""
     counts = {s: sum(f.severity == s for f in report.findings) for s in _SEVERITY_ORDER}
     summary = (
         f"{counts['important']} important, {counts['nit']} nit, "
@@ -332,7 +333,7 @@ def render(report: ReviewReport) -> str:
         out.append("**Incomplete review.** It does not show that the change is clean.")
         out += [f"- {p}" for p in report.problems]
     out += [f"> {n}" for n in report.notices]
-    for f in report.findings:
+    for f in report.findings if listed is None else listed:
         out.append(
             f"### [{f.severity}] `{f.path}:{f.line}` ({f.angle})\n{f.claim}\n\n"
             f"Trigger: {f.evidence}\n\nChecked: {f.why}"
