@@ -86,7 +86,12 @@ def run():
 
     class Results:
         def __init__(self):
-            self.passed, self.failed = set(), set()
+            self.passed, self.failed, self.broken = set(), set(), set()
+
+        def pytest_collectreport(self, report):
+            # A file that can't be imported runs no test, so it never shows up below.
+            if report.failed:
+                self.broken.add(report.nodeid)
 
         def pytest_runtest_logreport(self, report):
             if report.failed:
@@ -106,6 +111,7 @@ def run():
         code=int(code),
         passed=sorted(results.passed - results.failed),
         failed=sorted(results.failed),
+        broken=sorted(results.broken),
     )
     out = sys.__stdout__
     out.write(chr(10) + "{_MARK} " + nonce + " " + json.dumps(found) + chr(10))
@@ -120,6 +126,7 @@ class SuiteResult(FrozenModel):
     code: int  # pytest's exit code
     passed: tuple[str, ...] = ()
     failed: tuple[str, ...] = ()
+    broken: tuple[str, ...] = ()  # test files that could not be collected
 
 
 def suite_command(tag_file: str, *paths: str, python: str = "python") -> list[str]:

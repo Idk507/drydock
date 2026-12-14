@@ -44,16 +44,18 @@ async def fix_ci(
     second = await run_suite(sandbox, {})
     if first is None or second is None:
         return CiReport(outcome="CANNOT_JUDGE", reason="the tests did not report results")
-    failing = sorted(set(first.failed) & set(second.failed))
-    flaky = tuple(sorted(set(first.failed) ^ set(second.failed)))
+    # A file that can't be imported is as red as a failing test.
+    red_first, red_second = {*first.failed, *first.broken}, {*second.failed, *second.broken}
+    failing = sorted(red_first & red_second)
+    flaky = tuple(sorted(red_first ^ red_second))
+    if "" in failing:
+        return CiReport(outcome="CANNOT_JUDGE", reason="pytest could not collect the project")
     if not failing:
-        # A file that can't be imported runs no test, so the exit code is all that shows it.
         for run in (first, second):
-            if run.code not in _PASSED_OR_EMPTY and not run.failed:
+            if run.code not in _PASSED_OR_EMPTY and not (run.failed or run.broken):
                 return CiReport(
                     outcome="CANNOT_JUDGE",
-                    reason=f"pytest failed (exit {run.code}) without a failing test, "
-                    "for example an import error while collecting",
+                    reason=f"pytest failed (exit {run.code}) without a failing test",
                 )
         why = "only flaky tests failed" if flaky else "every test passes here"
         return CiReport(outcome="NOTHING_FAILS", reason=why, flaky=flaky)
@@ -64,7 +66,7 @@ async def fix_ci(
         task += f"\n\nThe end of the CI log:\n{fenced('output', log[-MAX_LOG:])}"
     baseline = Baseline(
         passed=frozenset(first.passed) & frozenset(second.passed),
-        repro_failed=frozenset(failing),
+        repro_failed=frozenset(set(first.failed) & set(second.failed)),
     )
     cost = 0.0
 

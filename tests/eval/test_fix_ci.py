@@ -62,11 +62,40 @@ async def test_green_tests_ask_no_model(tmp_path: Path) -> None:
 
 
 async def test_an_import_error_is_not_reported_as_green(tmp_path: Path) -> None:
-    sandbox = project(tmp_path, tests="import not_a_module\n")
+    sandbox = project(tmp_path, tests="import not_a_module\n", code=FIXED)
 
-    report = await fix_ci(sandbox, Spawner(FakeLLMClient([])))
+    report = await fix_ci(sandbox, Spawner(fixer(FIXED + "\n")), hints=("minimal",))
 
-    assert report.outcome == "CANNOT_JUDGE"
+    assert report.outcome == "NO_VALID_FIX" and report.failing == ("tests/test_app.py",)
+
+
+async def test_fixing_one_failure_beside_an_import_error_is_not_enough(tmp_path: Path) -> None:
+    sandbox = project(tmp_path)
+    await sandbox.write_text("tests/test_other.py", "import not_a_module\n")
+
+    report = await fix_ci(sandbox, Spawner(fixer(FIXED)), hints=("minimal",))
+
+    assert report.outcome == "NO_VALID_FIX", report
+
+
+async def test_a_patch_may_not_rewrite_the_failing_test(tmp_path: Path) -> None:
+    sandbox = project(tmp_path)
+    await sandbox.write_text("check_app.py", "def test_zero():\n    assert 0\n")
+    await sandbox.write_text("pytest.ini", "[pytest]\npython_files = check_*.py test_*.py\n")
+    client = FakeLLMClient(
+        [
+            FakeLLMClient.tool_call(
+                "fs.write", path="check_app.py", content="def test_zero():\n    pass\n"
+            ),
+            FakeLLMClient.tool_call("fs.write", call_id="2", path="app.py", content=FIXED),
+            FakeLLMClient.tool_call(SUBMIT_TOOL, rationale="r"),
+        ]
+    )
+
+    report = await fix_ci(sandbox, Spawner(client), hints=("minimal",))
+
+    assert report.outcome == "NO_VALID_FIX"
+    assert "failing test itself" in report.attempts[0].reason
 
 
 async def test_a_flaky_test_is_named_not_fixed(tmp_path: Path) -> None:

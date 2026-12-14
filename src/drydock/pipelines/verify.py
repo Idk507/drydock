@@ -41,6 +41,7 @@ class Baseline(FrozenModel):
 
     passed: frozenset[str]  # passed both times it was run, so a flaky test isn't held to it
     repro_failed: frozenset[str]  # the reproduction's failing tests: a fix must make these pass
+    still_broken: frozenset[str] = frozenset()  # uncollectable files a fix is not asked to mend
 
 
 async def run_suite(
@@ -69,6 +70,7 @@ async def measure_baseline(base: ExecSandbox, test_path: str) -> Baseline | None
     return Baseline(
         passed=frozenset(first.passed) & frozenset(second.passed),
         repro_failed=frozenset(repro.failed),
+        still_broken=frozenset(first.broken) | frozenset(second.broken),
     )
 
 
@@ -105,6 +107,8 @@ async def verify(
         return attempt(f"can't patch {unreadable}: it isn't readable UTF-8 text")
     if not files:
         return attempt("no source file was changed")
+    if set(changes) & set(paths):
+        return attempt("it changes the failing test itself")
     if files > MAX_CHANGED_FILES or lines > MAX_CHANGED_LINES:
         return attempt(f"too large: {lines} lines in {files} files")
     repro = await run_suite(base, changes, *paths)
@@ -116,6 +120,8 @@ async def verify(
         return attempt("the test suite did not report its results")
     if not baseline.repro_failed <= set(after.passed):
         return attempt("the reproduction test does not pass when the whole suite runs")
+    if unimportable := set(after.broken) - baseline.still_broken:
+        return attempt(f"test files can't be collected, e.g. {min(unimportable)}")
     broken = baseline.passed - set(after.passed)
     if broken:
         again = await run_suite(base, changes)  # once more, in case one is flaky
