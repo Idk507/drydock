@@ -124,11 +124,24 @@ async def test_exec_passes_arguments_without_a_shell() -> None:
     )
 
 
-@pytest.mark.parametrize("raw", [RawResult(137, b"", b""), RawResult(-1, b"", b"", True)])
-async def test_exec_timeouts(raw: RawResult) -> None:
-    result = await DockerSandbox("c1", SandboxPolicy(), FakeDocker(raw)).exec(["sleep", "999"])
+@pytest.mark.parametrize(
+    ("raw", "lasted_s", "timed_out"),
+    [
+        (RawResult(137, b"", b""), 0.1, True),  # `timeout` killed it at the limit
+        (RawResult(137, b"", b""), 0.0, False),  # out of memory, or killed by itself
+        (RawResult(-1, b"", b"", True), 0.0, True),  # the daemon stopped answering
+    ],
+)
+async def test_exec_timeouts(raw: RawResult, lasted_s: float, timed_out: bool) -> None:
+    async def docker(
+        args: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
+    ) -> RawResult:
+        await asyncio.sleep(lasted_s)
+        return raw
 
-    assert result.timed_out
+    sandbox = DockerSandbox("c1", SandboxPolicy(exec_timeout_s=0.05), docker)
+
+    assert (await sandbox.exec(["x"])).timed_out is timed_out
 
 
 @pytest.mark.parametrize("path", ["../x", "/etc/passwd", ".env", "a/../../b", "C:x", ""])
