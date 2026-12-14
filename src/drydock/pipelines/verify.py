@@ -107,7 +107,7 @@ async def verify(
         return attempt(f"can't patch {unreadable}: it isn't readable UTF-8 text")
     if not files:
         return attempt("no source file was changed")
-    if set(changes) & set(paths):
+    if set(changes) & {path.split("::")[0] for path in paths}:
         return attempt("it changes the failing test itself")
     if files > MAX_CHANGED_FILES or lines > MAX_CHANGED_LINES:
         return attempt(f"too large: {lines} lines in {files} files")

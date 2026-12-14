@@ -127,3 +127,20 @@ async def test_a_session_level_failure_is_not_verified(tmp_path: Path) -> None:
 
     assert report.outcome == "NO_VALID_FIX"
     assert "no failing test" in report.attempts[0].reason
+
+
+async def test_a_flaky_neighbour_does_not_reject_a_good_fix(tmp_path: Path) -> None:
+    marker = (tmp_path / "count").as_posix()
+    tests = TESTS + (
+        "\nfrom pathlib import Path\n\n"
+        "def test_every_third_run_fails():\n"
+        f"    path = Path({marker!r})\n"
+        "    n = int(path.read_text()) if path.exists() else 0\n"
+        "    path.write_text(str(n + 1))\n"
+        "    assert n != 0 and n != 2\n"
+    )
+
+    report = await fix_ci(project(tmp_path, tests=tests), Spawner(fixer(FIXED)), hints=("minimal",))
+
+    assert report.outcome == "VERIFIED", report
+    assert report.flaky == ("tests/test_app.py::test_every_third_run_fails",)

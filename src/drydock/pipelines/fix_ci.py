@@ -60,7 +60,6 @@ async def fix_ci(
         why = "only flaky tests failed" if flaky else "every test passes here"
         return CiReport(outcome="NOTHING_FAILS", reason=why, flaky=flaky)
 
-    paths = sorted({test.split("::")[0] for test in failing})
     task = f"These tests fail:\n{fenced('tests', chr(10).join(failing[:MAX_NAMED]))}"
     if log:
         task += f"\n\nThe end of the CI log:\n{fenced('output', log[-MAX_LOG:])}"
@@ -79,7 +78,7 @@ async def fix_ci(
         spawner,
         task,
         baseline,
-        paths,
+        failing,  # these tests alone: a flaky neighbour in the same file must not reject a fix
         hints=hints,
         max_parallel=max_parallel,
         spent=spent,
