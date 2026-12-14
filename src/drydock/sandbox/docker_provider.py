@@ -158,8 +158,12 @@ async def pack_repo(repo: Path, exclude: Sequence[Path] = ()) -> bytes:
                 entry.size = len(data)
                 entry.uid = entry.gid = 1000
                 # Zero would break tools that refuse dates before 1980, such as zip.
-                entry.mtime = int((repo / name).stat().st_mtime)
-                entry.mode = 0o755 if data.startswith(b"#!") else 0o644
+                info = (repo / name).stat()
+                entry.mtime = int(info.st_mtime)
+                # A Windows checkout has no executable bit for Linux programs, so their
+                # first bytes (a script line or the ELF header) count too.
+                runs = info.st_mode & 0o111 or data.startswith((b"#!", b"\x7fELF"))
+                entry.mode = 0o755 if runs else 0o644
                 archive.addfile(entry, io.BytesIO(data))
         return buffer.getvalue()
 
