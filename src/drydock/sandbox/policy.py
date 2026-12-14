@@ -23,7 +23,7 @@ class SandboxPolicy(FrozenModel):
     lifetime_s: int = Field(default=3600, ge=60, le=86_400)  # then the sandbox ends itself
     max_output_bytes: int = Field(default=5_000_000, ge=1_000, le=10_000_000)
     workspace_mb: int = Field(default=512, ge=16, le=8192)
-    image: str = "python:3.12-slim"
+    image: str = "drydock-sandbox"  # built from docker/sandbox.Dockerfile: Python, git, pytest
 
     @model_validator(mode="after")
     def _hosts_match_network(self) -> Self:
