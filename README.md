@@ -105,7 +105,14 @@ docker build -t drydock-sandbox -f docker/sandbox.Dockerfile docker
 uv run drydock fix --repo C:\path\to\project --issue-file bug.md
 ```
 
-This path has only been tested with a scripted model and a fake Docker, not end to end.
+To measure it, run the ten planted bugs (start with one; every case calls your model many times):
+
+```powershell
+uv run drydock eval --case pagination
+```
+
+The pipeline is tested end to end with real pytest and `git apply` and a scripted model. It has
+not yet been run with a real model or inside real Docker.
 ## Quick start (Windows, PowerShell) - available after Phase 2
 
 ```powershell
