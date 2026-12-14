@@ -7,11 +7,14 @@ The patched code is run in a sandbox like any other; only `git apply` touches it
 import asyncio
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 
+from drydock.core.agent import AgentSpec
 from drydock.core.blackboard import Blackboard
-from drydock.core.messages import FrozenModel
+from drydock.core.messages import AgentResult, FrozenModel
 from drydock.core.subagent import Spawner
+from drydock.core.tools import ToolRegistry
 from drydock.core.trace import new_run_id
 from drydock.eval.seeded_bugs import HIDDEN_TEST, SeededBug
 from drydock.llm.client import LLMError
@@ -21,6 +24,20 @@ from drydock.sandbox.base import ExecSandbox, SandboxError
 
 # A sandbox holding a copy of the given folder.
 SandboxFactory = Callable[[Path], Awaitable[ExecSandbox]]
+
+
+@dataclass(frozen=True)
+class _MeteredSpawner(Spawner):
+    """Adds up what agents cost, so a run that aborts still reports what it spent."""
+
+    costs: list[float] = field(default_factory=list)
+
+    async def spawn[T: FrozenModel](
+        self, spec: AgentSpec, task: str, *, tools: ToolRegistry, output_type: type[T]
+    ) -> AgentResult[T]:
+        result = await super().spawn(spec, task, tools=tools, output_type=output_type)
+        self.costs.append(result.cost_usd)
+        return result
 
 
 class CaseResult(FrozenModel):
@@ -38,13 +55,24 @@ async def evaluate_case(
     started = time.monotonic()
     repo = workdir / case.name
     case.write(repo)
-    sandbox = await create(repo)
+    metered = _MeteredSpawner(spawner.client, spawner.tracer)
     try:
-        report = await fix_issue(
-            case.issue, sandbox, spawner, Blackboard.open(runs_dir, new_run_id())
+        sandbox = await create(repo)
+        try:
+            report = await fix_issue(
+                case.issue, sandbox, metered, Blackboard.open(runs_dir, new_run_id())
+            )
+        finally:
+            await sandbox.close()
+    except (LLMError, SandboxError, OSError) as error:
+        return CaseResult(
+            name=case.name,
+            stage="ERROR",
+            resolved=False,
+            reason=str(error),
+            cost_usd=sum(metered.costs),
+            seconds=time.monotonic() - started,
         )
-    finally:
-        await sandbox.close()
 
     reason = report.reason
     resolved = False

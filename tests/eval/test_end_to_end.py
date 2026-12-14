@@ -11,6 +11,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 from tempfile import mkdtemp
+from typing import Any
 
 import pytest
 
@@ -130,4 +131,33 @@ async def test_cost_survives_a_failing_hidden_check(tmp_path: Path) -> None:
     [result] = await evaluate([case], create, Spawner(client), tmp_path / "runs", tmp_path / "w")
 
     assert (result.stage, result.resolved) == ("VERIFIED", False)
+    assert "docker went away" in result.reason and result.seconds > 0
+
+
+async def test_cost_survives_an_aborted_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = CASES[0]
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    spawn = Spawner.spawn
+
+    async def priced(self: Spawner, *args: Any, **kwargs: Any) -> Any:
+        result = await spawn(self, *args, **kwargs)
+        return result.model_copy(update={"cost_usd": 0.5})
+
+    class NoSnapshots(HostSandbox):
+        async def snapshot(self) -> HostSandbox:
+            raise SandboxError("docker went away")
+
+    async def create(source: Path) -> HostSandbox:
+        return NoSnapshots(source, scratch)
+
+    monkeypatch.setattr(Spawner, "spawn", priced)
+    client = FakeLLMClient(script(case, case.fixed))
+
+    [result] = await evaluate([case], create, Spawner(client), tmp_path / "runs", tmp_path / "w")
+
+    # Triage, four explorers and the localizer ran before the sandbox failed.
+    assert (result.stage, result.cost_usd) == ("ERROR", 3.0)
     assert "docker went away" in result.reason and result.seconds > 0
