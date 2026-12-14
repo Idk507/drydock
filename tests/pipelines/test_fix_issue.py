@@ -67,6 +67,7 @@ def script(*, triage: dict[str, object] = TRIAGE, repro_path: str = PATH) -> lis
         submit(ranked_locations=[PLACE], root_cause_hypothesis="minus instead of plus"),
         FakeLLMClient.tool_call("tests.write", path=repro_path, content="def test_x(): ..."),
         submit(test_path=repro_path, explanation="asserts add(1, 1) == 2"),
+        submit(matches_issue=True, reason="it asserts the sum"),
     ]
 
 
@@ -200,3 +201,13 @@ async def test_only_a_test_written_with_the_tool_can_be_claimed(
 
     assert report.stage == "NEEDS_INFO" and report.repro is None
     assert sandbox.ran_against == []
+
+
+async def test_a_failure_for_another_reason_is_rejected(tmp_path: Path) -> None:
+    replies = script()
+    replies[-1] = submit(matches_issue=False, reason="it asserts False")
+
+    report, board = await run(tmp_path, MemorySandbox(), replies)
+
+    assert (report.stage, board.stage) == ("NEEDS_INFO", "NEEDS_INFO")
+    assert "asserts False" in report.reason and report.repro is None

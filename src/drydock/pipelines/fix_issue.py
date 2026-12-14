@@ -7,6 +7,7 @@ If any step can't be completed the run stops at NEEDS_INFO with the reason.
 
 from drydock.agents.explorer import STRATEGIES, Candidates, explorer_spec
 from drydock.agents.localizer import LOCALIZER, Localization, merge_candidates
+from drydock.agents.repro_judge import REPRO_JUDGE, Judgement
 from drydock.agents.reproducer import REPRODUCER, Repro, write_test_tool
 from drydock.agents.triage import TRIAGE, TriageReport
 from drydock.core.blackboard import Blackboard, Stage
@@ -131,6 +132,17 @@ async def fix_issue(
                 f"{repro.test_path} does not fail on the unfixed code "
                 f"(exit code {proof.exit_code}):\n{format_result(proof)[-800:]}"
             )
+        judgement = take(
+            await spawner.spawn(
+                REPRO_JUDGE,
+                f"{report_text}\n\n<test path={repro.test_path!r}>\n{content}\n</test>\n\n"
+                f"<output>\n{format_result(proof)[-4000:]}\n</output>",
+                tools=ToolRegistry(),
+                output_type=Judgement,
+            )
+        )
+        if not judgement.matches_issue:
+            raise _Stop(f"{repro.test_path} fails, but not for this bug: {judgement.reason}")
         board.put("repro", repro)
         board.advance("REPRODUCED")
     except _Stop as stop:
