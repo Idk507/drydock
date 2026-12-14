@@ -176,3 +176,12 @@ async def test_a_symlink_is_never_overwritten() -> None:
             await open_pr(github, FileUpdate(path="link.py", before="a\n", after="b\n"))
 
     assert all(path == "/git/blobs" for _, path, _ in fake.writes)
+
+
+async def test_a_dropped_connection_while_reading_a_file_is_a_github_error() -> None:
+    def down(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("down")
+
+    async with GitHub("o/r", transport=httpx.MockTransport(down)) as github:
+        with pytest.raises(GitHubError, match="could not reach"):
+            await github._file("a.py", "main")
