@@ -28,7 +28,7 @@ from drydock.llm.factory import create_client
 from drydock.llm.pricing import cost_text
 from drydock.pipelines.fix_issue import FixReport, fix_issue
 from drydock.pipelines.publish import issue_text, open_fix_pr, post_review
-from drydock.pipelines.review_pr import Depth, ReviewReport, render, review_pr
+from drydock.pipelines.review_pr import Depth, ReviewReport, render, review_pr, scrubbed
 from drydock.sandbox.base import SandboxError
 from drydock.sandbox.docker_provider import DockerSandbox
 from drydock.sandbox.local_unsafe import LocalUnsafeSandbox
@@ -306,10 +306,11 @@ def review(
         _fail(redact(str(error), secrets))
 
     run = settings.runs_dir / run_id
-    text = redact(render(report), secrets)
+    report = scrubbed(report, tuple(secrets))
+    text = render(report)
     (run / "review.md").write_text(text, encoding="utf-8", errors="replace")
     (run / "review.json").write_text(
-        redact(report.model_dump_json(indent=2), secrets), encoding="utf-8", errors="replace"
+        report.model_dump_json(indent=2), encoding="utf-8", errors="replace"
     )
     typer.echo(_printable(text))
     cost = cost_text(report.cost_usd, spawner.unpriced)

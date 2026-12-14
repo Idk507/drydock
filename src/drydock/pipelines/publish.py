@@ -19,7 +19,7 @@ from drydock.integrations.github_api import (
 )
 from drydock.integrations.safe_text import safe_markdown
 from drydock.pipelines.fix_issue import FixReport
-from drydock.pipelines.review_pr import ReviewReport, render
+from drydock.pipelines.review_pr import ReviewReport, render, scrubbed
 
 MAX_TITLE = 72
 
@@ -87,6 +87,7 @@ async def post_review(
     secrets: Sequence[str] = (),
 ) -> None:
     keys = tuple(secrets)
+    report = scrubbed(report, keys)
     comments = [
         ReviewComment(
             path=f.path,

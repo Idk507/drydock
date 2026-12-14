@@ -19,7 +19,7 @@ from drydock.core.messages import FrozenModel
 from drydock.core.subagent import Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.core.trace import redact
-from drydock.core.untrusted import MAX_CHARS, fenced
+from drydock.core.untrusted import MAX_CHARS, fenced, visible
 from drydock.sandbox.base import ExecSandbox, SandboxError, path_matches
 from drydock.tools.fs import fs_tools
 from drydock.tools.search import search_tools
@@ -116,34 +116,52 @@ async def review_pr(
                 contents[path] = None
         return contents[path]
 
-    async def fingerprint(path: str, line: int) -> str:
+    async def fingerprint(path: str, line: int, *, name: str | None = None) -> str:
         source = await lines_of(path)
-        known = source is not None and 0 < line <= len(source)
-        text = source[line - 1].strip() if source is not None and known else f"line {line}"
-        return hashlib.sha256(f"{path}\0{text}".encode()).hexdigest()[:16]
+        where = _place(source, line) if source is not None else f"line {line}"
+        return hashlib.sha256(f"{name or path}\0{where}".encode()).hexdigest()[:16]
 
     carried: list[ReviewFinding] = []
     resolved: list[ReviewFinding] = []
     present = set(await sandbox.list_files()) if previous else set()
+    renames = {f.old_path: f.path for f in files if f.old_path}
     for old in (*previous.findings, *previous.carried) if previous else ():
-        source = await lines_of(old.path)
-        for number in range(1, len(source or ()) + 1):
-            if await fingerprint(old.path, number) == old.fingerprint:
-                inline = any(f.path == old.path and number in f.commentable for f in files)
-                carried.append(old.model_copy(update={"line": number, "inline": inline}))
+        path = renames.get(old.path, old.path)
+        source = await lines_of(path)
+        numbers = sorted(range(1, len(source or ()) + 1), key=lambda n: abs(n - old.line))
+        for number in numbers:
+            if await fingerprint(path, number, name=old.path) == old.fingerprint:
+                inline = any(f.path == path and number in f.commentable for f in files)
+                update = {
+                    "path": path,
+                    "line": number,
+                    "inline": inline,
+                    "fingerprint": await fingerprint(path, number),
+                }
+                carried.append(old.model_copy(update=update))
                 break
         else:
             # A file that is there but can't be read proves nothing about the finding.
-            (carried if source is None and old.path in present else resolved).append(old)
+            (carried if source is None and path in present else resolved).append(old)
     known = {f.fingerprint for f in carried}
+
+    for diffed in files:
+        source = await lines_of(diffed.path)
+        if source is not None and any(
+            number > len(source) or source[number - 1].rstrip("\r") != text.rstrip("\r")
+            for number, text in diffed.added
+        ):
+            problems.append(f"the repository doesn't hold this change: {diffed.path} differs")
 
     found = await _secret_findings(files, fingerprint)
     rules, rules_notice = await _rules(files, sandbox)
     notices += rules_notice
 
     listing = "\n".join(f"{f.status}: {f.path}" for f in files)
-    shown = redact(diff_text)  # a key found above must not be sent on to the model provider
-    if len(shown) > MAX_CHARS:
+    shown = redact(
+        diff_text, keep_lines=True
+    )  # a key found above must not be sent on to the model provider
+    if len(visible(shown)) > MAX_CHARS:  # measured as the reviewers will get it
         problems.append(f"the diff is over {MAX_CHARS} characters; reviewers saw only its ends")
     task = f"Changed files:\n{fenced('files', listing)}\n\nThe change:\n{fenced('diff', shown)}"
     if rules:
@@ -173,11 +191,16 @@ async def review_pr(
     fresh: list[tuple[_Candidate, str]] = []
     for candidate in _dedupe(candidates):
         finding = candidate.finding
-        mark = await fingerprint(finding.path, finding.line)
-        outside = finding.path not in changed and finding.severity != "pre_existing"
-        # A path the reviewer made up can't be checked or commented on.
-        if outside and await lines_of(finding.path) is None:
+        # Reviewers sometimes copy the `a/` or `b/` of a diff header into the path.
+        prefixed = finding.path[:2] in ("a/", "b/") and finding.path[2:] in changed
+        if prefixed and finding.path not in changed:
+            finding = finding.model_copy(update={"path": finding.path[2:]})
+            candidate = candidate.model_copy(update={"finding": finding})
+        # A file that isn't there can't be checked or commented on.
+        if finding.path not in changed and await lines_of(finding.path) is None:
+            problems.append(f"a finding named a file that can't be read: {finding.path}")
             continue
+        mark = await fingerprint(finding.path, finding.line)
         if mark not in known and mark not in {f.fingerprint for f in found}:
             fresh.append((candidate, mark))
     fresh.sort(key=lambda pair: _SEVERITY_ORDER[pair[0].finding.severity])
@@ -297,12 +320,58 @@ def _protected_notices(files: tuple[FileDiff, ...]) -> list[str]:
     return [f"Changes files that steer CI, dependencies or agents: {', '.join(touched)}"]
 
 
+def _place(source: list[str], line: int) -> str:
+    """Where a finding sits, in a form that survives moving: the line's text and the headers
+    (function, class, block) it is nested in, found by indentation."""
+    if not 0 < line <= len(source):
+        return f"line {line}"
+    text = source[line - 1]
+    place = [text.strip()]
+    indent = len(text) - len(text.lstrip())
+    for above in reversed(source[: line - 1]):
+        if indent == 0:
+            break
+        depth = len(above) - len(above.lstrip())
+        if above.strip() and depth < indent:
+            place.append(above.strip())
+            indent = depth
+    return "\0".join(place)
+
+
+_COMMON = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "be",
+        "by",
+        "for",
+        "if",
+        "in",
+        "into",
+        "is",
+        "it",
+        "not",
+        "of",
+        "on",
+        "or",
+        "that",
+        "the",
+        "this",
+        "to",
+        "with",
+    }
+)
+
+
 def _words(text: str) -> set[str]:
-    return set(re.findall(r"[a-z0-9_]+", text.lower()))
+    return set(re.findall(r"[a-z0-9_]+", text.lower())) - _COMMON
 
 
 def _dedupe(candidates: list[_Candidate]) -> list[_Candidate]:
-    """One per defect: same file, nearby line, mostly the same words. The worst grade wins."""
+    """One per defect: the same line and mostly the same words. The worst grade wins. Being
+    strict costs a second check; being loose would drop a defect unchecked."""
     kept: list[_Candidate] = []
     ordered = sorted(candidates, key=lambda c: _SEVERITY_ORDER[c.finding.severity])
     for candidate in ordered:
@@ -310,14 +379,36 @@ def _dedupe(candidates: list[_Candidate]) -> list[_Candidate]:
         words = _words(new.claim)
         for other in kept:
             old = other.finding
-            if old.path != new.path or abs(old.line - new.line) > 3:
+            if (old.path, old.line) != (new.path, new.line):
                 continue
             shared = _words(old.claim)
-            if len(words & shared) >= 0.5 * min(len(words), len(shared)):
+            if len(words & shared) >= 0.6 * min(len(words), len(shared)):
                 break
         else:
             kept.append(candidate)
     return kept
+
+
+def scrubbed(report: ReviewReport, secrets: tuple[str, ...]) -> ReviewReport:
+    """The report without secrets, cleaned field by field so a match can't swallow its
+    neighbours."""
+
+    def clean(findings: tuple[ReviewFinding, ...]) -> tuple[ReviewFinding, ...]:
+        fields = ("path", "claim", "evidence", "why")
+        return tuple(
+            f.model_copy(update={k: redact(getattr(f, k), secrets) for k in fields})
+            for f in findings
+        )
+
+    return report.model_copy(
+        update={
+            "findings": clean(report.findings),
+            "carried": clean(report.carried),
+            "resolved": clean(report.resolved),
+            "notices": tuple(redact(n, secrets) for n in report.notices),
+            "problems": tuple(redact(p, secrets) for p in report.problems),
+        }
+    )
 
 
 def render(report: ReviewReport, *, listed: tuple[ReviewFinding, ...] | None = None) -> str:
