@@ -1,0 +1,66 @@
+"""What tools may do to a target repository, whatever isolates it.
+
+Phase 1 needs only reading; Session 2.1 grows this into the full `Sandbox` protocol (exec,
+write, snapshot). Tools depend on this protocol, never on a provider, so swapping
+`LocalUnsafe` for Docker later changes no tool.
+
+Every path crossing this boundary is relative to the repo root and uses `/`.
+"""
+
+from collections.abc import Sequence
+from pathlib import PurePosixPath
+from typing import Protocol
+
+# Never read or listed, by any provider: their contents would be sent to the LLM provider.
+_SECRET_NAMES = frozenset({".npmrc", ".pypirc", ".netrc", "id_rsa", "id_ed25519", "credentials"})
+_SECRET_SUFFIXES = (".pem", ".key", ".pfx", ".p12")
+_TEMPLATE_ENV = frozenset({".env.example", ".env.sample", ".env.template"})
+# Directories that are noise or internal state (`.git/config` can hold a token).
+SKIPPED_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".pytest_cache",
+        ".tox",
+        "dist",
+        "build",
+    }
+)
+
+
+class SandboxError(Exception):
+    """A file operation was refused or failed. The message is safe to show the model."""
+
+
+def is_secret_path(path: str) -> bool:
+    """True for files that hold credentials by convention. Case-insensitive, for Windows."""
+    parts = [part.lower() for part in PurePosixPath(path).parts]
+    if not parts:
+        return False
+    name = parts[-1]
+    if name in _TEMPLATE_ENV:
+        return False
+    return (
+        name == ".env"
+        or name.startswith(".env.")
+        or name.endswith(".env")
+        or name in _SECRET_NAMES
+        or name.endswith(_SECRET_SUFFIXES)
+    )
+
+
+class Sandbox(Protocol):
+    """Read access to one target repository."""
+
+    async def read_text(self, path: str) -> str:
+        """The file's text. Raises `SandboxError` if refused, missing, binary or too large."""
+        ...
+
+    async def list_files(self) -> Sequence[str]:
+        """Every readable file, sorted. Secret files and `SKIPPED_DIRS` are left out."""
+        ...

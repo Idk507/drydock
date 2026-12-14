@@ -1,0 +1,100 @@
+"""Tests for drydock.sandbox (LocalUnsafe and the secret-path rules)."""
+
+from pathlib import Path
+
+import pytest
+
+from drydock.sandbox.base import SandboxError, is_secret_path
+from drydock.sandbox.local_unsafe import LocalUnsafeSandbox
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    root = tmp_path / "repo"
+    (root / "src").mkdir(parents=True)
+    (root / ".git").mkdir()
+    (root / "src" / "app.py").write_text("def main():\n    pass\n", encoding="utf-8")
+    (root / ".env").write_text("KEY=not-a-real-value\n", encoding="utf-8")
+    (root / ".env.example").write_text("KEY=\n", encoding="utf-8")
+    (root / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    (root / "blob.bin").write_bytes(b"\0\1\2")
+    (tmp_path / "outside.txt").write_text("outside\n", encoding="utf-8")
+    return root
+
+
+@pytest.mark.parametrize(
+    ("path", "secret"),
+    [
+        (".env", True),
+        ("a/.ENV", True),
+        (".env.local", True),
+        ("prod.env", True),
+        ("certs/server.pem", True),
+        (".env.example", False),
+        ("src/env.py", False),
+    ],
+)
+def test_secret_paths(path: str, secret: bool) -> None:
+    assert is_secret_path(path) is secret
+
+
+async def test_reads_a_file(repo: Path) -> None:
+    assert "def main" in await LocalUnsafeSandbox(repo).read_text("src/app.py")
+
+
+async def test_backslashes_work_too(repo: Path) -> None:
+    assert "def main" in await LocalUnsafeSandbox(repo).read_text("src\\app.py")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "../outside.txt",
+        "src/../../outside.txt",
+        "/etc/passwd",
+        "C:\\Windows\\win.ini",
+        "",
+        ".env",
+        ".ENV",
+        ".env.",
+        ".env ",
+        ".env::$DATA",
+        "src/../.env",
+        ".git/config",
+        "blob.bin",
+        "nope.py",
+    ],
+)
+async def test_refused_reads(repo: Path, path: str) -> None:
+    with pytest.raises(SandboxError):
+        await LocalUnsafeSandbox(repo).read_text(path)
+
+
+async def test_listing_hides_secrets_and_internal_folders(repo: Path) -> None:
+    files = await LocalUnsafeSandbox(repo).list_files()
+
+    assert list(files) == [".env.example", "blob.bin", "src/app.py"]
+
+
+async def test_size_limit(repo: Path) -> None:
+    with pytest.raises(SandboxError, match="larger"):
+        await LocalUnsafeSandbox(repo, max_file_bytes=5).read_text("src/app.py")
+
+
+async def test_a_link_that_leaves_the_repo_is_refused(repo: Path) -> None:
+    link = repo / "link.txt"
+    try:
+        link.symlink_to(repo.parent / "outside.txt")
+    except OSError:
+        pytest.skip("symlinks need privileges on this machine")
+
+    sandbox = LocalUnsafeSandbox(repo)
+
+    assert "link.txt" not in await sandbox.list_files()
+    with pytest.raises(SandboxError, match="leaves the repo"):
+        await sandbox.read_text("link.txt")
+
+
+def test_root_must_be_a_directory(tmp_path: Path) -> None:
+    with pytest.raises(SandboxError):
+        LocalUnsafeSandbox(tmp_path / "missing")
