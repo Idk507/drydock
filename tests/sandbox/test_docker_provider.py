@@ -243,3 +243,20 @@ async def test_a_partial_listing_is_not_copied(repo: Path, monkeypatch: pytest.M
 
     with pytest.raises(SandboxError, match="too many files"):
         await pack_repo(repo)
+
+
+async def test_leftover_processes_are_killed_and_commands_take_turns() -> None:
+    log: list[str] = []
+
+    async def docker(
+        args: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
+    ) -> RawResult:
+        log.append("kill" if "kill -9 -1" in args[-1] else args[-1])
+        await asyncio.sleep(0.01)
+        return RawResult(0, b"", b"")
+
+    sandbox = DockerSandbox("c1", SandboxPolicy(), docker)
+
+    await asyncio.gather(sandbox.exec(["one"]), sandbox.exec(["two"]))
+
+    assert log == ["one", "kill", "two", "kill"]
