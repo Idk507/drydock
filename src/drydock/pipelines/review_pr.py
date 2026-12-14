@@ -154,6 +154,10 @@ async def review_pr(
         source = await lines_of(diffed.path)
         # A pure rename changes no content; a deleted or credential file isn't read by design.
         unchanged = diffed.status == "renamed" and not diffed.commentable
+        # The sandbox never lists credential files, so their absence says nothing.
+        renamed = diffed.status == "renamed" and not _holds_secrets(diffed)
+        if renamed and diffed.path not in await sandbox.list_files():
+            problems.append(f"the repository doesn't hold this change: no {diffed.path}")
         hidden = diffed.status == "deleted" or _holds_secrets(diffed)
         if source is None and not (unchanged or hidden):
             problems.append(f"reviewers could not read {diffed.path} (binary or too large?)")

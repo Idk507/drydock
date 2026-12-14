@@ -380,3 +380,11 @@ async def test_another_defect_on_a_reported_line_is_still_checked() -> None:
 
     assert [f.claim for f in second.findings] == ["result loses precision"]
     assert [f.claim for f in second.carried] == ["division by zero"]
+
+
+async def test_a_rename_the_checkout_lacks_is_not_a_clean_review() -> None:
+    rename = "diff --git a/calc.py b/math.py\nrename from calc.py\nrename to math.py\n"
+
+    report = await review_pr(rename, Repo({"calc.py": SOURCE}), Scripted(), depth="quick")
+
+    assert any("math.py" in problem for problem in report.problems)
