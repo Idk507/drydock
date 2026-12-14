@@ -19,10 +19,16 @@ class Fake:
         self.files = files or {}
         self.writes: list[tuple[str, str, Any]] = []
         self.hosts: set[str] = set()
+        self.refuse_pull = 0
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.hosts.add(request.url.host)
         path = request.url.path.removeprefix("/repos/o/r")
+        if request.method == "DELETE":
+            self.writes.append((request.method, path, None))
+            return httpx.Response(204)
+        if request.method == "POST" and path == "/pulls" and self.refuse_pull:
+            return httpx.Response(self.refuse_pull, json={"message": "no draft pull requests"})
         if request.method == "POST":
             body = json.loads(request.content)
             self.writes.append((request.method, path, body))
@@ -185,3 +191,15 @@ async def test_a_dropped_connection_while_reading_a_file_is_a_github_error() -> 
     async with GitHub("o/r", transport=httpx.MockTransport(down)) as github:
         with pytest.raises(GitHubError, match="could not reach"):
             await github._file("a.py", "main")
+
+
+@pytest.mark.parametrize(("status", "removed"), [(422, True), (502, False)])
+async def test_a_refused_pull_request_leaves_no_branch(status: int, removed: bool) -> None:
+    fake = Fake({})
+    fake.refuse_pull = status
+    async with client(fake) as github:
+        with pytest.raises(GitHubError):
+            await open_pr(github, FileUpdate(path="new.py", before=None, after="x\n"))
+
+    deletes = [path for method, path, _ in fake.writes if method == "DELETE"]
+    assert deletes == (["/git/refs/heads/drydock/x"] if removed else [])

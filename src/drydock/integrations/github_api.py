@@ -215,11 +215,16 @@ class GitHub:
         await self._json(
             "POST", "/git/refs", json={"ref": f"refs/heads/{branch}", "sha": commit["sha"]}
         )
-        data = await self._json(
+        response = await self._request(
             "POST",
             "/pulls",
             json={"title": title, "head": branch, "base": base, "body": body, "draft": True},
         )
+        # Only a clear refusal: after a lost reply or a server error the request may exist,
+        # and deleting its branch would close it.
+        if 400 <= response.status_code < 500:
+            await self._send("DELETE", f"/git/refs/heads/{quote(branch)}")
+        data = self._checked(response).json()
         return PullRequest(number=data["number"], url=data["html_url"], base=base)
 
     # --- plumbing ---
