@@ -7,6 +7,7 @@ import pytest
 from typer.testing import CliRunner
 
 from drydock import cli
+from drydock.agents.labeller import TriageSuggestion
 from drydock.core.blackboard import Stage
 from drydock.core.subagent import MeteredSpawner
 from drydock.core.trace import read_trace
@@ -16,6 +17,7 @@ from drydock.llm.client import LLMError
 from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines.fix_issue import FixReport
 from drydock.pipelines.review_pr import ReviewReport
+from drydock.pipelines.triage_issue import TriageResult
 from drydock.sandbox.base import SandboxError
 
 runner = CliRunner()
@@ -237,3 +239,27 @@ def test_review_refuses_an_unknown_depth(repo: Path, monkeypatch: pytest.MonkeyP
     )
 
     assert result.exit_code == 2
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_triage_changes_github_only_with_apply(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, apply: bool
+) -> None:
+    use(monkeypatch, FakeLLMClient([]))
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token-not-real")
+    hub = AsyncMock()
+    hub.__aenter__.return_value = hub
+    monkeypatch.setattr(cli, "GitHub", lambda name, token: hub)
+    suggestion = TriageSuggestion(type="bug", priority="p1", summary="crash")
+
+    async def pipeline(*args: object) -> TriageResult:
+        return TriageResult(suggestion=suggestion, applicable=("bug",))
+
+    monkeypatch.setattr(cli, "triage_issue", pipeline)
+    args = ["triage", "--github", "o/r", "--issue", "3", *(["--apply"] if apply else [])]
+
+    result = runner.invoke(cli.app, args)
+
+    assert result.exit_code == 0, result.output
+    assert "p1: crash" in result.output
+    assert hub.add_labels.await_count == int(apply)

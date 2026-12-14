@@ -1,4 +1,5 @@
-"""The `drydock` command: `ask` (a question), `fix` (an issue), `review` (a diff) and `eval`.
+"""The `drydock` command: `ask` (a question), `fix` (an issue), `review` (a diff), `triage` (sort
+an issue) and `eval`.
 
 uv run drydock ask --repo . --i-know-this-is-unsafe "Where is the agent loop implemented?"
 """
@@ -29,6 +30,7 @@ from drydock.llm.pricing import cost_text
 from drydock.pipelines.fix_issue import FixReport, fix_issue
 from drydock.pipelines.publish import issue_text, open_fix_pr, post_review
 from drydock.pipelines.review_pr import Depth, ReviewReport, render, review_pr, scrubbed
+from drydock.pipelines.triage_issue import TriageResult, triage_issue
 from drydock.sandbox.base import SandboxError
 from drydock.sandbox.docker_provider import DockerSandbox
 from drydock.sandbox.local_unsafe import LocalUnsafeSandbox
@@ -374,6 +376,64 @@ def _metered(client: LLMClient, tracer: Tracer, settings: Settings) -> MeteredSp
         max_usd=settings.run_max_usd,
         max_seconds=settings.run_max_minutes * 60,
     )
+
+
+@app.command()
+def triage(
+    github: Annotated[str, typer.Option(help="owner/name")],
+    issue_number: Annotated[int, typer.Option("--issue", help="Issue number")],
+    apply: Annotated[
+        bool, typer.Option("--apply", help="Add the high-confidence labels to the issue")
+    ] = False,
+) -> None:
+    """Suggest a type, priority, labels and likely duplicates for one issue. Changes nothing
+    unless --apply, and then only adds labels the repository already has."""
+    _tolerant_output()
+    try:
+        settings = Settings()
+        client = create_client(settings)
+    except (ConfigError, ValidationError) as error:
+        _fail(str(error))
+    secrets = _secret_values(settings)
+    if apply and settings.github_token is None:
+        _fail("--apply needs GITHUB_TOKEN")
+    run_id = new_run_id()
+    try:
+        tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
+        spawner = _metered(client, tracer, settings)
+
+        async def run() -> TriageResult:
+            async with GitHub(github, settings.github_token) as hub:
+                issue = await hub.issue(issue_number)
+                result = await triage_issue(issue, await hub.issues(), await hub.labels(), spawner)
+                if apply and result.applicable:
+                    await hub.add_labels(issue_number, result.applicable)
+                return result
+
+        result = asyncio.run(run())
+    except (LLMError, GitHubError, OSError) as error:
+        _fail(redact(str(error), secrets))
+
+    if result.suggestion is None:
+        _fail(f"no suggestion ({redact(result.reason, secrets)})")
+    typer.echo(_printable(redact(_triage_text(result, applied=apply), secrets)))
+    typer.echo(f"cost {cost_text(result.cost_usd, spawner.unpriced)}", err=True)
+
+
+def _triage_text(result: TriageResult, *, applied: bool) -> str:
+    suggestion = result.suggestion
+    assert suggestion is not None
+    lines = [f"{suggestion.type}, {suggestion.priority}: {suggestion.summary}"]
+    lines += [f"label {x.name} ({x.confidence}): {x.reason}" for x in suggestion.labels]
+    lines += [
+        f"possible duplicate of #{d.number} ({d.confidence}): {d.reason}"
+        for d in suggestion.duplicates
+    ]
+    if suggestion.missing_information:
+        lines.append(f"ask for: {suggestion.missing_information}")
+    names = ", ".join(result.applicable) or "none"
+    lines.append(f"{'added' if applied else 'would add with --apply'}: {names}")
+    return "\n".join(lines)
 
 
 @app.command(name="eval")
