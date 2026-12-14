@@ -41,8 +41,11 @@ class Fake:
         if path == "/git/commits/head":
             return httpx.Response(200, json={"tree": {"sha": "tree"}})
         if path == "/git/trees/tree":
-            entry = {"path": "run.sh", "mode": "100755", "type": "blob"}
-            return httpx.Response(200, json={"tree": [entry]})
+            entries = [
+                {"path": "run.sh", "mode": "100755", "type": "blob"},
+                {"path": "link.py", "mode": "120000", "type": "blob"},
+            ]
+            return httpx.Response(200, json={"tree": entries})
         if path == "/issues":
             page = int(request.url.params["page"])
             items = [{"number": n, "title": "t"} for n in range(100)] if page == 1 else []
@@ -164,3 +167,12 @@ async def test_swapping_a_key_for_another_is_still_a_new_key() -> None:
 
     assert key_like(new) - key_like(old)
     assert not key_like(old) - key_like(old)
+
+
+async def test_a_symlink_is_never_overwritten() -> None:
+    fake = Fake({"link.py": "a\n"})
+    async with client(fake) as github:
+        with pytest.raises(GitHubError, match="link"):
+            await open_pr(github, FileUpdate(path="link.py", before="a\n", after="b\n"))
+
+    assert all(path == "/git/blobs" for _, path, _ in fake.writes)

@@ -149,6 +149,11 @@ async def review_pr(
 
     for diffed in files:
         source = await lines_of(diffed.path)
+        # A pure rename changes no content; a deleted or credential file isn't read by design.
+        unchanged = diffed.status == "renamed" and not diffed.commentable
+        hidden = diffed.status == "deleted" or _holds_secrets(diffed)
+        if source is None and not (unchanged or hidden):
+            problems.append(f"reviewers could not read {diffed.path} (binary or too large?)")
         if source is not None and any(
             number > len(source) or source[number - 1].rstrip("\r") != text.rstrip("\r")
             for number, text in diffed.added
