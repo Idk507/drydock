@@ -29,7 +29,7 @@ def issue_text(issue: Issue, comments: Sequence[Comment]) -> str:
     """The report to work from: the issue, plus what people with a say in the repo added.
     Anyone can comment on a public issue, so other comments are left out."""
     # Each part is cleaned by itself, so an unclosed comment can't hide the parts after it.
-    parts = [issue.title, without_hidden_comments(issue.body)]
+    parts = [without_hidden_comments(issue.title), without_hidden_comments(issue.body)]
     parts += [
         f"Comment from a maintainer:\n{without_hidden_comments(c.body)}"
         for c in comments

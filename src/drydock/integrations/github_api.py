@@ -239,7 +239,8 @@ class GitHub:
         return str(entry["mode"])
 
     async def _file(self, path: str, ref: str) -> str | None:
-        response = await self._http.get(f"/contents/{quote(path)}", params={"ref": ref})
+        url = f"/contents/{quote(path)}"
+        response = await self._request("GET", url, params={"ref": ref})
         if response.status_code == 404:
             return None
         data = self._checked(response).json()
@@ -265,11 +266,13 @@ class GitHub:
         return (await self._send(method, url, **options)).json()
 
     async def _send(self, method: str, url: str, **options: Any) -> httpx.Response:
+        return self._checked(await self._request(method, url, **options))
+
+    async def _request(self, method: str, url: str, **options: Any) -> httpx.Response:
         try:
-            response = await self._http.request(method, url, **options)
+            return await self._http.request(method, url, **options)
         except httpx.HTTPError as error:
             raise GitHubError(f"could not reach GitHub: {type(error).__name__}") from None
-        return self._checked(response)
 
     def _checked(self, response: httpx.Response) -> httpx.Response:
         if response.is_success:
