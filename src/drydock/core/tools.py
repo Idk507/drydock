@@ -19,6 +19,7 @@ from typing import Any, get_type_hints
 from pydantic import ValidationError
 
 from drydock.core.messages import FrozenModel, ToolCall, ToolResult, thaw_json
+from drydock.core.trace import redact
 from drydock.llm.client import ToolDefinition, wire_name_map
 
 DEFAULT_TIMEOUT_S = 30.0
@@ -118,7 +119,8 @@ class ToolRegistry:
             return self._error(call, f"{call.name} timed out after {item.timeout_s:g}s")
         except Exception as error:  # a tool bug must not end the run
             return self._error(call, f"{call.name} failed: {type(error).__name__}: {error}")
-        return ToolResult(call_id=call.id, content=self._clip(output))
+        # A key sitting in a source file must not reach the LLM provider through a tool result.
+        return ToolResult(call_id=call.id, content=self._clip(redact(output)))
 
     def _error(self, call: ToolCall, message: str) -> ToolResult:
         return ToolResult(call_id=call.id, content=self._clip(message), is_error=True)

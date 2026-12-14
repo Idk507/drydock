@@ -92,6 +92,8 @@ class LLMResponse(FrozenModel):
     # fallback answered). They can be billed too, at their own model's rates, so cost
     # accounting must include them (`CostLedger.record_response` does).
     other_attempts: tuple[AttemptUsage, ...] = ()
+    # True when the model returned nothing and `message.text` is a placeholder.
+    empty: bool = False
 
     @model_validator(mode="after")
     def _check(self) -> Self:

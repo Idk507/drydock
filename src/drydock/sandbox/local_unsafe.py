@@ -19,11 +19,18 @@ class LocalUnsafeSandbox:
     """Read-only access to `root` on this machine."""
 
     def __init__(
-        self, root: Path, *, max_file_bytes: int = MAX_FILE_BYTES, max_files: int = MAX_FILES
+        self,
+        root: Path,
+        *,
+        max_file_bytes: int = MAX_FILE_BYTES,
+        max_files: int = MAX_FILES,
+        exclude: Sequence[Path] = (),
     ) -> None:
         if not root.is_dir():
             raise SandboxError(f"not a directory: {root}")
         self._root = root.resolve()
+        # Folders that are never read, e.g. Drydock's own run traces inside the repo.
+        self._exclude = tuple(path.resolve() for path in exclude)
         self._max_file_bytes = max_file_bytes
         self._max_files = max_files
 
@@ -49,6 +56,8 @@ class LocalUnsafeSandbox:
         if not target.is_relative_to(self._root):
             raise SandboxError(f"path leaves the repo: {path!r}")
         relative = target.relative_to(self._root)
+        if any(target.is_relative_to(folder) for folder in self._exclude):
+            raise SandboxError(f"path is in an excluded directory: {path!r}")
         if any(part.lower() in SKIPPED_DIRS for part in relative.parts[:-1]) or (
             relative.name.lower() == ".git"
         ):
@@ -74,8 +83,21 @@ class LocalUnsafeSandbox:
 
     def _list(self) -> list[str]:
         found: list[str] = []
-        for folder, directories, files in self._root.walk():  # doesn't follow linked folders
-            directories[:] = sorted(d for d in directories if d.lower() not in SKIPPED_DIRS)
+        visited = 0
+        for folder, directories, files in self._root.walk():
+            # Never enter linked folders: walk() skips symlinks but follows Windows junctions,
+            # which can lead out of the repo or back into it.
+            directories[:] = sorted(
+                d
+                for d in directories
+                if d.lower() not in SKIPPED_DIRS
+                and not (folder / d).is_junction()
+                and not (folder / d).is_symlink()
+                and (folder / d) not in self._exclude
+            )
+            visited += len(files) + len(directories)
+            if visited > self._max_files * 5:
+                break  # an enormous tree: stop rather than walk it all
             for name in sorted(files):
                 path = (folder / name).relative_to(self._root).as_posix()
                 try:

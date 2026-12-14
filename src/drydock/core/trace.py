@@ -23,6 +23,9 @@ _KEY_SHAPES = re.compile(
     r"|github_pat_[A-Za-z0-9_]{20,}"
     r"|tvly-[A-Za-z0-9]{10,}"
     r"|\bhf_[A-Za-z0-9]{20,}"
+    r"|\bAKIA[0-9A-Z]{16}\b"  # AWS access key id
+    r"|\bAIza[0-9A-Za-z_-]{30,}"  # Google API key
+    r"|\bxox[baprs]-[0-9A-Za-z-]{10,}"  # Slack token
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
     re.DOTALL,
 )
@@ -60,7 +63,8 @@ class Tracer:
             return
         record = {"ts": datetime.now(UTC).isoformat(), "kind": kind, **data}
         line = json.dumps(self._clean(record), ensure_ascii=False)
-        with self.path.open("a", encoding="utf-8") as handle:
+        # errors="replace": model text can hold lone surrogates, which strict UTF-8 refuses.
+        with self.path.open("a", encoding="utf-8", errors="replace") as handle:
             handle.write(line + "\n")
 
     def _clean(self, value: Any) -> Any:

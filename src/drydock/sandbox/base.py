@@ -8,14 +8,45 @@ Every path crossing this boundary is relative to the repo root and uses `/`.
 """
 
 from collections.abc import Sequence
+from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 from typing import Protocol
 
 from drydock.core.messages import FrozenModel
 
 # Never read or listed, by any provider: their contents would be sent to the LLM provider.
-_SECRET_NAMES = frozenset({".npmrc", ".pypirc", ".netrc", "id_rsa", "id_ed25519", "credentials"})
-_SECRET_SUFFIXES = (".pem", ".key", ".pfx", ".p12")
+_SECRET_NAMES = frozenset(
+    {
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+        "_netrc",
+        ".git-credentials",
+        ".envrc",
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "credentials",
+        "credentials.json",
+        "secrets.json",
+        "secrets.yaml",
+        "secrets.yml",
+        "secrets.toml",
+    }
+)
+_SECRET_SUFFIXES = (
+    ".pem",
+    ".key",
+    ".pfx",
+    ".p12",
+    ".ppk",
+    ".jks",
+    ".keystore",
+    ".tfstate",
+    ".tfstate.backup",
+    ".tfvars",
+)
 _TEMPLATE_ENV = frozenset({".env.example", ".env.sample", ".env.template"})
 # Directories that are noise or internal state (`.git/config` can hold a token).
 SKIPPED_DIRS = frozenset(
@@ -49,7 +80,7 @@ def is_secret_path(path: str) -> bool:
         return False
     return (
         name == ".env"
-        or name.startswith(".env.")
+        or name.startswith((".env.", ".env-", ".env_"))
         or name.endswith(".env")
         or name in _SECRET_NAMES
         or name.endswith(_SECRET_SUFFIXES)
@@ -73,6 +104,14 @@ class ExecResult(FrozenModel):
     stderr: str
     timed_out: bool = False
     truncated: bool = False
+
+
+def path_matches(path: str, pattern: str) -> bool:
+    """Glob match on a whole relative path. `*` crosses `/`, and a leading `**/` is optional,
+    so `**/*.py` also finds files in the root."""
+    if fnmatchcase(path, pattern):
+        return True
+    return pattern.startswith("**/") and path_matches(path, pattern[3:])
 
 
 class Sandbox(Protocol):

@@ -62,17 +62,23 @@ def ask(
             "There is no sandbox yet: `ask` reads the repo directly on this machine and sends "
             "file contents to your LLM provider. Add --i-know-this-is-unsafe to continue."
         )
+    if not question.strip():
+        _fail("the question is empty")
     if tier not in ("fast", "standard", "strong"):
         _fail("--tier must be fast, standard or strong")
     try:
         settings = Settings()
-        sandbox = LocalUnsafeSandbox(repo)
+        # The run's own traces must not be searchable: they would contain the query.
+        sandbox = LocalUnsafeSandbox(repo, exclude=[settings.runs_dir])
         client = create_client(settings)
     except (ConfigError, SandboxError, ValidationError) as error:
         _fail(str(error))
 
     secrets = _secret_values(settings)
-    tracer = Tracer.for_run(settings.runs_dir, new_run_id(), secrets=secrets)
+    try:
+        tracer = Tracer.for_run(settings.runs_dir, new_run_id(), secrets=secrets)
+    except OSError as error:
+        _fail(f"can't write runs to {settings.runs_dir}: {error}")
     agent = Agent(
         AgentSpec(
             name="ask",
@@ -88,7 +94,7 @@ def ask(
     )
     try:
         result = asyncio.run(agent.run(question))
-    except LLMError as error:
+    except (LLMError, OSError) as error:
         _fail(redact(str(error), secrets))
     _report(result, tracer, secrets)
 
