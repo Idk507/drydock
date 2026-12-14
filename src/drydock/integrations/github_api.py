@@ -200,6 +200,9 @@ class GitHub:
                 "POST", "/git/blobs", json={"content": content, "encoding": "utf-8"}
             )
             mode = "100644" if current is None else await self._mode(tree, update.path, trees)
+            # A symlink reads as the file it points to, but committing text would retarget it.
+            if mode not in ("100644", "100755"):
+                raise GitHubError(f"{update.path} is a link or submodule, not an ordinary file")
             entries.append({"path": update.path, "mode": mode, "type": "blob", "sha": blob["sha"]})
 
         new_tree = await self._json("POST", "/git/trees", json={"base_tree": tree, "tree": entries})
