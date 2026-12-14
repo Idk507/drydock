@@ -101,7 +101,7 @@ async def triage_issue(
 
 
 def _starts_things(label: str) -> bool:
-    return not _ACTION_WORDS.isdisjoint(re.findall(r"[a-z]+", label.casefold()))
+    return not _ACTION_WORDS.isdisjoint(re.findall(r"[a-z0-9]+", label.casefold()))
 
 
 def _terms(issue: Issue) -> Counter[str]:

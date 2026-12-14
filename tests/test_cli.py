@@ -241,7 +241,6 @@ def test_review_refuses_an_unknown_depth(repo: Path, monkeypatch: pytest.MonkeyP
     assert result.exit_code == 2
 
 
-<<<<<<< HEAD
 @pytest.mark.parametrize("apply", [False, True])
 def test_triage_changes_github_only_with_apply(
     repo: Path, monkeypatch: pytest.MonkeyPatch, apply: bool
@@ -264,7 +263,8 @@ def test_triage_changes_github_only_with_apply(
     assert result.exit_code == 0, result.output
     assert "p1: crash" in result.output
     assert hub.add_labels.await_count == int(apply)
-=======
+
+
 @pytest.mark.parametrize(
     "args",
     [
@@ -281,4 +281,3 @@ def test_writing_to_github_needs_the_number_before_anything_runs(
 
     assert result.exit_code == 2
     assert "needs --github and" in result.output
->>>>>>> feature/github
