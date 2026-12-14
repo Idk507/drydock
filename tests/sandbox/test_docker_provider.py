@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import sys
 import tarfile
 from collections.abc import Sequence
 from functools import partial
@@ -283,3 +284,16 @@ def test_the_first_process_reaps_and_expires() -> None:
     command = run_arguments("c1", SandboxPolicy(lifetime_s=90))[-3:]
 
     assert command[:2] == ["sh", "-c"] and "+ 90" in command[2]
+
+
+async def test_binaries_and_executable_files_stay_executable(tmp_path: Path) -> None:
+    (tmp_path / "tool").write_bytes(b"\x7fELF\x02\x01\x01")
+    (tmp_path / "marked").write_bytes(b"data")
+    (tmp_path / "marked").chmod(0o755)
+
+    with tarfile.open(fileobj=io.BytesIO(await pack_repo(tmp_path))) as archive:
+        modes = {member.name: member.mode for member in archive.getmembers()}
+
+    assert modes["tool"] == 0o755
+    # Windows has no executable bit to read back.
+    assert modes["marked"] == (0o644 if sys.platform == "win32" else 0o755)
