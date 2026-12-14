@@ -6,6 +6,7 @@ model client and the tracer), so callers name only what differs: spec, tools and
 """
 
 from dataclasses import dataclass, field
+from time import monotonic
 
 from drydock.core.agent import Agent, AgentSpec
 from drydock.core.messages import AgentResult, FrozenModel
@@ -29,13 +30,30 @@ class Spawner:
 
 @dataclass(frozen=True)
 class MeteredSpawner(Spawner):
-    """Adds up what the children cost, so a run that aborts can still say what it spent."""
+    """Adds up what the children cost, so a run that aborts can still say what it spent, and
+    holds the whole run to a budget.
+
+    No child starts once the money or time is gone, and each is capped at the money left when it
+    starts. Children running side by side can together overshoot, by no more than their own caps.
+    Models with no known price cost "0.0", so only the time limit and the per-agent token limit
+    bound those.
+    """
 
     spent: list[tuple[float, bool]] = field(default_factory=list)
+    max_usd: float | None = None
+    max_seconds: float | None = None
+    started: float = field(default_factory=monotonic)
 
     async def spawn[T: FrozenModel](
         self, spec: AgentSpec, task: str, *, tools: ToolRegistry, output_type: type[T]
     ) -> AgentResult[T]:
+        if self.max_seconds is not None and monotonic() - self.started >= self.max_seconds:
+            return _refused(spec, output_type, f"the run's {self.max_seconds:.0f}s are used up")
+        if self.max_usd is not None:
+            left = self.max_usd - self.cost_usd
+            if left <= 0:
+                return _refused(spec, output_type, f"the run's ${self.max_usd:.2f} is spent")
+            spec = spec.model_copy(update={"max_usd": min(spec.max_usd, left)})
         result = await super().spawn(spec, task, tools=tools, output_type=output_type)
         self.spent.append((result.cost_usd, result.unpriced))
         return result
@@ -47,3 +65,7 @@ class MeteredSpawner(Spawner):
     @property
     def unpriced(self) -> bool:
         return any(unknown for _, unknown in self.spent)
+
+
+def _refused[T: FrozenModel](spec: AgentSpec, output_type: type[T], why: str) -> AgentResult[T]:
+    return AgentResult[output_type](agent=spec.name, stop_reason="budget", summary=why)  # type: ignore[valid-type]
