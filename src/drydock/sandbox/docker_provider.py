@@ -127,8 +127,12 @@ def run_arguments(name: str, policy: SandboxPolicy) -> list[str]:
         "--env=PYTHONDONTWRITEBYTECODE=1",
         f"--workdir={WORKSPACE}",
         policy.image,
-        "sleep",
-        str(policy.lifetime_s),
+        "sh",
+        "-c",
+        # A shell as the first process reaps what `_kill_leftovers` kills; bare `sleep` would
+        # leave zombies counting against --pids-limit. It ends itself after the lifetime.
+        f"end=$(($(date +%s) + {policy.lifetime_s})); "
+        'while [ "$(date +%s)" -lt "$end" ]; do sleep 1; done',
     ]
 
 
@@ -205,11 +209,19 @@ class DockerSandbox:
     async def _control(
         self, args: Sequence[str], what: str, stdin: bytes | None = None, limit: int = 65_536
     ) -> RawResult:
-        result = await self._run(args, stdin, _CONTROL_TIMEOUT_S, limit)
+        run = self._in_turn if args[0] == "exec" else self._run
+        result = await run(args, stdin, _CONTROL_TIMEOUT_S, limit)
         if result.timed_out or result.exit_code != 0:
             detail = result.stderr.decode("utf-8", errors="replace").strip()[:500]
             raise SandboxError(f"docker could not {what}: {detail or 'timed out'}")
         return result
+
+    async def _in_turn(
+        self, args: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
+    ) -> RawResult:
+        # `exec` ends every process of the sandbox user afterwards, so nothing may run beside it.
+        async with self._exec_lock:
+            return await self._run(args, stdin, timeout_s, limit)
 
     async def _unpack(self, archive: bytes) -> None:
         args = ["exec", "--interactive", self.name, "tar", "-xf", "-", "-C", WORKSPACE]
@@ -236,7 +248,7 @@ class DockerSandbox:
                 raise SandboxError(f"can't read {path!r}")
         else:
             args = ["exec", self.name, "head", "-c", str(MAX_READ_BYTES + 1), "--", target]
-            result = await self._run(args, None, _CONTROL_TIMEOUT_S, MAX_READ_BYTES + 1)
+            result = await self._in_turn(args, None, _CONTROL_TIMEOUT_S, MAX_READ_BYTES + 1)
             if result.exit_code != 0 or result.timed_out:
                 raise SandboxError(f"can't read {path!r}")
             data = result.stdout

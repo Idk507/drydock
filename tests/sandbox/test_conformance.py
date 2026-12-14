@@ -1,7 +1,8 @@
 """The behaviour every exec-capable sandbox must have, run against real providers.
 
 Docker tests are skipped unless the daemon is running and the image is already present (tests
-never pull). To run them: start Docker Desktop, then `docker pull python:3.12-slim`.
+never pull). To run them: start Docker Desktop, then
+`docker build -t drydock-sandbox -f docker/sandbox.Dockerfile docker`.
 """
 
 import shutil
