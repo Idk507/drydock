@@ -284,7 +284,10 @@ def test_only_the_answer_after_a_fallback_counts() -> None:
     response = parse_response(reply)
 
     assert response.message.text == "the real answer"
-    assert response.message.provider_blocks is None  # never echo thinking across a fallback
+    blocks = response.message.provider_blocks
+    assert blocks is not None and blocks.model == OPUS  # replayed to the model that was asked
+    # The switch point stays; the declined attempt's thinking does not.
+    assert [b["type"] for b in blocks.blocks] == ["text", "fallback", "text"]
     assert response.model == "claude-opus-4-8"  # who actually answered
 
 
@@ -575,3 +578,26 @@ def test_the_serving_model_comes_from_the_fallback_not_message_start() -> None:
     assert parse_response(by_usage).model == "claude-opus-4-8"
     assert parse_response(by_block).model == "m2"
     assert parse_response({**base, "usage": {}}).model == "claude-fable-5"
+
+
+def test_a_fallback_turn_is_replayed_with_its_switch_point() -> None:
+    switch = {"type": "fallback", "from": {"model": OPUS}, "to": {"model": "claude-opus-4-8"}}
+    reply = {
+        "model": "claude-opus-4-8",
+        "stop_reason": "tool_use",
+        "content": [
+            {"type": "tool_use", "id": "old", "name": "read", "input": {}},
+            {"type": "server_tool_use", "id": "lonely", "name": "web_search", "input": {}},
+            switch,
+            THINKING,
+            {"type": "tool_use", "id": "new", "name": "read", "input": {}},
+        ],
+        "usage": {},
+    }
+
+    response = parse_response(reply)
+
+    assert response.message.provider_blocks is not None
+    kept = response.message.provider_blocks.blocks
+    assert [b["type"] for b in kept] == ["fallback", "thinking", "tool_use"]
+    assert [call.id for call in response.message.tool_calls] == ["new"]
