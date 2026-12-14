@@ -127,3 +127,10 @@ def test_blackboard_refuses_skipping_stages(tmp_path: Path) -> None:
     assert board.finished
     with pytest.raises(ValueError, match="run is over"):
         board.advance("TRIAGED")
+
+
+async def test_the_reducer_keeps_successful_none_results() -> None:
+    async def work(n: int) -> int | None:
+        return n or None
+
+    assert await fan_out_reduce(work, [0, 1], len, max_parallel=2) == 2
