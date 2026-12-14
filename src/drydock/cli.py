@@ -135,7 +135,7 @@ def fix(
     _tolerant_output()
     if (issue_file is None) == (github is None or issue_number is None):
         _fail("give either --issue-file, or --github with --issue")
-    if open_pr and github is None:
+    if open_pr and (github is None or issue_number is None):
         _fail("--open-pr needs --github and --issue")
     issue = ""
     if issue_file is not None:
@@ -269,7 +269,7 @@ def review(
     chosen = _as_depth(depth)
     if (diff_file is None) == (github is None or pr is None):
         _fail("give either --diff-file, or --github with --pr")
-    if post and github is None:
+    if post and (github is None or pr is None):
         _fail("--post needs --github and --pr")
     try:
         diff = _read_diff(diff_file) if diff_file else ""

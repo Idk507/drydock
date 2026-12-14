@@ -8,6 +8,7 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
+from drydock.core.trace import key_like
 from drydock.integrations.github_api import FileUpdate, GitHub, GitHubError, ReviewComment
 
 TOKEN = SecretStr("test-token-not-real")
@@ -149,3 +150,17 @@ async def test_reading_pages_skips_pull_requests_and_errors_hide_the_token() -> 
 def test_bad_repository_names_are_refused(repo: str) -> None:
     with pytest.raises(GitHubError):
         GitHub(repo)
+
+
+async def test_a_file_missing_from_the_tree_is_not_given_a_guessed_mode() -> None:
+    fake = Fake({"other.sh": "a\n"})
+    async with client(fake) as github:
+        with pytest.raises(GitHubError, match="mode"):
+            await open_pr(github, FileUpdate(path="other.sh", before="a\n", after="b\n"))
+
+
+async def test_swapping_a_key_for_another_is_still_a_new_key() -> None:
+    old, new = "nvapi-" + "a" * 24, "nvapi-" + "b" * 24
+
+    assert key_like(new) - key_like(old)
+    assert not key_like(old) - key_like(old)

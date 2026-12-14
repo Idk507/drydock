@@ -50,7 +50,7 @@ async def test_the_pr_carries_the_fix_and_its_test_and_defused_text() -> None:
     assert call["branch"] == "drydock/issue-5-r1"
     body = call["body"]
     assert body.startswith("Fixes #5")
-    assert "`@admin`" in body and "`#99`" in body
+    assert "@admin" not in body and "#99" not in body
     assert "![x]" not in body and "<img" not in body
 
 
@@ -84,7 +84,7 @@ async def test_a_review_posts_inline_what_it_can() -> None:
     call = github.calls[0]
     assert [c.line for c in call["comments"]] == [1]
     assert "claim2" in call["body"] and "claim1" not in call["body"]
-    assert "2 important" in call["body"] and "`@team`" in call["comments"][0].body
+    assert "2 important" in call["body"] and "@team" not in call["comments"][0].body
 
 
 def test_only_maintainer_comments_reach_the_agents() -> None:
@@ -99,6 +99,27 @@ def test_only_maintainer_comments_reach_the_agents() -> None:
     assert "only on Windows" in text and "evil.test" not in text
 
 
-def test_code_is_left_alone_by_the_defuser() -> None:
-    assert safe_markdown("`a < b` and ```\n@x #1\n```") == "`a < b` and ```\n@x #1\n```"
+def test_code_keeps_its_markup() -> None:
+    text = "`a < b` and\n```\n<x> ![y](z) &amp;\n```"
+
+    assert safe_markdown(text) == text
     assert safe_markdown(f"key {KEY}") == "key [redacted]"
+
+
+@pytest.mark.parametrize(
+    "hostile",
+    [
+        "see ``` @octocat ![x](https://e.vil/p.png) <img src=https://e.vil/q> fixes #7",
+        "\\`@octocat fixes #7\\`",
+        "`@octocat",
+        "_@octocat_ fixes GH-7",
+        "!![x](https://e.vil/p.png) @octocat",
+        "&#64;octocat &commat;octocat fixes https://github.com/o/r/issues/7",
+        "a ~~~ @octocat <b>",
+    ],
+)
+def test_nothing_hostile_stays_live(hostile: str) -> None:
+    cleaned = safe_markdown(hostile)
+
+    for live in ("@octocat", "#7", "GH-7", "![", "<img", "<b>", "github.com/", "&#64;", "&commat;"):
+        assert live not in cleaned, cleaned

@@ -1,38 +1,48 @@
 """Model-written prose on its way to GitHub.
 
 A model that was fed a hostile issue can write anything. Posted text must not be able to ping
-people, close or cross-link other issues, load a remote image or carry hidden HTML. Code spans
-and blocks are left as they are: GitHub renders nothing inside them.
+people, close or cross-link other issues, load a remote image or carry hidden HTML.
+
+Mentions and references are broken with a zero-width space everywhere, code or not: whether
+GitHub reads something as code is too subtle to trust with them. Images and HTML are removed
+outside code only, so quoted code stays as written.
 """
 
 import re
 
+from drydock.core.markdown import CODE
 from drydock.core.trace import redact
 
 MAX_BODY = 60_000  # GitHub's limit is 65,536
+_BREAK = "\u200b"
 
-_CODE_OR_RISKY = re.compile(
-    r"(?P<code>```.*?(?:```|\Z)|~~~.*?(?:~~~|\Z)|`[^`\n]*`)"
-    r"|(?P<image>!(?=\[))"
+_MARKUP = re.compile(
+    rf"(?P<code>{CODE})"
+    r"|(?P<stray>(?<!\\)`)"  # a backtick that opens no span must not open one with our help
+    r"|(?P<image>!+(?=\[))"
     r"|(?P<tag><)"
-    r"|(?P<ref>(?<![\w&])@[A-Za-z0-9][\w/-]*|(?:[\w.-]+/[\w.-]+)?#\d+"
-    r"|https://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d+)",
+    r"|(?P<entity>&(?=#?\w+;))",  # `&#64;` would come out as an @
     re.DOTALL,
+)
+# The place inside each thing GitHub turns into a mention or a link to an issue.
+_REFERENCE = re.compile(
+    r"(?<![A-Za-z0-9])@(?=[A-Za-z0-9])|#(?=\d)|(?i:\bGH-)(?=\d)|(?i:github)(?=\.com/)"
 )
 
 
-def _defuse(match: re.Match[str]) -> str:
+def _plain(match: re.Match[str]) -> str:
     if code := match["code"]:
         return code
+    if match["stray"]:
+        return "\\`"
     if match["image"]:
         return ""  # an image becomes an ordinary link, which loads nothing by itself
-    if match["tag"]:
-        return "&lt;"
-    return f"`{match['ref']}`"
+    return "&lt;" if match["tag"] else "&amp;"
 
 
 def safe_markdown(text: str, secrets: tuple[str, ...] = ()) -> str:
-    cleaned = _CODE_OR_RISKY.sub(_defuse, redact(text, secrets))
+    cleaned = _MARKUP.sub(_plain, redact(text, secrets))
+    cleaned = _REFERENCE.sub(lambda m: m[0] + _BREAK, cleaned)
     if len(cleaned) > MAX_BODY:
         cleaned = cleaned[:MAX_BODY] + "\n\n_[cut]_"
     return cleaned
