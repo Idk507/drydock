@@ -145,7 +145,10 @@ async def review_pr(
         else:
             # A file that is there but can't be read proves nothing about the finding.
             (carried if source is None and path in present else resolved).append(old)
-    known = {f.fingerprint for f in carried}
+
+    def said(mark: str, claim: str, earlier: list[ReviewFinding]) -> bool:
+        # The same line is not enough: a second, different defect can sit on it.
+        return any(f.fingerprint == mark and _same_claim(f.claim, claim) for f in earlier)
 
     for diffed in files:
         source = await lines_of(diffed.path)
@@ -156,9 +159,12 @@ async def review_pr(
             problems.append(f"reviewers could not read {diffed.path} (binary or too large?)")
         if source is not None and any(
             number > len(source) or source[number - 1].rstrip("\r") != text.rstrip("\r")
-            for number, text in diffed.added
+            # Unchanged lines too: after a deletion, they are what shows it was applied.
+            for number, text in (*diffed.added, *diffed.context)
         ):
             problems.append(f"the repository doesn't hold this change: {diffed.path} differs")
+        if diffed.status == "deleted" and diffed.path in await sandbox.list_files():
+            problems.append(f"the repository doesn't hold this change: {diffed.path} exists")
 
     found = await _secret_findings(files, fingerprint, secrets)
     rules, rules_notice = await _rules(files, sandbox)
@@ -207,7 +213,7 @@ async def review_pr(
             problems.append(f"a finding named a file that can't be read: {finding.path}")
             continue
         mark = await fingerprint(finding.path, finding.line)
-        if mark not in known and mark not in {f.fingerprint for f in found}:
+        if not said(mark, finding.claim, carried) and not said(mark, finding.claim, found):
             fresh.append((candidate, mark))
     fresh.sort(key=lambda pair: _SEVERITY_ORDER[pair[0].finding.severity])
     if len(fresh) > MAX_CHECKS:
@@ -413,17 +419,18 @@ def _dedupe(candidates: list[_Candidate]) -> list[_Candidate]:
     ordered = sorted(candidates, key=lambda c: _SEVERITY_ORDER[c.finding.severity])
     for candidate in ordered:
         new = candidate.finding
-        words = _words(new.claim)
         for other in kept:
             old = other.finding
-            if (old.path, old.line) != (new.path, new.line):
-                continue
-            shared = _words(old.claim)
-            if len(words & shared) >= 0.6 * min(len(words), len(shared)):
+            if (old.path, old.line) == (new.path, new.line) and _same_claim(old.claim, new.claim):
                 break
         else:
             kept.append(candidate)
     return kept
+
+
+def _same_claim(one: str, other: str) -> bool:
+    first, second = _words(one), _words(other)
+    return len(first & second) >= 0.6 * min(len(first), len(second))
 
 
 def scrubbed(report: ReviewReport, secrets: tuple[str, ...]) -> ReviewReport:
