@@ -100,6 +100,8 @@ async def verify(
     after = await run_suite(base, changes)
     if after is None:
         return attempt("the test suite did not report its results")
+    if baseline.repro_failed & set(after.failed):
+        return attempt("the reproduction test fails when the whole suite runs")
     broken = baseline.passed - set(after.passed)
     if broken:
         again = await run_suite(base, changes)  # once more, in case one is flaky

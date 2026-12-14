@@ -8,6 +8,7 @@ patch). Cancelling the caller cancels every child.
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from typing import cast
 
 
 @dataclass(frozen=True)
@@ -71,4 +72,5 @@ async def fan_out_reduce[Task, R, Out](
 ) -> Out:
     """Fan out, then give the reducer the successful values only, in task order."""
     outcomes = await fan_out(run, tasks, max_parallel=max_parallel)
-    return reducer([o.value for o in outcomes if o.ok and o.value is not None])
+    # o.ok alone: a task may legitimately return None.
+    return reducer([cast("R", o.value) for o in outcomes if o.ok])

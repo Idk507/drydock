@@ -170,6 +170,7 @@ class DockerSandbox:
         self.policy = policy
         self._run = runner
         self._closed = False
+        self._exec_lock = asyncio.Lock()  # one command at a time: see `exec`
         # The files as copied in, so searching doesn't start a `docker exec` per file.
         # Dropped as soon as anything could have changed the workspace.
         self._cache: dict[str, bytes] | None = None
@@ -276,10 +277,13 @@ class DockerSandbox:
         self._cache = None
         seconds = self.policy.exec_timeout_s
         args = ["exec", self.name, "timeout", "--signal=KILL", f"{seconds:g}", *argv]
-        result = await self._run(args, None, seconds + 15, self.policy.max_output_bytes)
-        if result.timed_out:
-            # The container stopped answering; it can't be trusted for further commands.
-            await self.close()
+        async with self._exec_lock:
+            result = await self._run(args, None, seconds + 15, self.policy.max_output_bytes)
+            if result.timed_out:
+                # The container stopped answering; it can't be trusted for further commands.
+                await self.close()
+            else:
+                await self._kill_leftovers()
         return ExecResult(
             exit_code=result.exit_code,
             stdout=result.stdout.decode("utf-8", errors="replace"),
@@ -288,6 +292,12 @@ class DockerSandbox:
             timed_out=result.timed_out or result.exit_code == 137,
             truncated=result.truncated,
         )
+
+    async def _kill_leftovers(self) -> None:
+        """End anything a command left running in the background. `kill -1` reaches every other
+        process of the sandbox user; the kernel shields the container's first process."""
+        args = ["exec", self.name, "sh", "-c", "kill -9 -1 2>/dev/null; true"]
+        await self._run(args, None, _CONTROL_TIMEOUT_S, 4_096)
 
     async def snapshot(self) -> "DockerSandbox":
         args = ["exec", self.name, "tar", "-cf", "-", "-C", WORKSPACE, "."]

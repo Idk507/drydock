@@ -390,3 +390,28 @@ async def test_a_reproduction_is_kept_when_fixing_cannot_start(tmp_path: Path) -
 
     assert report.stage == "NO_VALID_FIX" and report.repro is not None
     assert report.test_content == "def test_x(): ..."
+
+
+class FailsInSuite(Suite):
+    """The reproduction passes on its own but fails alongside the other tests."""
+
+    async def exec(self, argv: Sequence[str]) -> ExecResult:
+        whole_suite = "DRYDOCK-RESULTS" in argv[3] and len(argv) == 5
+        if whole_suite and "a + b" in self.files["app.py"]:
+            found = {"code": 1, "passed": ["tests/test_app.py::test_zero"]}
+            found["failed"] = [f"{PATH}::test_x"]
+            line = f"DRYDOCK-RESULTS {self.files[NONCE_FILE]} {json.dumps(found)}\n"
+            return ExecResult(exit_code=0, stdout=line, stderr="")
+        return await super().exec(argv)
+
+    async def snapshot(self) -> "FailsInSuite":
+        copy = FailsInSuite()
+        copy.files = dict(self.files)
+        return copy
+
+
+async def test_the_reproduction_must_also_pass_with_the_others(tmp_path: Path) -> None:
+    report = await fix_with(tmp_path, FailsInSuite(), patched(GOOD))
+
+    assert report.stage == "NO_VALID_FIX"
+    assert "whole suite" in report.attempts[0].reason
