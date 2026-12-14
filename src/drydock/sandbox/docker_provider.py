@@ -12,6 +12,7 @@ silently.
 import asyncio
 import io
 import tarfile
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -294,7 +295,9 @@ class DockerSandbox:
         seconds = self.policy.exec_timeout_s
         args = ["exec", self.name, "timeout", "--signal=KILL", f"{seconds:g}", *argv]
         async with self._exec_lock:
+            started = time.monotonic()
             result = await self._run(args, None, seconds + 15, self.policy.max_output_bytes)
+            elapsed = time.monotonic() - started
             if result.timed_out:
                 # The container stopped answering; it can't be trusted for further commands.
                 await self.close()
@@ -304,8 +307,9 @@ class DockerSandbox:
             exit_code=result.exit_code,
             stdout=result.stdout.decode("utf-8", errors="replace"),
             stderr=result.stderr.decode("utf-8", errors="replace"),
-            # `timeout -s KILL` ends the command with 137.
-            timed_out=result.timed_out or result.exit_code == 137,
+            # `timeout -s KILL` ends the command with 137, but so does running out of memory,
+            # so only a 137 that took the whole limit counts.
+            timed_out=result.timed_out or (result.exit_code == 137 and elapsed >= seconds),
             truncated=result.truncated,
         )
 
