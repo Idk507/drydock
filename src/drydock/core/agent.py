@@ -203,7 +203,9 @@ class _Run[T: FrozenModel]:
                     return ToolResult(call_id=call.id, content=_problems(error), is_error=True)
                 submitted.append(output)
                 return ToolResult(call_id=call.id, content="received")
-            return await self.agent._tools.run(call)
+            result = await self.agent._tools.run(call)
+            # A configured key can sit in a repo file in a shape no pattern knows.
+            return result.model_copy(update={"content": self.agent._tracer.redact(result.content)})
 
         async with asyncio.TaskGroup() as group:
             tasks = [group.create_task(run_one(call)) for call in calls]

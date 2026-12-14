@@ -148,3 +148,12 @@ async def test_excluded_folders_are_invisible(repo: Path) -> None:
     assert "runs/trace.jsonl" not in await sandbox.list_files()
     with pytest.raises(SandboxError, match="excluded"):
         await sandbox.read_text("runs/trace.jsonl")
+
+
+async def test_a_link_to_a_folder_is_not_listed_as_a_file(repo: Path) -> None:
+    try:
+        (repo / "linked").symlink_to(repo / "src", target_is_directory=True)
+    except OSError:
+        pytest.skip("creating symlinks needs developer mode on Windows")
+
+    assert "linked" not in await LocalUnsafeSandbox(repo).list_files()

@@ -20,6 +20,7 @@ class SandboxPolicy(FrozenModel):
     cpus: float = Field(default=1.0, gt=0, le=16)
     max_processes: int = Field(default=256, ge=16, le=4096)
     exec_timeout_s: float = Field(default=120.0, gt=0, le=3600)
+    lifetime_s: int = Field(default=3600, ge=60, le=86_400)  # then the sandbox ends itself
     max_output_bytes: int = Field(default=200_000, ge=1_000, le=10_000_000)
     workspace_mb: int = Field(default=512, ge=16, le=8192)
     image: str = "python:3.12-slim"

@@ -1,15 +1,19 @@
 """Tests for the Docker provider with a fake `docker`, so they run without a daemon."""
 
+import asyncio
 import io
 import tarfile
 from collections.abc import Sequence
+from functools import partial
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
+from drydock.sandbox import docker_provider
 from drydock.sandbox.base import SandboxError
-from drydock.sandbox.docker_provider import DockerSandbox, RawResult, run_arguments
+from drydock.sandbox.docker_provider import DockerSandbox, RawResult, pack_repo, run_arguments
+from drydock.sandbox.local_unsafe import LocalUnsafeSandbox
 from drydock.sandbox.policy import SandboxPolicy
 
 
@@ -163,3 +167,79 @@ async def test_close_is_idempotent() -> None:
     await sandbox.close()
 
     assert len(docker.calls) == 1
+
+
+async def test_an_oversized_repo_is_refused_before_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "big.bin").write_bytes(b"x" * 101)
+    monkeypatch.setattr(docker_provider, "MAX_COPY_BYTES", 100)
+    monkeypatch.setattr(Path, "read_bytes", lambda self: pytest.fail("read an oversized file"))
+
+    with pytest.raises(SandboxError, match="larger than"):
+        await pack_repo(tmp_path)
+
+
+@pytest.mark.parametrize("raw", [RawResult(125, b"", b"cannot start"), None])
+async def test_a_failed_or_cancelled_start_removes_the_container(raw: RawResult | None) -> None:
+    calls: list[str] = []
+
+    async def docker(
+        args: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
+    ) -> RawResult:
+        calls.append(args[0])
+        if args[0] == "run":
+            if raw is None:
+                raise asyncio.CancelledError
+            return raw
+        return RawResult(0, b"", b"")
+
+    with pytest.raises((SandboxError, asyncio.CancelledError)):
+        await DockerSandbox._start(SandboxPolicy(), docker)
+
+    assert calls == ["run", "rm"]
+
+
+async def test_a_failed_removal_can_be_retried() -> None:
+    docker = FakeDocker(RawResult(1, b"", b"busy"))
+    sandbox = DockerSandbox("c1", SandboxPolicy(), docker)
+
+    await sandbox.close()
+    await sandbox.close()
+    await sandbox.close()
+
+    assert len(docker.calls) == 2
+
+
+async def test_reads_come_from_the_copy_until_something_runs(repo: Path) -> None:
+    docker = FakeDocker()
+    sandbox = await DockerSandbox.create(repo, runner=docker)
+
+    assert await sandbox.list_files() == ["app.py", "run.sh"]
+    assert (await sandbox.read_text("app.py")).splitlines() == ["print('hi')"]
+    assert len(docker.calls) == 2  # start and unpack only
+
+    await sandbox.exec(["true"])
+    await sandbox.read_text("app.py")
+
+    assert docker.calls[-1][0][2] == "head"
+
+
+async def test_excluded_folders_are_not_copied(repo: Path) -> None:
+    (repo / "runs").mkdir()
+    (repo / "runs" / "trace.jsonl").write_text("{}", encoding="utf-8")
+
+    archive = await pack_repo(repo, [repo / "runs"])
+
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        assert sorted(tar.getnames()) == ["app.py", "run.sh"]
+        assert all(member.mtime > 315_532_800 for member in tar.getmembers())  # after 1980
+
+
+async def test_a_partial_listing_is_not_copied(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        docker_provider, "LocalUnsafeSandbox", partial(LocalUnsafeSandbox, max_files=1)
+    )
+
+    with pytest.raises(SandboxError, match="too many files"):
+        await pack_repo(repo)

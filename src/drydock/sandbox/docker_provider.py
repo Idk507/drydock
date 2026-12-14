@@ -13,6 +13,7 @@ import asyncio
 import io
 import tarfile
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import NamedTuple
 from uuid import uuid4
@@ -109,6 +110,8 @@ def run_arguments(name: str, policy: SandboxPolicy) -> list[str]:
         "--name",
         name,
         "--pull=never",
+        "--rm",  # with the finite sleep below, a container can't outlive a crashed run for long
+        "--label=drydock",
         "--network=none",
         "--read-only",
         "--cap-drop=ALL",
@@ -125,27 +128,33 @@ def run_arguments(name: str, policy: SandboxPolicy) -> list[str]:
         f"--workdir={WORKSPACE}",
         policy.image,
         "sleep",
-        "infinity",
+        str(policy.lifetime_s),
     ]
 
 
-async def pack_repo(repo: Path) -> bytes:
+async def pack_repo(repo: Path, exclude: Sequence[Path] = ()) -> bytes:
     """The repo as a tar, with the same files the read tools can see."""
-    source = LocalUnsafeSandbox(repo)
+    source = LocalUnsafeSandbox(repo, exclude=exclude)
     names = await source.list_files()
+    if source.truncated:
+        # A partial copy would make tests fail for reasons that have nothing to do with the bug.
+        raise SandboxError("the repo has too many files to copy into the sandbox")
 
     def build() -> bytes:
         buffer = io.BytesIO()
         total = 0
         with tarfile.open(fileobj=buffer, mode="w") as archive:
             for name in names:
+                # Checked before reading, so a huge file is never pulled into memory.
+                if total + (repo / name).stat().st_size > MAX_COPY_BYTES:
+                    raise SandboxError(f"the repo is larger than {MAX_COPY_BYTES} bytes")
                 data = (repo / name).read_bytes()
                 total += len(data)
-                if total > MAX_COPY_BYTES:
-                    raise SandboxError(f"the repo is larger than {MAX_COPY_BYTES} bytes")
                 entry = tarfile.TarInfo(name)
                 entry.size = len(data)
                 entry.uid = entry.gid = 1000
+                # Zero would break tools that refuse dates before 1980, such as zip.
+                entry.mtime = int((repo / name).stat().st_mtime)
                 entry.mode = 0o755 if data.startswith(b"#!") else 0o644
                 archive.addfile(entry, io.BytesIO(data))
         return buffer.getvalue()
@@ -161,20 +170,35 @@ class DockerSandbox:
         self.policy = policy
         self._run = runner
         self._closed = False
+        # The files as copied in, so searching doesn't start a `docker exec` per file.
+        # Dropped as soon as anything could have changed the workspace.
+        self._cache: dict[str, bytes] | None = None
 
     @classmethod
     async def create(
-        cls, repo: Path, policy: SandboxPolicy | None = None, *, runner: Runner = run_docker
+        cls,
+        repo: Path,
+        policy: SandboxPolicy | None = None,
+        *,
+        runner: Runner = run_docker,
+        exclude: Sequence[Path] = (),
     ) -> "DockerSandbox":
-        archive = await pack_repo(repo)
+        archive = await pack_repo(repo, exclude)
         sandbox = await cls._start(policy or SandboxPolicy(), runner)
         await sandbox._unpack(archive)
+        sandbox._cache = await asyncio.to_thread(_contents, archive)
         return sandbox
 
     @classmethod
     async def _start(cls, policy: SandboxPolicy, runner: Runner) -> "DockerSandbox":
         sandbox = cls(f"drydock-{uuid4().hex[:12]}", policy, runner)
-        await sandbox._control(run_arguments(sandbox.name, policy), "start the container")
+        try:
+            await sandbox._control(run_arguments(sandbox.name, policy), "start the container")
+        except BaseException:
+            # `docker run` may have created it before failing, timing out or being cancelled.
+            with suppress(SandboxError, OSError):
+                await asyncio.shield(sandbox.close())
+            raise
         return sandbox
 
     async def _control(
@@ -202,19 +226,29 @@ class DockerSandbox:
 
     async def read_text(self, path: str) -> str:
         target = self._inside(path)
-        args = ["exec", self.name, "head", "-c", str(MAX_READ_BYTES + 1), "--", target]
-        result = await self._run(args, None, _CONTROL_TIMEOUT_S, MAX_READ_BYTES + 1)
-        if result.exit_code != 0 or result.timed_out:
-            raise SandboxError(f"can't read {path!r}")
-        if len(result.stdout) > MAX_READ_BYTES:
+        if self._cache is not None:
+            data = self._cache.get(target.removeprefix(f"{WORKSPACE}/"))
+            if data is None:
+                raise SandboxError(f"can't read {path!r}")
+        else:
+            args = ["exec", self.name, "head", "-c", str(MAX_READ_BYTES + 1), "--", target]
+            result = await self._run(args, None, _CONTROL_TIMEOUT_S, MAX_READ_BYTES + 1)
+            if result.exit_code != 0 or result.timed_out:
+                raise SandboxError(f"can't read {path!r}")
+            data = result.stdout
+        if len(data) > MAX_READ_BYTES:
             raise SandboxError(f"{path!r} is larger than {MAX_READ_BYTES} bytes")
-        if b"\0" in result.stdout:
+        if b"\0" in data:
             raise SandboxError(f"{path!r} looks binary")
-        return result.stdout.decode("utf-8-sig", errors="replace")
+        return data.decode("utf-8-sig", errors="replace")
 
     async def list_files(self) -> Sequence[str]:
+        if self._cache is not None:
+            return sorted(self._cache)
         args = ["exec", self.name, "find", WORKSPACE, "-type", "f", "-print0"]
         result = await self._control(args, "list files", limit=5_000_000)
+        if result.truncated:
+            raise SandboxError("too many files to list")
         names = (
             raw.decode("utf-8", errors="replace").removeprefix(f"{WORKSPACE}/")
             for raw in result.stdout.split(b"\0")
@@ -230,11 +264,13 @@ class DockerSandbox:
         # The path is a positional argument ($1), never part of the script.
         script = 'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"'
         args = ["exec", "--interactive", self.name, "sh", "-c", script, "sh", self._inside(path)]
+        self._cache = None
         await self._control(args, f"write {path!r}", stdin=text.encode("utf-8"))
 
     async def exec(self, argv: Sequence[str]) -> ExecResult:
         if not argv:
             raise SandboxError("nothing to run")
+        self._cache = None
         seconds = self.policy.exec_timeout_s
         args = ["exec", self.name, "timeout", "--signal=KILL", f"{seconds:g}", *argv]
         result = await self._run(args, None, seconds + 15, self.policy.max_output_bytes)
@@ -262,5 +298,15 @@ class DockerSandbox:
     async def close(self) -> None:
         if self._closed:
             return
-        self._closed = True
-        await self._run(["rm", "--force", self.name], None, _CONTROL_TIMEOUT_S, 4_096)
+        result = await self._run(["rm", "--force", self.name], None, _CONTROL_TIMEOUT_S, 4_096)
+        # A failed removal can be tried again; `--rm` and the lifetime are the backstop.
+        self._closed = result.exit_code == 0 and not result.timed_out
+
+
+def _contents(archive: bytes) -> dict[str, bytes]:
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        return {
+            member.name: handle.read()
+            for member in tar.getmembers()
+            if (handle := tar.extractfile(member)) is not None
+        }
