@@ -10,7 +10,6 @@ timeouts all come back as a `ToolResult` with `is_error=True`, which the model c
 correct. Long output is cut at `max_output_chars`, so one `fs.read` can't fill the context.
 """
 
-import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
@@ -18,6 +17,7 @@ from typing import Any, get_type_hints
 
 from pydantic import ValidationError
 
+from drydock.core.deadline import deadline
 from drydock.core.messages import FrozenModel, ToolCall, ToolResult, thaw_json
 from drydock.core.trace import redact
 from drydock.llm.client import ToolDefinition, wire_name_map
@@ -113,7 +113,7 @@ class ToolRegistry:
         except ValidationError as error:
             return self._error(call, f"invalid arguments for {call.name}: {_summarise(error)}")
         try:
-            async with asyncio.timeout(item.timeout_s):
+            async with deadline(item.timeout_s):
                 output = await item.function(args)
         except TimeoutError:
             return self._error(call, f"{call.name} timed out after {item.timeout_s:g}s")

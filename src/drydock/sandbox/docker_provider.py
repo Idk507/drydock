@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import NamedTuple
 from uuid import uuid4
 
+from drydock.core.deadline import in_turn
 from drydock.sandbox.base import (
     SKIPPED_DIRS,
     ExecResult,
@@ -225,7 +226,7 @@ class DockerSandbox:
         self, args: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
     ) -> RawResult:
         # `exec` ends every process of the sandbox user afterwards, so nothing may run beside it.
-        async with self._exec_lock:
+        async with in_turn(self._exec_lock):
             return await self._run(args, stdin, timeout_s, limit)
 
     async def _unpack(self, archive: bytes) -> None:
@@ -291,7 +292,7 @@ class DockerSandbox:
         self._cache = None
         seconds = self.policy.exec_timeout_s
         args = ["exec", self.name, "timeout", "--signal=KILL", f"{seconds:g}", *argv]
-        async with self._exec_lock:
+        async with in_turn(self._exec_lock):
             started = time.monotonic()
             result = await self._run(args, None, seconds + 15, self.policy.max_output_bytes)
             elapsed = time.monotonic() - started
