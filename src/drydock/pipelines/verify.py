@@ -122,6 +122,9 @@ async def verify(
         return attempt("the reproduction test does not pass when the whole suite runs")
     if unimportable := set(after.broken) - baseline.still_broken:
         return attempt(f"test files can't be collected, e.g. {min(unimportable)}")
+    # A session-level failure (coverage gate, plugin error) leaves CI red with nothing to name.
+    if after.code not in (0, 5) and not (after.failed or after.broken):
+        return attempt(f"pytest still fails (exit {after.code}) with no failing test")
     broken = baseline.passed - set(after.passed)
     if broken:
         again = await run_suite(base, changes)  # once more, in case one is flaky

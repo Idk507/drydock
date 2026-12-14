@@ -111,3 +111,19 @@ async def test_a_flaky_test_is_named_not_fixed(tmp_path: Path) -> None:
 
     assert report.outcome == "NOTHING_FAILS"
     assert report.flaky == ("tests/test_app.py::test_once",)
+
+
+async def test_a_session_level_failure_is_not_verified(tmp_path: Path) -> None:
+    sandbox = project(tmp_path)
+    await sandbox.write_text(
+        "conftest.py",
+        "def pytest_sessionfinish(session, exitstatus):\n"
+        "    if session.testscollected > 1:  # only the whole suite, like a coverage gate\n"
+        "        session.exitstatus = 1\n",
+    )
+    await sandbox.write_text("tests/test_other.py", "def test_other():\n    pass\n")
+
+    report = await fix_ci(sandbox, Spawner(fixer(FIXED)), hints=("minimal",))
+
+    assert report.outcome == "NO_VALID_FIX"
+    assert "no failing test" in report.attempts[0].reason
