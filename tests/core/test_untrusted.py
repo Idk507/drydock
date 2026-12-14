@@ -1,5 +1,7 @@
 import re
 
+import pytest
+
 from drydock.core.untrusted import fenced, visible, without_hidden_comments
 
 
@@ -53,3 +55,21 @@ def test_huge_text_keeps_both_ends() -> None:
     assert "HEAD" in block and "TAIL" in block
     assert "characters cut" in block
     assert len(block) < 250
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "``<!-- a ` b -->``",
+        "~~~~\n<!-- a -->\n~~~~",
+        "````\n```\n<!-- a -->\n````",
+        "``` <!-- a --> ```",
+    ],
+)
+def test_every_form_of_code_keeps_its_comments(code: str) -> None:
+    assert without_hidden_comments(f"see:\n{code}\nend") == f"see:\n{code}\nend"
+
+
+@pytest.mark.parametrize("prose", ["a ~~~ <!-- x -->", "a ``` <!-- x -->", "\\` <!-- x --> `"])
+def test_backticks_that_open_no_code_hide_nothing_from_the_filter(prose: str) -> None:
+    assert "<!--" not in without_hidden_comments(prose)
