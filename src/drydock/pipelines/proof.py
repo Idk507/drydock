@@ -13,9 +13,20 @@ from drydock.core.messages import FrozenModel
 
 PROVEN = 42
 
+_PROOF_MARK = "DRYDOCK-PROVEN"
+# Where a run's random tag is put for a script to pick up, relative to the repo root.
+NONCE_FILE = ".drydock-results-tag"
+
 _SCRIPT = f"""
 import os, sys
 import pytest  # before the repo is on sys.path, so no repo file can stand in for it
+
+# Read and deleted before any repo code is imported, so that code can't repeat it.
+with open(sys.argv[1], encoding="ascii") as handle:
+    nonce = handle.read().strip()
+os.remove(sys.argv[1])
+test_path = sys.argv[2]
+del sys.argv[1:]
 
 class Proof:
     failed = False
@@ -28,14 +39,24 @@ sys.path.insert(0, ".")
 if os.path.isdir("src"):
     sys.path.insert(1, "src")
 proof = Proof()
-code = pytest.main(["-q", "-p", "no:cacheprovider", sys.argv[1]], plugins=[proof])
-sys.exit({PROVEN} if code == 1 and proof.failed else 10 + int(code))
+code = pytest.main(["-q", "-p", "no:cacheprovider", test_path], plugins=[proof])
+if code == 1 and proof.failed:
+    sys.__stdout__.write(chr(10) + "{_PROOF_MARK} " + nonce + chr(10))
+    sys.__stdout__.flush()
+    os._exit({PROVEN})
+sys.exit(10 + int(code))
 """
 
 
 def proof_command(test_path: str, python: str = "python") -> list[str]:
-    """Run it from the repo root. `-P` keeps the current folder off `sys.path` at first."""
-    return [python, "-P", "-c", _SCRIPT, test_path]
+    """Run it from the repo root, after writing a fresh random tag to `NONCE_FILE`. `-P` keeps
+    the current folder off `sys.path` at first."""
+    return [python, "-P", "-c", _SCRIPT, NONCE_FILE, test_path]
+
+
+def is_proven(exit_code: int, stdout: str, nonce: str) -> bool:
+    """Both the exit code and the tagged line: tested code can exit with any number."""
+    return exit_code == PROVEN and f"{_PROOF_MARK} {nonce}" in stdout.splitlines()
 
 
 _MARK = "DRYDOCK-RESULTS"
@@ -79,9 +100,6 @@ out.write(chr(10) + "{_MARK} " + nonce + " " + json.dumps(found) + chr(10))
 out.flush()
 os._exit(0)  # nothing registered by the code under test gets to print after this
 """
-
-# Where the tag is put for the script to pick up, relative to the repo root.
-NONCE_FILE = ".drydock-results-tag"
 
 
 class SuiteResult(FrozenModel):
