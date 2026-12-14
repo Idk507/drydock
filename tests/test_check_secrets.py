@@ -68,3 +68,20 @@ def test_tree_mode_scans_tracked_files(repo: Path) -> None:
     commit(repo, "leak.txt", f"{fake}\n")
 
     assert load_script().tree_findings() == ["Anthropic key in leak.txt"]
+
+
+def test_project_prefixed_openai_keys_are_found(repo: Path) -> None:
+    fake = "sk-proj-" + "C" * 40  # built at runtime, and not a real key
+    sha = commit(repo, "k.txt", f"{fake}\n")
+
+    assert load_script().findings_for(sha) == ["OpenAI-style key in k.txt"]
+
+
+def test_range_scan_catches_a_key_added_then_removed(repo: Path) -> None:
+    fake = "nvapi-" + "D" * 24  # built at runtime, and not a real key
+    base = commit(repo, "a.txt", "ok\n")
+    commit(repo, "b.txt", f"{fake}\n")
+    commit(repo, "b.txt", "removed\n")
+
+    assert load_script().tree_findings() == []  # gone from the final tree...
+    assert load_script().scan_log(f"{base}..HEAD") == ["NVIDIA key in b.txt"]  # ...not history

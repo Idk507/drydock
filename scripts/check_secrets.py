@@ -19,7 +19,7 @@ ZERO = "0" * 40
 KEY_PATTERNS = {
     "NVIDIA key": re.compile(r"nvapi-[A-Za-z0-9_-]{10,}"),
     "Anthropic key": re.compile(r"sk-ant-[A-Za-z0-9_-]{10,}"),
-    "OpenAI-style key": re.compile(r"\bsk-[A-Za-z0-9]{32,}"),
+    "OpenAI-style key": re.compile(r"\bsk-(?!ant-)(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}"),
     "GitHub token": re.compile(
         r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
     ),
@@ -39,15 +39,20 @@ def git(*args: str) -> str:
 
 def findings_for(sha: str) -> list[str]:
     """What is wrong in the commits reachable from `sha` that no remote has yet."""
+    return scan_log(sha, "--not", "--remotes")
+
+
+def scan_log(*selection: str) -> list[str]:
+    """What is wrong in the commits `git log <selection>` lists, whatever later commits did."""
     problems: list[str] = []
-    changed = git("log", sha, "--not", "--remotes", "--name-only", "--format=").splitlines()
+    changed = git("log", *selection, "--name-only", "--format=").splitlines()
     for name in sorted(set(changed)):
         if ENV_FILE.search(name) and not name.endswith(".env.example"):
             problems.append(f"env file in the push: {name}")
 
     current_file = ""
     seen: set[tuple[str, str]] = set()
-    patch = git("log", sha, "--not", "--remotes", "-p", "--format=", "--no-color")
+    patch = git("log", *selection, "-p", "--format=", "--no-color")
     for line in patch.splitlines():
         if line.startswith("+++ b/"):
             current_file = line[6:]
@@ -77,8 +82,12 @@ def tree_findings() -> list[str]:
 
 
 def main() -> int:
-    if "--tree" in sys.argv[1:]:
+    args = sys.argv[1:]
+    if "--tree" in args:
         problems = tree_findings()
+    elif "--range" in args:
+        # e.g. origin/main..HEAD: every commit of a pull request, even a key added then removed.
+        problems = scan_log(args[args.index("--range") + 1])
     else:
         # git feeds "<local ref> <local sha> <remote ref> <remote sha>" lines to a pre-push hook.
         shas = [parts[1] for parts in (line.split() for line in sys.stdin) if len(parts) == 4]
