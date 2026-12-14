@@ -1,0 +1,260 @@
+"""The agent loop: think, call tools, observe, until there is an answer or a limit is hit.
+
+An `Agent` gets a fresh conversation per `run` and returns a typed `AgentResult`. The caller
+never sees the transcript; it goes to the trace.
+
+Finishing: with `output_type=Answer` the model's plain reply is the answer. With any other
+output model the loop offers a `submit_result` tool whose schema is that model, and the run
+ends when the model calls it with valid arguments.
+
+Every way out is a result, not an exception: `final`, `max_turns`, `budget` or `error`.
+Only cancellation propagates.
+"""
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from pydantic import NonNegativeFloat, PositiveInt, ValidationError
+
+from drydock.config import ModelTier
+from drydock.core.messages import (
+    AgentResult,
+    FrozenModel,
+    Message,
+    StopReason,
+    ToolCall,
+    ToolResult,
+    thaw_json,
+)
+from drydock.core.tools import ToolRegistry
+from drydock.core.trace import Tracer
+from drydock.llm.client import LLMClient, LLMError, LLMResponse, ToolDefinition
+from drydock.llm.pricing import CostLedger
+
+SUBMIT_TOOL = "submit_result"
+MAX_LLM_RETRIES = 2
+RETRY_DELAY_S = 2.0
+
+
+class Answer(FrozenModel):
+    """The output of an agent whose plain reply is the deliverable."""
+
+    text: str
+
+
+class AgentSpec(FrozenModel):
+    """Who the agent is and how much it may spend."""
+
+    name: str
+    system_prompt: str
+    model_tier: ModelTier = "standard"
+    max_turns: PositiveInt = 10  # model calls
+    max_output_tokens: PositiveInt = 4096  # per model call
+    max_usd: NonNegativeFloat = 0.5
+    # A second budget, because models without a price cost "0.0".
+    max_total_tokens: PositiveInt = 300_000
+
+
+class Agent[T: FrozenModel]:
+    def __init__(
+        self,
+        spec: AgentSpec,
+        client: LLMClient,
+        tools: ToolRegistry,
+        output_type: type[T],
+        *,
+        tracer: Tracer | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        if SUBMIT_TOOL in tools.names():
+            raise ValueError(f"the tool name {SUBMIT_TOOL!r} is reserved for the agent loop")
+        self.spec = spec
+        self._client = client
+        self._tools = tools
+        self._output_type = output_type
+        self._plain_answer = output_type is Answer
+        self._tracer = tracer or Tracer()
+        self._sleep = sleep
+
+    async def run(self, task: str) -> AgentResult[T]:
+        run = _Run[T](self, task)
+        self._tracer.event("agent_start", agent=self.spec.name, task=task)
+        result = await run.loop()
+        self._tracer.event(
+            "agent_end",
+            agent=self.spec.name,
+            stop_reason=result.stop_reason,
+            summary=result.summary,
+            turns=result.turns,
+            usage=result.usage,
+            cost_usd=result.cost_usd,
+            unpriced_models=sorted(run.ledger.unpriced_models),
+        )
+        return result
+
+
+class _Run[T: FrozenModel]:
+    """The state of one `Agent.run`: conversation, turn count and spend."""
+
+    def __init__(self, agent: Agent[T], task: str) -> None:
+        self.agent = agent
+        self.spec = agent.spec
+        self.messages = [
+            Message(role="system", text=agent.spec.system_prompt),
+            Message(role="user", text=task),
+        ]
+        self.ledger = CostLedger()
+        self.turns = 0
+
+    def _definitions(self) -> list[ToolDefinition]:
+        definitions = self.agent._tools.definitions()
+        if not self.agent._plain_answer:
+            schema = self.agent._output_type.model_json_schema()
+            schema.pop("title", None)
+            definitions.append(
+                ToolDefinition(
+                    name=SUBMIT_TOOL,
+                    description="Finish the task by submitting your result. Call it once, alone.",
+                    input_schema=schema,
+                )
+            )
+        return definitions
+
+    async def loop(self) -> AgentResult[T]:
+        definitions = self._definitions()
+        while True:
+            over = self._over_budget()
+            if over:
+                return self._stop("budget", over)
+            if self.turns >= self.spec.max_turns:
+                return self._stop("max_turns", f"no answer after {self.turns} model calls")
+            try:
+                response = await self._ask(definitions)
+            except LLMError as error:
+                return self._stop("error", str(error))
+            self.turns += 1
+            self.ledger.record_response(response)
+            self.messages.append(response.message)
+            self.agent._tracer.event(
+                "llm_response",
+                agent=self.spec.name,
+                turn=self.turns,
+                stop_reason=response.stop_reason,
+                model=response.model,
+                usage=response.usage,
+                text=response.message.text,
+                tool_calls=response.message.tool_calls,
+            )
+
+            if response.stop_reason == "refusal":
+                return self._stop("error", f"the model refused: {response.message.text or ''}")
+            if response.stop_reason == "max_tokens":
+                # A cut-off reply can't be trusted, and its tool calls may be incomplete.
+                return self._stop(
+                    "error", f"the reply hit the {self.spec.max_output_tokens}-token output limit"
+                )
+            if response.message.tool_calls:
+                finished = await self._run_tools(response.message.tool_calls)
+                if finished is not None:
+                    return self._final(finished)
+                continue
+            text = (response.message.text or "").strip()
+            if self.agent._plain_answer and text:
+                return self._final(self.agent._output_type.model_validate({"text": text}))
+            nudge = (
+                "Your reply was empty. Answer the task."
+                if self.agent._plain_answer
+                else f"Finish by calling the {SUBMIT_TOOL} tool."
+            )
+            self.messages.append(Message(role="user", text=nudge))
+
+    async def _ask(self, definitions: list[ToolDefinition]) -> LLMResponse:
+        attempt = 0
+        while True:
+            try:
+                return await self.agent._client.complete(
+                    self.messages,
+                    tools=definitions,
+                    model_tier=self.spec.model_tier,
+                    max_tokens=self.spec.max_output_tokens,
+                )
+            except LLMError as error:
+                attempt += 1
+                if not error.retryable or attempt > MAX_LLM_RETRIES:
+                    raise
+                self.agent._tracer.event(
+                    "llm_retry", agent=self.spec.name, attempt=attempt, error=str(error)
+                )
+                await self.agent._sleep(RETRY_DELAY_S * attempt)
+
+    async def _run_tools(self, calls: tuple[ToolCall, ...]) -> T | None:
+        """Run the calls (side by side) and append their results. Returns a submitted output."""
+        submitted: list[T] = []
+
+        async def run_one(call: ToolCall) -> ToolResult:
+            if call.name == SUBMIT_TOOL and not self.agent._plain_answer:
+                try:
+                    output = self.agent._output_type.model_validate(thaw_json(call.arguments))
+                except ValidationError as error:
+                    return ToolResult(call_id=call.id, content=_problems(error), is_error=True)
+                submitted.append(output)
+                return ToolResult(call_id=call.id, content="received")
+            return await self.agent._tools.run(call)
+
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(run_one(call)) for call in calls]
+        for call, task in zip(calls, tasks, strict=True):
+            result = task.result()
+            self.messages.append(Message(role="tool", tool_result=result))
+            self.agent._tracer.event(
+                "tool_result",
+                agent=self.spec.name,
+                turn=self.turns,
+                tool=call.name,
+                is_error=result.is_error,
+                content=result.content,
+            )
+        return submitted[0] if submitted else None
+
+    def _over_budget(self) -> str | None:
+        if self.turns == 0:
+            return None
+        if self.ledger.total_usd >= self.spec.max_usd:
+            return f"spent ${self.ledger.total_usd:.4f} of ${self.spec.max_usd:.2f}"
+        usage = self.ledger.usage
+        tokens = (
+            usage.input_tokens
+            + usage.output_tokens
+            + usage.cache_read_tokens
+            + usage.cache_write_tokens
+        )
+        if tokens >= self.spec.max_total_tokens:
+            return f"used {tokens} of {self.spec.max_total_tokens} tokens"
+        return None
+
+    def _final(self, output: T) -> AgentResult[T]:
+        summary: Any = getattr(output, "text", None) or f"{type(output).__name__} submitted"
+        return self._result("final", str(summary)[:500], output)
+
+    def _stop(self, reason: StopReason, summary: str) -> AgentResult[T]:
+        return self._result(reason, summary, None)
+
+    def _result(self, reason: StopReason, summary: str, output: T | None) -> AgentResult[T]:
+        return AgentResult[self.agent._output_type](  # type: ignore[name-defined]
+            agent=self.spec.name,
+            stop_reason=reason,
+            output=output,
+            summary=summary,
+            usage=self.ledger.usage,
+            cost_usd=self.ledger.total_usd,
+            turns=self.turns,
+        )
+
+
+def _problems(error: ValidationError) -> str:
+    listed = "; ".join(
+        f"{'.'.join(str(p) for p in e['loc']) or 'result'}: {e['msg']}"
+        for e in error.errors(include_url=False, include_input=False)
+    )
+    return f"invalid result: {listed}. Fix it and call {SUBMIT_TOOL} again."
