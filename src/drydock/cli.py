@@ -300,7 +300,9 @@ def review(
         tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
         spawner = _metered(client, tracer, settings)
         report = asyncio.run(
-            _review(diff, repo, policy, spawner, chosen, earlier, [settings.runs_dir])
+            _review(
+                diff, repo, policy, spawner, chosen, earlier, [settings.runs_dir], tuple(secrets)
+            )
         )
     except (LLMError, SandboxError, OSError) as error:
         _fail(redact(str(error), secrets))
@@ -339,10 +341,13 @@ async def _review(
     depth: Depth,
     previous: ReviewReport | None,
     exclude: list[Path],
+    secrets: tuple[str, ...],
 ) -> ReviewReport:
     sandbox = await DockerSandbox.create(repo, policy, exclude=exclude)
     try:
-        return await review_pr(diff, sandbox, spawner, depth=depth, previous=previous)
+        return await review_pr(
+            diff, sandbox, spawner, depth=depth, previous=previous, secrets=secrets
+        )
     finally:
         await sandbox.close()
 
