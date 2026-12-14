@@ -439,3 +439,12 @@ def test_without_the_variable_the_checkout_env_is_used(monkeypatch: pytest.Monke
     monkeypatch.delenv("DRYDOCK_ENV_FILE", raising=False)
 
     assert resolve_env_file() == ENV_FILE
+
+
+def test_an_installed_copy_without_the_variable_reads_no_env_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("DRYDOCK_ENV_FILE", raising=False)
+    monkeypatch.setattr("drydock.config._is_checkout", lambda: False)
+
+    assert resolve_env_file() is None
