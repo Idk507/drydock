@@ -1,5 +1,6 @@
 """Tests for drydock.tools.fs and drydock.tools.search, through the registry."""
 
+import time
 from pathlib import Path
 
 import pytest
@@ -79,3 +80,40 @@ async def test_grep_bad_pattern(registry: ToolRegistry) -> None:
 
     assert result.is_error
     assert "invalid regular expression" in result.content
+
+
+async def test_a_catastrophic_pattern_is_stopped(tmp_path: Path) -> None:
+    (tmp_path / "a.txt").write_text(("a" * 400 + "!\n") * 3, encoding="utf-8")
+    sandbox = LocalUnsafeSandbox(tmp_path)
+    registry = ToolRegistry(search_tools(sandbox, budget_s=0.5))
+    started = time.monotonic()
+
+    result = await run(registry, "search.grep", pattern="(a|a?)+$")
+
+    assert time.monotonic() - started < 10
+    assert result.is_error or "no matches" in result.content
+
+
+async def test_double_star_also_matches_root_files(registry: ToolRegistry) -> None:
+    listed = (await run(registry, "fs.list", pattern="**/*.md")).content
+
+    assert listed == "README.md"
+
+
+async def test_long_files_keep_the_resume_note(tmp_path: Path) -> None:
+    (tmp_path / "big.txt").write_text(("x" * 100 + "\n") * 1000, encoding="utf-8")
+    registry = ToolRegistry(fs_tools(LocalUnsafeSandbox(tmp_path)))
+
+    result = await run(registry, "fs.read", path="big.txt")
+
+    assert result.content.endswith("]") and "continue with start_line=" in result.content
+
+
+async def test_keys_in_files_are_redacted_before_the_model_sees_them(tmp_path: Path) -> None:
+    fake = "nvapi-" + "E" * 24  # built at runtime, and not a real key
+    (tmp_path / "conf.py").write_text(f"KEY = '{fake}'\n", encoding="utf-8")
+    registry = ToolRegistry(fs_tools(LocalUnsafeSandbox(tmp_path)))
+
+    result = await run(registry, "fs.read", path="conf.py")
+
+    assert fake not in result.content and "[redacted]" in result.content

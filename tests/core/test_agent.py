@@ -194,3 +194,27 @@ async def test_the_run_is_traced(tmp_path: Path) -> None:
 
     kinds = [e["kind"] for e in read_trace(tmp_path / "trace.jsonl")]
     assert kinds == ["agent_start", "llm_response", "tool_result", "llm_response", "agent_end"]
+
+
+async def test_an_empty_reply_is_not_an_answer() -> None:
+    blank = FakeLLMClient.reply("[no content returned; finish_reason=stop]").model_copy(
+        update={"empty": True}
+    )
+    agent, client = make([blank, FakeLLMClient.reply("42")])
+
+    result = await agent.run("q")
+
+    assert result.output == Answer(text="42")
+    assert len(client.requests) == 2
+
+
+async def test_an_unexpected_client_error_is_a_result() -> None:
+    class Broken:
+        async def complete(self, *args: object, **kwargs: object) -> LLMResponse:
+            raise KeyError("boom")
+
+    agent: Agent[Answer] = Agent(SPEC, Broken(), ToolRegistry(), Answer)
+
+    result = await agent.run("q")
+
+    assert result.stop_reason == "error" and "KeyError" in result.summary

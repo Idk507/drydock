@@ -1,20 +1,22 @@
 """`search.grep`: regular-expression search over a sandbox's files.
 
 Plain Python, so it behaves the same on Windows and Linux. The pattern comes from the model, so
-long lines are cut before matching to keep a pathological pattern from running away.
+it is matched with the `regex` library, whose timeout stops a pattern that backtracks without
+end (the standard `re` would hold the interpreter, and no asyncio timeout could interrupt it).
 """
 
 import asyncio
-import re
-from fnmatch import fnmatchcase
+import time
 
+import regex
 from pydantic import Field
 
 from drydock.core.messages import FrozenModel
 from drydock.core.tools import Tool, tool
-from drydock.sandbox.base import Sandbox, SandboxError
+from drydock.sandbox.base import Sandbox, SandboxError, path_matches
 
 MAX_LINE_CHARS = 500
+SEARCH_BUDGET_S = 20.0  # total time spent matching, per call
 
 
 class GrepArgs(FrozenModel):
@@ -24,28 +26,38 @@ class GrepArgs(FrozenModel):
     max_matches: int = Field(default=50, ge=1, le=200)
 
 
-def search_tools(sandbox: Sandbox) -> list[Tool]:
+def search_tools(sandbox: Sandbox, *, budget_s: float = SEARCH_BUDGET_S) -> list[Tool]:
     @tool(
         "search.grep",
         "Search file contents with a regular expression. Returns 'path:line: text'. "
         "Use it to find where something is defined or used before reading files.",
-        timeout_s=60,
+        timeout_s=90,
     )
     async def grep(args: GrepArgs) -> str:
         try:
-            regex = re.compile(args.pattern, re.IGNORECASE if args.ignore_case else 0)
-        except re.error as error:
+            compiled = regex.compile(args.pattern, regex.IGNORECASE if args.ignore_case else 0)
+        except regex.error as error:
             raise ValueError(f"invalid regular expression: {error}") from None
         matches: list[str] = []
+        left = budget_s
         for path in await sandbox.list_files():
-            if not fnmatchcase(path, args.glob):
+            if not path_matches(path, args.glob):
                 continue
             try:
                 text = await sandbox.read_text(path)
             except SandboxError:
                 continue  # binary or too large: not searchable
             room = args.max_matches - len(matches)
-            matches += await asyncio.to_thread(_matching_lines, regex, path, text, room + 1)
+            started = time.monotonic()
+            try:
+                matches += await asyncio.to_thread(
+                    _matching_lines, compiled, path, text, room + 1, left
+                )
+            except TimeoutError:
+                raise ValueError(
+                    "the pattern took too long to match; use a simpler one (no nested repeats)"
+                ) from None
+            left -= time.monotonic() - started
             if len(matches) > args.max_matches:
                 kept = "\n".join(matches[: args.max_matches])
                 return f"{kept}\n[more matches; narrow the pattern or glob]"
@@ -54,11 +66,18 @@ def search_tools(sandbox: Sandbox) -> list[Tool]:
     return [grep]
 
 
-def _matching_lines(regex: re.Pattern[str], path: str, text: str, limit: int) -> list[str]:
+def _matching_lines(
+    compiled: "regex.Pattern[str]", path: str, text: str, limit: int, budget_s: float
+) -> list[str]:
+    """Up to `limit` matching lines. Raises `TimeoutError` once `budget_s` is used up."""
     found: list[str] = []
+    deadline = time.monotonic() + budget_s
     for number, line in enumerate(text.splitlines(), 1):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError
         cut = line[:MAX_LINE_CHARS]
-        if regex.search(cut):
+        if compiled.search(cut, timeout=left):
             found.append(f"{path}:{number}: {cut.strip()}")
             if len(found) >= limit:
                 break

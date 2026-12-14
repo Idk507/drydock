@@ -133,6 +133,8 @@ class _Run[T: FrozenModel]:
                 response = await self._ask(definitions)
             except LLMError as error:
                 return self._stop("error", str(error))
+            except Exception as error:  # e.g. a reply a client couldn't parse
+                return self._stop("error", f"model call failed: {type(error).__name__}: {error}")
             self.turns += 1
             self.ledger.record_response(response)
             self.messages.append(response.message)
@@ -159,7 +161,8 @@ class _Run[T: FrozenModel]:
                 if finished is not None:
                     return self._final(finished)
                 continue
-            text = (response.message.text or "").strip()
+            # A client puts placeholder text in an empty reply; that is not an answer.
+            text = "" if response.empty else (response.message.text or "").strip()
             if self.agent._plain_answer and text:
                 return self._final(self.agent._output_type.model_validate({"text": text}))
             nudge = (

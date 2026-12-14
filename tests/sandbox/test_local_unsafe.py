@@ -1,5 +1,6 @@
 """Tests for drydock.sandbox (LocalUnsafe and the secret-path rules)."""
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -98,3 +99,52 @@ async def test_a_link_that_leaves_the_repo_is_refused(repo: Path) -> None:
 def test_root_must_be_a_directory(tmp_path: Path) -> None:
     with pytest.raises(SandboxError):
         LocalUnsafeSandbox(tmp_path / "missing")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        ".git-credentials",
+        ".envrc",
+        ".env-local",
+        "credentials.json",
+        "secrets.json",
+        "id_ecdsa",
+        "key.ppk",
+        "infra/terraform.tfstate",
+        "prod.tfvars",
+        "app.keystore",
+    ],
+)
+def test_more_secret_files_are_refused(name: str) -> None:
+    assert is_secret_path(name)
+
+
+def _junction(link: Path, target: Path) -> None:
+    if sys.platform != "win32":
+        pytest.skip("junctions are a Windows feature")
+    import _winapi
+
+    _winapi.CreateJunction(str(target), str(link))
+
+
+async def test_junctions_are_not_walked(repo: Path) -> None:
+    (repo.parent / "far").mkdir()
+    (repo.parent / "far" / "x.txt").write_text("x", encoding="utf-8")
+    _junction(repo / "ext", repo.parent / "far")
+    _junction(repo / "loop", repo)
+    sandbox = LocalUnsafeSandbox(repo)
+
+    assert list(await sandbox.list_files()) == [".env.example", "blob.bin", "src/app.py"]
+    with pytest.raises(SandboxError, match="leaves the repo"):
+        await sandbox.read_text("ext/x.txt")
+
+
+async def test_excluded_folders_are_invisible(repo: Path) -> None:
+    (repo / "runs").mkdir()
+    (repo / "runs" / "trace.jsonl").write_text("{}", encoding="utf-8")
+    sandbox = LocalUnsafeSandbox(repo, exclude=[repo / "runs"])
+
+    assert "runs/trace.jsonl" not in await sandbox.list_files()
+    with pytest.raises(SandboxError, match="excluded"):
+        await sandbox.read_text("runs/trace.jsonl")

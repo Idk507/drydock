@@ -1,15 +1,15 @@
 """`fs.read` and `fs.list`, over a sandbox."""
 
-from fnmatch import fnmatchcase
-
 from pydantic import Field
 
 from drydock.core.messages import FrozenModel
 from drydock.core.tools import Tool, tool
-from drydock.sandbox.base import Sandbox
+from drydock.sandbox.base import Sandbox, path_matches
 
 MAX_READ_LINES = 400
 MAX_LISTED = 500
+MAX_READ_CHARS = 18_000  # below the registry's output limit
+MAX_LINE_CHARS = 2_000
 
 
 class ReadArgs(FrozenModel):
@@ -38,15 +38,27 @@ def fs_tools(sandbox: Sandbox) -> list[Tool]:
         shown = lines[first : first + args.max_lines]
         if not shown:
             return f"[{args.path} has {len(lines)} lines; nothing from line {args.start_line}]"
-        body = "\n".join(f"{number}\t{line}" for number, line in enumerate(shown, first + 1))
-        remaining = len(lines) - (first + len(shown))
+        # Stop on a line boundary within the character budget, so the registry's clipping never
+        # removes the note saying where to continue.
+        numbered: list[str] = []
+        size = 0
+        for number, line in enumerate(shown, first + 1):
+            entry = f"{number}\t{line[:MAX_LINE_CHARS]}"
+            if numbered and size + len(entry) > MAX_READ_CHARS:
+                break
+            numbered.append(entry)
+            size += len(entry) + 1
+        body = "\n".join(numbered)
+        remaining = len(lines) - (first + len(numbered))
         if remaining > 0:
-            body += f"\n[{remaining} more lines; continue with start_line={first + len(shown) + 1}]"
+            body += (
+                f"\n[{remaining} more lines; continue with start_line={first + len(numbered) + 1}]"
+            )
         return body
 
     @tool("fs.list", "List files in the repo, optionally filtered by a glob pattern.")
     async def list_files(args: ListArgs) -> str:
-        files = [f for f in await sandbox.list_files() if fnmatchcase(f, args.pattern)]
+        files = [f for f in await sandbox.list_files() if path_matches(f, args.pattern)]
         if not files:
             return f"[no files match {args.pattern!r}]"
         shown = "\n".join(files[:MAX_LISTED])
