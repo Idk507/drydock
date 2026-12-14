@@ -61,11 +61,12 @@ async def triage_issue(
 ) -> TriageResult:
     candidates = similar_issues(issue, others)
     listed = "\n\n".join(
-        f"#{other.number} ({other.state}): {other.title}\n"
+        f"#{other.number} ({other.state}): {without_hidden_comments(other.title)}\n"
         f"{without_hidden_comments(other.body)[:600]}"
         for other, _ in candidates
     )
-    text = without_hidden_comments(f"{issue.title}\n\n{issue.body}")
+    # Apart, so an unclosed comment in the title can't swallow the body.
+    text = f"{without_hidden_comments(issue.title)}\n\n{without_hidden_comments(issue.body)}"
     task = (
         f"The issue:\n{fenced('issue', text)}\n\n"
         f"Labels:\n{fenced('labels', chr(10).join(labels[:MAX_LABELS_SHOWN]))}\n\n"
