@@ -351,3 +351,32 @@ async def test_a_changed_binary_file_is_not_a_clean_review() -> None:
     report = await review_pr(diff, Repo({"calc.py": SOURCE}), Scripted(), depth="quick")
 
     assert any("logo.png" in problem for problem in report.problems)
+
+
+async def test_a_deletion_the_checkout_still_holds_is_not_a_clean_review() -> None:
+    old = "def f(user):\n    check(user)\n    run()\n"
+    removal = (
+        "--- a/x.py\n+++ b/x.py\n@@ -1,3 +1,2 @@\n def f(user):\n-    check(user)\n     run()\n"
+    )
+    report = await review_pr(removal, Repo({"x.py": old}), Scripted(), depth="quick")
+    assert not report.complete
+
+    gone = "diff --git a/x.py b/x.py\ndeleted file mode 100644\n--- a/x.py\n+++ /dev/null\n"
+    report = await review_pr(gone, Repo({"x.py": old}), Scripted(), depth="quick")
+    assert not report.complete
+
+
+async def test_another_defect_on_a_reported_line_is_still_checked() -> None:
+    def spawner(claim: str) -> Scripted:
+        return Scripted(
+            findings={"correctness": [finding(claim)]}, verdicts={claim: "confirmed important"}
+        )
+
+    repo = Repo({"calc.py": SOURCE})
+    first = await review_pr(DIFF, repo, spawner("division by zero"), depth="quick")
+    second = await review_pr(
+        DIFF, repo, spawner("result loses precision"), depth="quick", previous=first
+    )
+
+    assert [f.claim for f in second.findings] == ["result loses precision"]
+    assert [f.claim for f in second.carried] == ["division by zero"]
