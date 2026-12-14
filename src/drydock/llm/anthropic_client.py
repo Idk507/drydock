@@ -150,8 +150,7 @@ def _echoable(before: list[dict[str, Any]]) -> list[dict[str, Any]]:
         for block in before
         if block.get("type") in ("text", "fallback")
         or (block.get("type") == "server_tool_use" and block.get("id") in answered)
-        or str(block.get("type")).endswith("_tool_result")
-        and block.get("type") != "tool_result"
+        or (str(block.get("type")).endswith("_tool_result") and block.get("type") != "tool_result")
     ]
 
 
