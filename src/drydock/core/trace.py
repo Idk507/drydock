@@ -54,6 +54,10 @@ class Tracer:
         if path is not None:
             path.parent.mkdir(parents=True, exist_ok=True)
 
+    def redact(self, text: str) -> str:
+        """`text` without the run's configured secrets or anything shaped like a key."""
+        return redact(text, self._secrets)
+
     @classmethod
     def for_run(cls, runs_dir: Path, run_id: str, *, secrets: Iterable[str] = ()) -> "Tracer":
         return cls(runs_dir / run_id / "trace.jsonl", secrets=secrets)

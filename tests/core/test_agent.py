@@ -218,3 +218,23 @@ async def test_an_unexpected_client_error_is_a_result() -> None:
     result = await agent.run("q")
 
     assert result.stop_reason == "error" and "KeyError" in result.summary
+
+
+async def test_configured_secrets_are_removed_from_tool_results() -> None:
+    class Args(FrozenModel):
+        pass
+
+    secret = "plain-looking-configured-value"
+
+    @tool("leak", "returns a configured value")
+    async def leak(args: Args) -> str:
+        return f"key = {secret}"
+
+    client = FakeLLMClient([FakeLLMClient.tool_call("leak"), FakeLLMClient.reply("done")])
+    agent: Agent[Answer] = Agent(
+        SPEC, client, ToolRegistry([leak]), Answer, tracer=Tracer(secrets=[secret])
+    )
+
+    await agent.run("q")
+
+    assert secret not in client.requests[1].model_dump_json()

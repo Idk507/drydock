@@ -99,6 +99,8 @@ class LocalUnsafeSandbox:
             if visited > self._max_files * 5:
                 break  # an enormous tree: stop rather than walk it all
             for name in sorted(files):
+                if not (folder / name).is_file():
+                    continue  # walk() lists a link to a folder among the files
                 path = (folder / name).relative_to(self._root).as_posix()
                 try:
                     self._resolve(path)  # drops secrets and links that leave the repo
