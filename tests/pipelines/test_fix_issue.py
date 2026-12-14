@@ -44,7 +44,8 @@ class MemorySandbox:
 
     async def exec(self, argv: Sequence[str]) -> ExecResult:
         self.ran_against.append(dict(self.files))
-        return ExecResult(exit_code=self.pytest_exit, stdout="1 failed", stderr="")
+        mark = f"DRYDOCK-PROVEN {self.files.get(NONCE_FILE, '')}"
+        return ExecResult(exit_code=self.pytest_exit, stdout=f"1 failed\n{mark}\n", stderr="")
 
     async def snapshot(self) -> "MemorySandbox":
         copy = MemorySandbox(self.pytest_exit)
@@ -235,7 +236,8 @@ class Suite(MemorySandbox):
     async def exec(self, argv: Sequence[str]) -> ExecResult:
         script = argv[3]
         if "DRYDOCK-RESULTS" not in script:
-            return ExecResult(exit_code=PROVEN, stdout="1 failed", stderr="")
+            mark = f"DRYDOCK-PROVEN {self.files[NONCE_FILE]}"
+            return ExecResult(exit_code=PROVEN, stdout=f"1 failed\n{mark}\n", stderr="")
         nonce, paths = self.files[NONCE_FILE], argv[5:]
         source = self.files["app.py"]
         passed = [] if "boom" in source else ["tests/test_app.py::test_zero"]
@@ -320,6 +322,7 @@ async def test_the_smallest_accepted_patch_wins(tmp_path: Path) -> None:
         "pytest.py",
         "./app.py",
         "../app.py",
+        NONCE_FILE,
         "hook.pth",
         ".git/config",
     ],
@@ -415,3 +418,12 @@ async def test_the_reproduction_must_also_pass_with_the_others(tmp_path: Path) -
 
     assert report.stage == "NO_VALID_FIX"
     assert "whole suite" in report.attempts[0].reason
+
+
+@pytest.mark.parametrize("kind", ["feature", "question", "other"])
+async def test_only_bugs_are_reproduced(tmp_path: Path, kind: str) -> None:
+    replies = script(triage={**TRIAGE, "type": kind})[:1]
+
+    report, _ = await run(tmp_path, MemorySandbox(), replies)
+
+    assert report.stage == "NEEDS_INFO" and f"a {kind}, not a bug" in report.reason

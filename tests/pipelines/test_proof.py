@@ -8,8 +8,8 @@ import pytest
 
 from drydock.pipelines.proof import (
     NONCE_FILE,
-    PROVEN,
     SuiteResult,
+    is_proven,
     parse_results,
     proof_command,
     suite_command,
@@ -18,17 +18,19 @@ from drydock.pipelines.proof import (
 FAILING = "from app import add\n\ndef test_add():\n    assert add(1, 1) == 2\n"
 
 
-def run(root: Path, test: str, extra: dict[str, str] | None = None) -> int:
+def run(root: Path, test: str, extra: dict[str, str] | None = None) -> bool:
     files = {"app.py": "def add(a, b):\n    return a - b\n", "tests/test_x.py": test}
     for name, text in (files | (extra or {})).items():
         (root / name).parent.mkdir(exist_ok=True)
         (root / name).write_text(text, encoding="utf-8")
+    (root / NONCE_FILE).write_text("n1", encoding="ascii")
     command = proof_command("tests/test_x.py", sys.executable)
-    return subprocess.run(command, cwd=root, capture_output=True, timeout=60).returncode
+    done = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=60)
+    return is_proven(done.returncode, done.stdout, "n1")
 
 
 def test_a_real_failure_is_proven(tmp_path: Path) -> None:
-    assert run(tmp_path, FAILING) == PROVEN
+    assert run(tmp_path, FAILING)
 
 
 @pytest.mark.parametrize(
@@ -38,18 +40,19 @@ def test_a_real_failure_is_proven(tmp_path: Path) -> None:
         "def test_needs(missing_fixture):\n    pass\n",
         "import nothing_here\n\ndef test_x():\n    pass\n",
         "import os\nos._exit(1)\n",
+        "import os\nos._exit(42)\n",
         "x = 1\n",
     ],
-    ids=["passes", "setup-error", "import-error", "exits-early", "no-tests"],
+    ids=["passes", "setup-error", "import-error", "exits-early", "forges-the-code", "no-tests"],
 )
 def test_other_outcomes_are_not(tmp_path: Path, test: str) -> None:
-    assert run(tmp_path, test) != PROVEN
+    assert not run(tmp_path, test)
 
 
 def test_a_repo_file_cannot_replace_pytest(tmp_path: Path) -> None:
     fake = {"pytest.py": "import sys\nsys.exit(42)\n"}
 
-    assert run(tmp_path, "def test_ok():\n    pass\n", fake) != PROVEN
+    assert not run(tmp_path, "def test_ok():\n    pass\n", fake)
 
 
 def suite(root: Path, files: dict[str, str]) -> SuiteResult | None:

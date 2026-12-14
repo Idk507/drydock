@@ -6,6 +6,8 @@ goes for fixes: `verify` runs each one. A run that can't reproduce stops at NEED
 acceptable patch at NO_VALID_FIX. The user's repository is never changed; the fix is a diff.
 """
 
+from uuid import uuid4
+
 from drydock.agents.explorer import STRATEGIES, Candidates, explorer_spec
 from drydock.agents.fixer import HINTS, Patch, fixer_spec, write_file_tool
 from drydock.agents.localizer import LOCALIZER, Localization, merge_candidates
@@ -17,7 +19,7 @@ from drydock.core.fanout import fan_out
 from drydock.core.messages import AgentResult, FrozenModel
 from drydock.core.subagent import Spawner
 from drydock.core.tools import ToolRegistry
-from drydock.pipelines.proof import PROVEN, proof_command
+from drydock.pipelines.proof import NONCE_FILE, is_proven, proof_command
 from drydock.pipelines.verify import Attempt, best, measure_baseline, verify
 from drydock.sandbox.base import ExecResult, ExecSandbox
 from drydock.tools.fs import fs_tools
@@ -82,6 +84,8 @@ async def fix_issue(
             )
         )
         board.put("triage", triage)
+        if triage.type != "bug":
+            raise _Stop(f"triage says this is a {triage.type}, not a bug; `fix` only handles bugs")
         if not triage.is_actionable:
             raise _Stop(f"not actionable: {triage.missing_information or 'details are missing'}")
         board.advance("TRIAGED")
@@ -134,8 +138,8 @@ async def fix_issue(
             raise _Stop(f"{repro.test_path!r} was not written with tests.write")
         content = written[repro.test_path]
         await base.write_text(repro.test_path, content)
-        proof = await _run_once(base, proof_command(repro.test_path))
-        if proof.exit_code != PROVEN or proof.timed_out:
+        proof, proven = await _prove(base, repro.test_path)
+        if not proven:
             raise _Stop(
                 f"{repro.test_path} does not fail on the unfixed code "
                 f"(exit code {proof.exit_code}):\n{format_result(proof)[-800:]}"
@@ -236,10 +240,13 @@ def _stage(board: Blackboard) -> Stage:
     return board.stage
 
 
-async def _run_once(base: ExecSandbox, argv: list[str]) -> ExecResult:
-    """Run on a throwaway copy, so a test's side effects don't stay in `base`."""
+async def _prove(base: ExecSandbox, test_path: str) -> tuple[ExecResult, bool]:
+    """Run the test on a throwaway copy, so its side effects don't stay in `base`."""
     copy = await base.snapshot()
     try:
-        return await copy.exec(argv)
+        nonce = uuid4().hex
+        await copy.write_text(NONCE_FILE, nonce)
+        result = await copy.exec(proof_command(test_path))
     finally:
         await copy.close()
+    return result, not result.timed_out and is_proven(result.exit_code, result.stdout, nonce)
