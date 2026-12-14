@@ -140,6 +140,21 @@ def _assistant_content(message: Message, model: str) -> list[dict[str, Any]]:
     return content
 
 
+def _echoable(before: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What may be sent back from before the last `fallback` block: text, earlier switch points
+    and server tools that have their result. Thinking and tool calls of a declined attempt may
+    not."""
+    answered = {b.get("tool_use_id") for b in before}
+    return [
+        block
+        for block in before
+        if block.get("type") in ("text", "fallback")
+        or (block.get("type") == "server_tool_use" and block.get("id") in answered)
+        or str(block.get("type")).endswith("_tool_result")
+        and block.get("type") != "tool_result"
+    ]
+
+
 # --- Messages API reply -> LLMResponse ---
 
 
@@ -160,13 +175,21 @@ def parse_response(reply: Mapping[str, Any], tools: Sequence[ToolDefinition] = (
         if b.get("type") == "tool_use"
     )
 
-    # Keep the raw content only when something in it would otherwise be lost (thinking blocks),
-    # and never across a fallback, where the API says to leave thinking out when echoing back.
+    # Keep the raw content only when something in it would otherwise be lost.
     provider_blocks: ProviderBlocks | None = None
     has_extras = any(b.get("type") not in ("text", "tool_use") for b in blocks)
     if has_extras and fallback_at < 0:
         provider_blocks = ProviderBlocks(
             protocol=PROTOCOL, model=str(reply["model"]), blocks=tuple(blocks)
+        )
+    elif fallback_at >= 0 and (text or tool_calls):
+        # Replayed to the model that was asked (the first to decline), which is why the
+        # `fallback` block has to go back where it was.
+        first = next(b for b in blocks if b.get("type") == "fallback")
+        provider_blocks = ProviderBlocks(
+            protocol=PROTOCOL,
+            model=str((first.get("from") or {}).get("model") or reply["model"]),
+            blocks=tuple(_echoable(blocks[:fallback_at]) + blocks[fallback_at:]),
         )
 
     empty = text is None and not tool_calls
