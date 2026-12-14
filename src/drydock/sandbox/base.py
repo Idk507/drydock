@@ -93,6 +93,13 @@ def path_matches(path: str, pattern: str) -> bool:
     return pattern.startswith("**/") and path_matches(path, pattern[3:])
 
 
+def incomplete_note(sandbox: object) -> str:
+    """A warning to add to a result when the sandbox could not list every file."""
+    if not getattr(sandbox, "truncated", False):
+        return ""
+    return "\n[the file list is incomplete: the repository is too large to search all of it]"
+
+
 class Sandbox(Protocol):
     """Read access to one target repository."""
 

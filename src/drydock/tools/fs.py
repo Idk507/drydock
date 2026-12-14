@@ -4,7 +4,7 @@ from pydantic import Field
 
 from drydock.core.messages import FrozenModel
 from drydock.core.tools import Tool, tool
-from drydock.sandbox.base import Sandbox, path_matches
+from drydock.sandbox.base import Sandbox, incomplete_note, path_matches
 
 MAX_READ_LINES = 400
 MAX_LISTED = 500
@@ -59,11 +59,12 @@ def fs_tools(sandbox: Sandbox) -> list[Tool]:
     @tool("fs.list", "List files in the repo, optionally filtered by a glob pattern.")
     async def list_files(args: ListArgs) -> str:
         files = [f for f in await sandbox.list_files() if path_matches(f, args.pattern)]
+        partial = incomplete_note(sandbox)
         if not files:
-            return f"[no files match {args.pattern!r}]"
+            return f"[no files match {args.pattern!r}]{partial}"
         shown = "\n".join(files[:MAX_LISTED])
         if len(files) > MAX_LISTED:
             shown += f"\n[{len(files) - MAX_LISTED} more; use a narrower pattern]"
-        return shown
+        return shown + partial
 
     return [read, list_files]

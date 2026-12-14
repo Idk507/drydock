@@ -117,3 +117,24 @@ async def test_keys_in_files_are_redacted_before_the_model_sees_them(tmp_path: P
     result = await run(registry, "fs.read", path="conf.py")
 
     assert fake not in result.content and "[redacted]" in result.content
+
+
+async def test_grep_matches_past_the_display_limit(tmp_path: Path) -> None:
+    (tmp_path / "wide.py").write_text("x" * 900 + " needle\n", encoding="utf-8")
+    registry = ToolRegistry(search_tools(LocalUnsafeSandbox(tmp_path)))
+
+    found = (await run(registry, "search.grep", pattern="needle$")).content
+
+    assert found.startswith("wide.py:1: xxx") and len(found) < 600
+
+
+async def test_a_partial_listing_says_so(tmp_path: Path) -> None:
+    for name in ("a.py", "b.py", "c.py"):
+        (tmp_path / name).write_text("x\n", encoding="utf-8")
+    sandbox = LocalUnsafeSandbox(tmp_path, max_files=2)
+    registry = ToolRegistry([*fs_tools(sandbox), *search_tools(sandbox)])
+
+    listed = (await run(registry, "fs.list")).content
+    missed = (await run(registry, "search.grep", pattern="nothing")).content
+
+    assert "incomplete" in listed and "incomplete" in missed
