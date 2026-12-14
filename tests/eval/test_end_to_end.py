@@ -20,7 +20,7 @@ from drydock.eval.run import evaluate, summary
 from drydock.eval.seeded_bugs import CASES, SeededBug
 from drydock.llm.client import LLMResponse
 from drydock.llm.fake import FakeLLMClient
-from drydock.sandbox.base import ExecResult
+from drydock.sandbox.base import ExecResult, SandboxError
 from drydock.sandbox.local_unsafe import LocalUnsafeSandbox
 
 
@@ -113,3 +113,21 @@ async def test_an_unsolved_case_is_not(tmp_path: Path) -> None:
 
     assert (result.resolved, result.stage) == (False, "NO_VALID_FIX")
     assert list(scratch.iterdir()) == []
+
+
+async def test_cost_survives_a_failing_hidden_check(tmp_path: Path) -> None:
+    case = CASES[0]
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    async def create(source: Path) -> HostSandbox:
+        if source.name.endswith("-fixed"):
+            raise SandboxError("docker went away")
+        return HostSandbox(source, scratch)
+
+    client = FakeLLMClient(script(case, case.fixed))
+
+    [result] = await evaluate([case], create, Spawner(client), tmp_path / "runs", tmp_path / "w")
+
+    assert (result.stage, result.resolved) == ("VERIFIED", False)
+    assert "docker went away" in result.reason and result.seconds > 0

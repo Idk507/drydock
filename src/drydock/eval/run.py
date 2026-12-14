@@ -50,13 +50,17 @@ async def evaluate_case(
     resolved = False
     if report.fix is not None:
         fixed = workdir / f"{case.name}-fixed"
-        case.write(fixed)
-        if not await _git_apply(fixed, report.fix.diff):
-            reason = "the patch does not apply"
-        elif not await _passes_hidden_check(case, fixed, create):
-            reason = "verified, but fails the hidden check"
-        else:
-            resolved = True
+        # An error here must not lose what the run already cost.
+        try:
+            case.write(fixed)
+            if not await _git_apply(fixed, report.fix.diff):
+                reason = "the patch does not apply"
+            elif not await _passes_hidden_check(case, fixed, create):
+                reason = "verified, but fails the hidden check"
+            else:
+                resolved = True
+        except (SandboxError, OSError) as error:
+            reason = f"the hidden check could not run: {error}"
     return CaseResult(
         name=case.name,
         stage=report.stage,
