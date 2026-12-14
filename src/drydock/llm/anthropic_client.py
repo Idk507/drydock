@@ -190,9 +190,28 @@ def parse_response(reply: Mapping[str, Any], tools: Sequence[ToolDefinition] = (
         ),
         stop_reason=stop,
         usage=_usage_of(usage),
-        model=str(reply["model"]),
+        model=_serving_model(reply, blocks, usage),
         other_attempts=other_attempts,
     )
+
+
+def _serving_model(
+    reply: Mapping[str, Any], blocks: Sequence[Mapping[str, Any]], usage: Mapping[str, Any]
+) -> str:
+    """The model that produced the returned message, which pricing needs.
+
+    On a streamed request that fell back mid-output, `message_start` (and so `reply["model"]`)
+    can still name the requested model. The `fallback_message` usage entry, or failing that the
+    last `fallback` block's `to.model`, names the one that answered.
+    """
+    for entry in usage.get("iterations") or []:
+        if entry.get("type") == "fallback_message" and entry.get("model"):
+            return str(entry["model"])
+    for block in reversed(blocks):
+        target = (block.get("to") or {}).get("model") if block.get("type") == "fallback" else None
+        if target:
+            return str(target)
+    return str(reply["model"])
 
 
 def _usage_of(raw: Mapping[str, Any]) -> Usage:

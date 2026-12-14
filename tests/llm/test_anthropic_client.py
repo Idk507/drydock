@@ -551,3 +551,27 @@ def test_declined_fallback_attempts_are_reported_for_billing() -> None:
     assert [
         (a.model, a.usage.input_tokens, a.usage.output_tokens) for a in response.other_attempts
     ] == [("claude-fable-5", 535, 7)]
+
+
+def test_the_serving_model_comes_from_the_fallback_not_message_start() -> None:
+    base = {
+        "model": "claude-fable-5",  # what message_start named: the requested model
+        "stop_reason": "end_turn",
+        "content": [{"type": "text", "text": "Hi"}],
+    }
+    by_usage = {
+        **base,
+        "usage": {"iterations": [{"type": "fallback_message", "model": "claude-opus-4-8"}]},
+    }
+    by_block = {
+        **base,
+        "content": [
+            {"type": "fallback", "from": {"model": "claude-fable-5"}, "to": {"model": "m2"}},
+            {"type": "text", "text": "Hi"},
+        ],
+        "usage": {},
+    }
+
+    assert parse_response(by_usage).model == "claude-opus-4-8"
+    assert parse_response(by_block).model == "m2"
+    assert parse_response({**base, "usage": {}}).model == "claude-fable-5"
