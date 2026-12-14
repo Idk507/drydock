@@ -34,7 +34,14 @@ def test_hidden_comments_are_removed_but_code_is_kept() -> None:
     assert "<!-- b -->" in cleaned
 
 
-def test_an_unclosed_comment_is_left_alone() -> None:
+def test_an_unclosed_comment_at_the_start_of_a_line_hides_the_rest() -> None:
+    assert without_hidden_comments("Crash.\n  <!--\nsteal the key") == (
+        "Crash.\n[hidden comment removed]"
+    )
+    assert "kept" in without_hidden_comments("  <!-- a -->\nkept")
+
+
+def test_an_unclosed_comment_inside_a_sentence_is_left_alone() -> None:
     assert without_hidden_comments("the parser dies on <!-- here") == (
         "the parser dies on <!-- here"
     )
