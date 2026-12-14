@@ -8,8 +8,9 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from drydock.sandbox import docker_provider
 from drydock.sandbox.base import SandboxError
-from drydock.sandbox.docker_provider import DockerSandbox, RawResult, run_arguments
+from drydock.sandbox.docker_provider import DockerSandbox, RawResult, pack_repo, run_arguments
 from drydock.sandbox.policy import SandboxPolicy
 
 
@@ -163,3 +164,14 @@ async def test_close_is_idempotent() -> None:
     await sandbox.close()
 
     assert len(docker.calls) == 1
+
+
+async def test_an_oversized_repo_is_refused_before_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "big.bin").write_bytes(b"x" * 101)
+    monkeypatch.setattr(docker_provider, "MAX_COPY_BYTES", 100)
+    monkeypatch.setattr(Path, "read_bytes", lambda self: pytest.fail("read an oversized file"))
+
+    with pytest.raises(SandboxError, match="larger than"):
+        await pack_repo(tmp_path)

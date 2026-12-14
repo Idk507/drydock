@@ -139,10 +139,11 @@ async def pack_repo(repo: Path) -> bytes:
         total = 0
         with tarfile.open(fileobj=buffer, mode="w") as archive:
             for name in names:
+                # Checked before reading, so a huge file is never pulled into memory.
+                if total + (repo / name).stat().st_size > MAX_COPY_BYTES:
+                    raise SandboxError(f"the repo is larger than {MAX_COPY_BYTES} bytes")
                 data = (repo / name).read_bytes()
                 total += len(data)
-                if total > MAX_COPY_BYTES:
-                    raise SandboxError(f"the repo is larger than {MAX_COPY_BYTES} bytes")
                 entry = tarfile.TarInfo(name)
                 entry.size = len(data)
                 entry.uid = entry.gid = 1000
