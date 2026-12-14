@@ -341,3 +341,13 @@ async def test_a_credential_file_and_a_configured_secret_never_reach_the_model()
         (".env", "important"),
         ("calc.py", "important"),
     ]
+
+
+async def test_a_changed_binary_file_is_not_a_clean_review() -> None:
+    diff = (
+        DIFF + "diff --git a/logo.png b/logo.png\nBinary files a/logo.png and b/logo.png differ\n"
+    )
+
+    report = await review_pr(diff, Repo({"calc.py": SOURCE}), Scripted(), depth="quick")
+
+    assert any("logo.png" in problem for problem in report.problems)
