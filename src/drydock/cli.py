@@ -126,6 +126,7 @@ def fix(
     try:
         settings = Settings()
         client = create_client(settings)
+        policy = SandboxPolicy(image=image)
     except (ConfigError, ValidationError) as error:
         _fail(str(error))
 
@@ -138,7 +139,7 @@ def fix(
             _fix(
                 issue,
                 repo,
-                SandboxPolicy(image=image),
+                policy,
                 Spawner(client, tracer),
                 board,
                 exclude=[settings.runs_dir],

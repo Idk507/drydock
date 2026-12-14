@@ -142,3 +142,14 @@ def test_fix_refuses_an_empty_issue(repo: Path, monkeypatch: pytest.MonkeyPatch)
     result = runner.invoke(cli.app, _fix_args(repo, "  \n"))
 
     assert result.exit_code == 2 and "empty" in result.output
+
+
+@pytest.mark.parametrize("image", ["a b", "--privileged"])
+def test_fix_refuses_a_bad_image_name(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, image: str
+) -> None:
+    use(monkeypatch, FakeLLMClient([]))
+
+    result = runner.invoke(cli.app, [*_fix_args(repo, "it breaks"), f"--image={image}"])
+
+    assert result.exit_code == 2 and "Error:" in result.output
