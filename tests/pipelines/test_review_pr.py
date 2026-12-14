@@ -7,7 +7,14 @@ from drydock.core.messages import AgentResult, FrozenModel
 from drydock.core.subagent import Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.llm.fake import FakeLLMClient
-from drydock.pipelines.review_pr import MAX_NITS, ReviewReport, render, review_pr
+from drydock.pipelines.review_pr import (
+    MAX_NITS,
+    ReviewFinding,
+    ReviewReport,
+    render,
+    review_pr,
+    scrubbed,
+)
 from drydock.sandbox.base import ExecResult, ExecSandbox, SandboxError
 
 SOURCE = "def div(a, b):\n    return a / b\n"
@@ -152,12 +159,12 @@ async def test_review_rules_come_from_the_base_branch_only() -> None:
     assert any("steer CI" in n for n in report.notices)
 
 
-async def test_a_made_up_file_is_dropped_without_spending_a_check() -> None:
+async def test_a_made_up_file_is_reported_without_spending_a_check() -> None:
     spawner = Scripted(findings={"correctness": [finding("ghost", path="nope.py")]})
 
     report = await review_pr(DIFF, Repo({"calc.py": SOURCE}), spawner, depth="quick")
 
-    assert report.findings == () and report.complete and len(spawner.asked) == 1  # type: ignore[attr-defined]
+    assert report.findings == () and not report.complete and len(spawner.asked) == 1  # type: ignore[attr-defined]
 
 
 async def test_nits_are_capped() -> None:
@@ -193,3 +200,121 @@ async def test_a_second_review_skips_what_was_said_and_notices_fixes() -> None:
         DIFF, Repo({"calc.py": fixed}), Scripted(), depth="quick", previous=second
     )
     assert third.carried == () and len(third.resolved) == 1 and not third.blocking
+
+
+async def test_a_quoted_key_header_does_not_hide_the_code_after_it() -> None:
+    header = "-----BEGIN " + "PRIVATE KEY-----"
+    source = f"MARK = '{header}'\nos.system(cmd)\n"
+    diff = f"--- a/run.py\n+++ b/run.py\n@@ -0,0 +1,2 @@\n+MARK = '{header}'\n+os.system(cmd)\n"
+    spawner = Scripted()
+
+    await review_pr(diff, Repo({"run.py": source}), spawner, depth="quick")
+
+    assert "os.system(cmd)" in spawner.asked[0][1]  # type: ignore[attr-defined]
+
+
+async def test_invisible_characters_cannot_push_code_out_of_a_clean_review() -> None:
+    padding = "+# " + "​" * 7000 + "\n"
+    source = padding[1:] + "run()\n" + padding[1:]
+    diff = f"--- a/x.py\n+++ b/x.py\n@@ -0,0 +1,3 @@\n{padding}+run()\n{padding}"
+
+    report = await review_pr(diff, Repo({"x.py": source}), Scripted(), depth="quick")
+
+    assert not report.complete
+
+
+async def test_the_same_line_in_another_function_is_a_new_finding() -> None:
+    source = "def f():\n    return None\n\ndef g():\n    return None\n"
+    diff = "--- a/calc.py\n+++ b/calc.py\n@@ -0,0 +1 @@\n+def f():\n"
+
+    def spawner(line: int, claim: str) -> Scripted:
+        return Scripted(
+            findings={"correctness": [finding(claim, line=line)]},
+            verdicts={claim: "confirmed important"},
+        )
+
+    first = await review_pr(diff, Repo({"calc.py": source}), spawner(2, "lost"), depth="quick")
+    second = await review_pr(
+        diff, Repo({"calc.py": source}), spawner(5, "dropped"), depth="quick", previous=first
+    )
+
+    assert [f.claim for f in second.findings] == ["dropped"]
+    assert [f.line for f in second.carried] == [2]
+
+
+async def test_renaming_a_file_does_not_resolve_its_finding() -> None:
+    first = ReviewReport(
+        findings=(
+            await review_pr(
+                DIFF,
+                Repo({"calc.py": SOURCE}),
+                Scripted(
+                    findings={"correctness": [finding("boom")]},
+                    verdicts={"boom": "confirmed important"},
+                ),
+                depth="quick",
+            )
+        ).findings
+    )
+    rename = "diff --git a/calc.py b/math.py\nrename from calc.py\nrename to math.py\n"
+
+    second = await review_pr(
+        rename, Repo({"math.py": SOURCE}), Scripted(), depth="quick", previous=first
+    )
+
+    assert [f.path for f in second.carried] == ["math.py"] and second.resolved == ()
+    assert second.blocking
+
+
+async def test_different_defects_on_nearby_lines_are_both_checked() -> None:
+    spawner = Scripted(
+        findings={
+            "correctness": [finding("The user id is put into the query unescaped", line=1)],
+            "security": [finding("The user id is not checked for None", line=2)],
+        },
+        verdicts={"unescaped": "rejected nit", "checked for None": "confirmed important"},
+    )
+
+    report = await review_pr(DIFF, Repo({"calc.py": SOURCE}), spawner)
+
+    assert [f.line for f in report.findings] == [2] and report.rejected == 1
+
+
+async def test_a_wrong_path_is_repaired_or_reported() -> None:
+    spawner = Scripted(
+        findings={"correctness": [finding("boom", path="b/calc.py")]},
+        verdicts={"boom": "confirmed important"},
+    )
+    report = await review_pr(DIFF, Repo({"calc.py": SOURCE}), spawner, depth="quick")
+    assert [f.path for f in report.findings] == ["calc.py"]
+
+    spawner = Scripted(findings={"correctness": [finding("boom", path="nope.py")]})
+    report = await review_pr(DIFF, Repo({"calc.py": SOURCE}), spawner, depth="quick")
+    assert not report.complete
+
+
+async def test_a_repository_without_the_change_is_not_a_clean_review() -> None:
+    report = await review_pr(DIFF, Repo({"calc.py": "other\n"}), Scripted(), depth="quick")
+
+    assert not report.complete
+
+
+def test_scrubbing_one_field_leaves_the_rest_of_the_report() -> None:
+    header = "-----BEGIN " + "PRIVATE KEY-----"
+    one = ReviewFinding(
+        path="a",
+        line=1,
+        severity="important",
+        claim=f"logs the {header} header",
+        evidence="e",
+        angle="x",
+        why="w",
+        fingerprint="1",
+        inline=True,
+    )
+    two = one.model_copy(update={"claim": "second", "fingerprint": "2"})
+
+    cleaned = scrubbed(ReviewReport(findings=(one, two)), ())
+
+    assert "second" in render(cleaned)
+    assert ReviewReport.model_validate_json(cleaned.model_dump_json()) == cleaned

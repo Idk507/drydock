@@ -50,3 +50,20 @@ def test_no_path_means_no_writing() -> None:
 
 def test_run_ids_differ() -> None:
     assert new_run_id() != new_run_id()
+
+
+def test_a_private_key_is_removed_in_any_layout_without_eating_what_follows() -> None:
+    begin, end = "-----BEGIN RSA " + "PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----"
+    body = "MIIEowIBAAKCAQEA0123456789abcdef\nZm9vYmFy+/8=\n"
+
+    for text in (
+        f"{begin}\n{body}{end}\nafter()",
+        f"{begin}\\nMIIEowIBAAKCAQEA\\n{end}\\nafter()",
+        f"+{begin}\n+MIIEowIBAAKCAQEA\n+{end}\n after()",
+        f"{begin}\nProc-Type: 4,ENCRYPTED\n\n{body}after()",
+    ):
+        cleaned = redact(text, keep_lines=True)
+        assert "MIIE" not in cleaned and "after()" in cleaned, text
+        assert cleaned.count("\n") == text.count("\n")
+
+    assert "os.system(x)" in redact(f"m = '{begin}'\nos.system(x)\n")
