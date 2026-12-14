@@ -14,12 +14,11 @@ from drydock.core.fanout import fan_out
 from drydock.core.messages import AgentResult, FrozenModel
 from drydock.core.subagent import Spawner
 from drydock.core.tools import ToolRegistry
-from drydock.sandbox.base import ExecResult, ExecSandbox, SandboxError
+from drydock.pipelines.proof import PROVEN, proof_command
+from drydock.sandbox.base import ExecSandbox
 from drydock.tools.fs import fs_tools
 from drydock.tools.search import search_tools
 from drydock.tools.shell import format_result, shell_tools
-
-PYTEST_TESTS_FAILED = 1  # 2+ means pytest itself could not run the test
 
 
 class FixReport(FrozenModel):
@@ -28,6 +27,7 @@ class FixReport(FrozenModel):
     triage: TriageReport | None = None
     localization: Localization | None = None
     repro: Repro | None = None
+    test_content: str = ""  # the reproduction test itself
     failure_output: str = ""
     cost_usd: float = 0.0
 
@@ -107,7 +107,8 @@ async def fix_issue(
         # Copied before the reproducer runs: it can execute commands, so its own workspace
         # can't prove that the test fails on unchanged code.
         pristine = await sandbox.snapshot()
-        writer = write_test_tool(sandbox, existing)
+        written: dict[str, str] = {}
+        writer = write_test_tool(sandbox, existing, written)
         try:
             repro = take(
                 await spawner.spawn(
@@ -117,15 +118,18 @@ async def fix_issue(
                     output_type=Repro,
                 )
             )
-            if repro.test_path in existing:
-                raise _Stop(f"{repro.test_path} existed before the run; it is not a new test")
-            proof = await _run_on(pristine, sandbox, repro.test_path)
+            # Only the text given to tests.write counts, never what a command left on disk.
+            content = written.get(repro.test_path)
+            if content is None:
+                raise _Stop(f"{repro.test_path!r} was not written with tests.write")
+            await pristine.write_text(repro.test_path, content)
+            proof = await pristine.exec(proof_command(repro.test_path))
         finally:
             await pristine.close()
-        if proof.exit_code != PYTEST_TESTS_FAILED or proof.timed_out:
+        if proof.exit_code != PROVEN or proof.timed_out:
             raise _Stop(
                 f"{repro.test_path} does not fail on the unfixed code "
-                f"(pytest exit code {proof.exit_code})"
+                f"(exit code {proof.exit_code}):\n{format_result(proof)[-800:]}"
             )
         board.put("repro", repro)
         board.advance("REPRODUCED")
@@ -143,17 +147,7 @@ async def fix_issue(
         triage=triage,
         localization=localization,
         repro=repro,
+        test_content=content,
         failure_output=format_result(proof),
         cost_usd=spent,
-    )
-
-
-async def _run_on(pristine: ExecSandbox, workspace: ExecSandbox, test_path: str) -> ExecResult:
-    """Run only the new test file, taken from `workspace`, against the unchanged code."""
-    try:
-        await pristine.write_text(test_path, await workspace.read_text(test_path))
-    except SandboxError as error:
-        raise _Stop(f"can't read the reproduction test: {error}") from None
-    return await pristine.exec(
-        ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", test_path]
     )

@@ -16,11 +16,12 @@ from drydock.core.tools import ToolRegistry
 from drydock.llm.client import LLMResponse
 from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines.fix_issue import FixReport, fix_issue
+from drydock.pipelines.proof import PROVEN
 from drydock.sandbox.base import ExecResult, SandboxError
 
 
 class MemorySandbox:
-    def __init__(self, pytest_exit: int = 1) -> None:
+    def __init__(self, pytest_exit: int = PROVEN) -> None:
         self.files = {"app.py": "def add(a, b):\n    return a - b\n", "tests/test_app.py": ""}
         self.pytest_exit = pytest_exit
         self.ran_against: list[dict[str, str]] = []
@@ -91,10 +92,11 @@ async def test_reaches_reproduced(tmp_path: Path) -> None:
     assert (report.stage, board.stage, report.reason) == ("REPRODUCED", "REPRODUCED", "")
     assert report.repro is not None and report.repro.test_path == PATH
     assert PATH in sandbox.files
-    assert "exit code 1" in report.failure_output
+    assert "exit code 42" in report.failure_output
+    assert report.test_content == "def test_x(): ..."
 
 
-@pytest.mark.parametrize("exit_code", [0, 2, 4])
+@pytest.mark.parametrize("exit_code", [0, 1, 10, 11, 12])
 async def test_a_test_that_does_not_fail_properly_is_not_accepted(
     tmp_path: Path, exit_code: int
 ) -> None:
@@ -126,7 +128,7 @@ async def test_an_existing_test_cannot_be_overwritten_or_claimed(tmp_path: Path)
 
     report, _ = await run(tmp_path, sandbox, script(repro_path="tests/test_app.py"))
 
-    assert report.stage == "NEEDS_INFO" and "existed before" in report.reason
+    assert report.stage == "NEEDS_INFO" and "not written with tests.write" in report.reason
     assert sandbox.files["tests/test_app.py"] == ""
 
 
@@ -135,7 +137,7 @@ async def test_an_existing_test_cannot_be_overwritten_or_claimed(tmp_path: Path)
 )
 async def test_the_write_tool_only_creates_new_test_files(path: str) -> None:
     sandbox = MemorySandbox()
-    registry = ToolRegistry([write_test_tool(sandbox, list(sandbox.files))])
+    registry = ToolRegistry([write_test_tool(sandbox, list(sandbox.files), {})])
 
     result = await registry.run(
         ToolCall(id="c", name="tests.write", arguments={"path": path, "content": "x"})
@@ -176,7 +178,7 @@ async def test_a_claimed_but_unwritten_test_is_refused(tmp_path: Path) -> None:
 
     report, _ = await run(tmp_path, MemorySandbox(), replies)
 
-    assert report.stage == "NEEDS_INFO" and "can't read" in report.reason
+    assert report.stage == "NEEDS_INFO" and "not written with tests.write" in report.reason
 
 
 async def test_a_used_board_is_refused(tmp_path: Path) -> None:
@@ -184,3 +186,17 @@ async def test_a_used_board_is_refused(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="already at REPRODUCED"):
         await run(tmp_path, MemorySandbox(), script())
+
+
+@pytest.mark.parametrize("claimed", ["./app.py", "app.py", "./tests/test_app.py", "conftest.py"])
+async def test_only_a_test_written_with_the_tool_can_be_claimed(
+    tmp_path: Path, claimed: str
+) -> None:
+    replies = script()
+    replies[4] = submit(test_path=claimed, explanation="trust me")
+    sandbox = MemorySandbox()
+
+    report, _ = await run(tmp_path, sandbox, replies)
+
+    assert report.stage == "NEEDS_INFO" and report.repro is None
+    assert sandbox.ran_against == []

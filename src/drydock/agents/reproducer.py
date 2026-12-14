@@ -1,7 +1,7 @@
 """Reproducer: writes a test that fails because of the bug. It may only add new test files."""
 
 import re
-from collections.abc import Collection
+from collections.abc import Collection, MutableMapping
 
 from pydantic import Field
 
@@ -24,8 +24,11 @@ class WriteTestArgs(FrozenModel):
     content: str = Field(max_length=20_000)
 
 
-def write_test_tool(sandbox: ExecSandbox, existing: Collection[str]) -> Tool:
-    """Write a new test file. Existing files are off limits, so no test can be weakened."""
+def write_test_tool(
+    sandbox: ExecSandbox, existing: Collection[str], written: MutableMapping[str, str]
+) -> Tool:
+    """Write a new test file. Existing files are off limits, so no test can be weakened.
+    What was written is recorded in `written`; only that can be offered as the reproduction."""
     taken = {path.lower() for path in existing}
 
     @tool("tests.write", "Create or rewrite your reproduction test under tests/.")
@@ -35,6 +38,7 @@ def write_test_tool(sandbox: ExecSandbox, existing: Collection[str]) -> Tool:
         if args.path.lower() in taken:
             raise ValueError(f"{args.path} already exists; choose a new file name")
         await sandbox.write_text(args.path, args.content)
+        written[args.path] = args.content
         return f"wrote {args.path}"
 
     return write_test

@@ -5,6 +5,7 @@ uv run drydock ask --repo . --i-know-this-is-unsafe "Where is the agent loop imp
 
 import asyncio
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Annotated, Never
 
@@ -134,25 +135,42 @@ def fix(
         tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
         board = Blackboard.open(settings.runs_dir, run_id)
         report = asyncio.run(
-            _fix(issue, repo, SandboxPolicy(image=image), Spawner(client, tracer), board)
+            _fix(
+                issue,
+                repo,
+                SandboxPolicy(image=image),
+                Spawner(client, tracer),
+                board,
+                exclude=[settings.runs_dir],
+            )
         )
     except (LLMError, SandboxError, OSError) as error:
         _fail(redact(str(error), secrets))
 
-    typer.echo(f"{report.stage}" + (f": {redact(report.reason, secrets)}" if report.reason else ""))
+    reason = _printable(redact(report.reason, secrets))
+    typer.echo(f"{report.stage}: {reason}" if reason else report.stage)
     if report.repro is not None:
         typer.echo(f"\nFailing test: {report.repro.test_path}")
-        typer.echo(redact(report.repro.explanation, secrets))
-        typer.echo(f"\n{redact(report.failure_output, secrets)}")
+        typer.echo(_printable(redact(report.repro.explanation, secrets)))
+        saved = settings.runs_dir / run_id / Path(report.repro.test_path).name
+        saved.write_text(report.test_content, encoding="utf-8", errors="replace")
+        typer.echo(f"Saved to: {saved}")
+        typer.echo(f"\n{_printable(redact(report.failure_output, secrets))}")
     typer.echo(f"\ncost ${report.cost_usd:.4f}; run: {settings.runs_dir / run_id}", err=True)
     if report.stage != "REPRODUCED":
         raise typer.Exit(1)
 
 
 async def _fix(
-    issue: str, repo: Path, policy: SandboxPolicy, spawner: Spawner, board: Blackboard
+    issue: str,
+    repo: Path,
+    policy: SandboxPolicy,
+    spawner: Spawner,
+    board: Blackboard,
+    *,
+    exclude: list[Path],
 ) -> FixReport:
-    sandbox = await DockerSandbox.create(repo, policy)
+    sandbox = await DockerSandbox.create(repo, policy, exclude=exclude)
     try:
         return await fix_issue(issue, sandbox, spawner, board)
     finally:
@@ -161,7 +179,7 @@ async def _fix(
 
 def _report(result: AgentResult[Answer], tracer: Tracer, secrets: list[str]) -> None:
     if result.output is not None:
-        typer.echo(redact(result.output.text, secrets))
+        typer.echo(_printable(redact(result.output.text, secrets)))
     else:
         typer.echo(f"No answer ({result.stop_reason}): {redact(result.summary, secrets)}", err=True)
     usage = result.usage
@@ -174,6 +192,11 @@ def _report(result: AgentResult[Answer], tracer: Tracer, secrets: list[str]) -> 
     typer.echo(f"trace: {tracer.path}", err=True)
     if result.output is None:
         raise typer.Exit(1)
+
+
+def _printable(text: str) -> str:
+    """Without control characters: repo files and test output could drive the terminal."""
+    return "".join(c for c in text if c in "\n\t" or unicodedata.category(c) != "Cc")
 
 
 def _secret_values(settings: Settings) -> list[str]:
