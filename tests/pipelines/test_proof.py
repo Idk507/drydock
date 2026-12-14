@@ -123,3 +123,14 @@ def test_a_src_layout_is_importable(tmp_path: Path) -> None:
     )
 
     assert result is not None and result.passed == ("tests/test_a.py::test_x",)
+
+
+def test_the_tag_is_not_a_global_a_test_can_read(tmp_path: Path) -> None:
+    test = (
+        "import __main__\n\ndef test_x():\n"
+        "    assert not [v for v in vars(__main__).values() if v == 'n1']\n"
+    )
+
+    result = suite(tmp_path, {"tests/test_a.py": test})
+
+    assert result is not None and result.passed == ("tests/test_a.py::test_x",)
