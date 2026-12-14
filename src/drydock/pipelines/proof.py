@@ -21,30 +21,34 @@ _SCRIPT = f"""
 import os, sys
 import pytest  # before the repo is on sys.path, so no repo file can stand in for it
 
-# Read and deleted before any repo code is imported, so that code can't repeat it.
-with open(sys.argv[1], encoding="ascii") as handle:
-    nonce = handle.read().strip()
-os.remove(sys.argv[1])
-test_path = sys.argv[2]
-del sys.argv[1:]
+# A function, so the tag is no global that a test could read from __main__.
+def run():
+    # Read and deleted before any repo code is imported, so that code can't repeat it.
+    with open(sys.argv[1], encoding="ascii") as handle:
+        nonce = handle.read().strip()
+    os.remove(sys.argv[1])
+    test_path = sys.argv[2]
+    del sys.argv[1:]
 
-class Proof:
-    failed = False
+    class Proof:
+        failed = False
 
-    def pytest_runtest_logreport(self, report):
-        if report.when == "call" and report.failed:
-            self.failed = True
+        def pytest_runtest_logreport(self, report):
+            if report.when == "call" and report.failed:
+                self.failed = True
 
-sys.path.insert(0, ".")
-if os.path.isdir("src"):
-    sys.path.insert(1, "src")
-proof = Proof()
-code = pytest.main(["-q", "-p", "no:cacheprovider", test_path], plugins=[proof])
-if code == 1 and proof.failed:
-    sys.__stdout__.write(chr(10) + "{_PROOF_MARK} " + nonce + chr(10))
-    sys.__stdout__.flush()
-    os._exit({PROVEN})
-sys.exit(10 + int(code))
+    sys.path.insert(0, ".")
+    if os.path.isdir("src"):
+        sys.path.insert(1, "src")
+    proof = Proof()
+    code = pytest.main(["-q", "-p", "no:cacheprovider", test_path], plugins=[proof])
+    if code == 1 and proof.failed:
+        sys.__stdout__.write(chr(10) + "{_PROOF_MARK} " + nonce + chr(10))
+        sys.__stdout__.flush()
+        os._exit({PROVEN})
+    sys.exit(10 + int(code))
+
+run()
 """
 
 
@@ -65,40 +69,44 @@ _SUITE = f"""
 import contextlib, io, json, os, sys
 import pytest  # before the repo is on sys.path, as above
 
-# The tag for the results line is read and deleted before any repo code is imported.
-with open(sys.argv[1], encoding="ascii") as handle:
-    nonce = handle.read().strip()
-os.remove(sys.argv[1])
-paths = sys.argv[2:]
-del sys.argv[1:]
+# A function, so the tag is no global that a test could read from __main__.
+def run():
+    # The tag for the results line is read and deleted before any repo code is imported.
+    with open(sys.argv[1], encoding="ascii") as handle:
+        nonce = handle.read().strip()
+    os.remove(sys.argv[1])
+    paths = sys.argv[2:]
+    del sys.argv[1:]
 
-class Results:
-    def __init__(self):
-        self.passed, self.failed = set(), set()
+    class Results:
+        def __init__(self):
+            self.passed, self.failed = set(), set()
 
-    def pytest_runtest_logreport(self, report):
-        if report.failed:
-            self.failed.add(report.nodeid)
-        elif report.when == "call" and report.passed:
-            self.passed.add(report.nodeid)
+        def pytest_runtest_logreport(self, report):
+            if report.failed:
+                self.failed.add(report.nodeid)
+            elif report.when == "call" and report.passed:
+                self.passed.add(report.nodeid)
 
-sys.path.insert(0, ".")
-if os.path.isdir("src"):
-    sys.path.insert(1, "src")
-results = Results()
-sink = io.StringIO()
-options = ["-q", "-p", "no:cacheprovider", "--continue-on-collection-errors"]
-with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
-    code = pytest.main(options + paths, plugins=[results])
-found = dict(
-    code=int(code),
-    passed=sorted(results.passed - results.failed),
-    failed=sorted(results.failed),
-)
-out = sys.__stdout__
-out.write(chr(10) + "{_MARK} " + nonce + " " + json.dumps(found) + chr(10))
-out.flush()
-os._exit(0)  # nothing registered by the code under test gets to print after this
+    sys.path.insert(0, ".")
+    if os.path.isdir("src"):
+        sys.path.insert(1, "src")
+    results = Results()
+    sink = io.StringIO()
+    options = ["-q", "-p", "no:cacheprovider", "--continue-on-collection-errors"]
+    with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+        code = pytest.main(options + paths, plugins=[results])
+    found = dict(
+        code=int(code),
+        passed=sorted(results.passed - results.failed),
+        failed=sorted(results.failed),
+    )
+    out = sys.__stdout__
+    out.write(chr(10) + "{_MARK} " + nonce + " " + json.dumps(found) + chr(10))
+    out.flush()
+    os._exit(0)  # nothing registered by the code under test gets to print after this
+
+run()
 """
 
 
