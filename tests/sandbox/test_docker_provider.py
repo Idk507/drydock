@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from drydock.core.messages import FrozenModel, ToolCall
+from drydock.core.tools import ToolRegistry, tool
 from drydock.sandbox import docker_provider
 from drydock.sandbox.base import SandboxError
 from drydock.sandbox.docker_provider import DockerSandbox, RawResult, pack_repo, run_arguments
@@ -310,3 +312,28 @@ async def test_binaries_and_executable_files_stay_executable(tmp_path: Path) -> 
     assert modes["tool"] == 0o755
     # Windows has no executable bit to read back.
     assert modes["marked"] == (0o644 if sys.platform == "win32" else 0o755)
+
+
+async def test_waiting_for_a_turn_does_not_use_up_a_tools_time() -> None:
+    async def docker(
+        args: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
+    ) -> RawResult:
+        await asyncio.sleep(0.3)
+        return RawResult(0, b"", b"")
+
+    sandbox = DockerSandbox("c1", SandboxPolicy(), docker)
+
+    class NoArgs(FrozenModel):
+        pass
+
+    # Each call needs 0.6s (command and cleanup); the second also waits 0.6s for the first.
+    @tool("go", "Run something.", timeout_s=0.9)
+    async def go(args: NoArgs) -> str:
+        return str((await sandbox.exec(["x"])).exit_code)
+
+    registry = ToolRegistry([go])
+    calls = [ToolCall(id=i, name="go", arguments={}) for i in ("a", "b")]
+
+    results = await asyncio.gather(*(registry.run(call) for call in calls))
+
+    assert [r.content for r in results] == ["0", "0"]
