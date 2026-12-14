@@ -20,6 +20,7 @@ class FileDiff(FrozenModel):
     status: Status = "modified"
     added: tuple[tuple[int, str], ...] = ()  # (line number in the new file, text)
     commentable: frozenset[int] = frozenset()  # new-file lines shown in the diff
+    context: tuple[tuple[int, str], ...] = ()  # the unchanged ones among them
     patch: str = ""  # this file's part of the diff
 
     def touches(self, path: str) -> bool:
@@ -33,6 +34,7 @@ class _File:
         self.status: Status = "modified"
         self.added: list[tuple[int, str]] = []
         self.commentable: set[int] = set()
+        self.context: list[tuple[int, str]] = []
         self.lines: list[str] = []
         self.in_body = False  # a hunk or the ---/+++ pair has been seen
 
@@ -46,6 +48,7 @@ class _File:
             status=self.status,
             added=tuple(self.added),
             commentable=frozenset(self.commentable),
+            context=tuple(self.context),
             patch="\n".join(self.lines) + "\n",
         )
 
@@ -70,6 +73,7 @@ def parse_diff(text: str) -> tuple[FileDiff, ...]:
                 old_left -= 1
             elif mark != "\\":
                 current.commentable.add(line_number)
+                current.context.append((line_number, line[1:]))
                 line_number += 1
                 old_left -= 1
                 new_left -= 1
