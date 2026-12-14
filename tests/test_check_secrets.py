@@ -60,3 +60,11 @@ def test_an_env_file_is_reported_but_the_template_is_not(repo: Path) -> None:
     sha = commit(repo, ".env", "KEY=\n")
 
     assert load_script().findings_for(sha) == ["env file in the push: .env"]
+
+
+def test_tree_mode_scans_tracked_files(repo: Path) -> None:
+    fake = "sk-ant-" + "B" * 24  # built at runtime, and not a real key
+    commit(repo, "ok.txt", "fine\n")
+    commit(repo, "leak.txt", f"{fake}\n")
+
+    assert load_script().tree_findings() == ["Anthropic key in leak.txt"]

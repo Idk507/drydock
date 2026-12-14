@@ -11,6 +11,7 @@ can't leak what it found.
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 ZERO = "0" * 40
 
@@ -58,10 +59,30 @@ def findings_for(sha: str) -> list[str]:
     return problems
 
 
+def tree_findings() -> list[str]:
+    """What is wrong in the files tracked right now (for CI, where nothing is 'unpushed')."""
+    problems: list[str] = []
+    for name in git("ls-files").splitlines():
+        if ENV_FILE.search(name) and not name.endswith(".env.example"):
+            problems.append(f"env file tracked: {name}")
+            continue
+        try:
+            text = Path(name).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for kind, pattern in KEY_PATTERNS.items():
+            if pattern.search(text):
+                problems.append(f"{kind} in {name}")
+    return problems
+
+
 def main() -> int:
-    # git feeds "<local ref> <local sha> <remote ref> <remote sha>" lines to a pre-push hook.
-    shas = [parts[1] for parts in (line.split() for line in sys.stdin) if len(parts) == 4]
-    problems = [p for sha in shas if sha != ZERO for p in findings_for(sha)]
+    if "--tree" in sys.argv[1:]:
+        problems = tree_findings()
+    else:
+        # git feeds "<local ref> <local sha> <remote ref> <remote sha>" lines to a pre-push hook.
+        shas = [parts[1] for parts in (line.split() for line in sys.stdin) if len(parts) == 4]
+        problems = [p for sha in shas if sha != ZERO for p in findings_for(sha)]
     if not problems:
         return 0
     print("push blocked: possible secrets (values not shown)", file=sys.stderr)

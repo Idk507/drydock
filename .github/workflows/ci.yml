@@ -50,5 +50,9 @@ jobs:
       - name: Type check
         run: uv run mypy --strict src/drydock/core src/drydock/config.py src/drydock/llm
 
+      # Catches a secret a skipped pre-push hook let through (names the file, never the value).
+      - name: Secret scan
+        run: uv run python scripts/check_secrets.py --tree
+
       - name: Test
         run: uv run pytest -q
