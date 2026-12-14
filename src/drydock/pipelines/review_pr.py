@@ -20,7 +20,7 @@ from drydock.core.subagent import Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.core.trace import redact
 from drydock.core.untrusted import MAX_CHARS, fenced, visible
-from drydock.sandbox.base import ExecSandbox, SandboxError, path_matches
+from drydock.sandbox.base import ExecSandbox, SandboxError, is_secret_path, path_matches
 from drydock.tools.fs import fs_tools
 from drydock.tools.search import search_tools
 from drydock.tools.shell import shell_tools
@@ -96,9 +96,11 @@ async def review_pr(
     *,
     depth: Depth = "standard",
     previous: ReviewReport | None = None,
+    secrets: tuple[str, ...] = (),
     max_parallel: int = 4,
 ) -> ReviewReport:
-    """`sandbox` holds the repository with the change already applied."""
+    """`sandbox` holds the repository with the change already applied. `secrets` are values
+    that must not reach the model, on top of anything shaped like a key."""
     files = parse_diff(diff_text)
     if not files:
         return ReviewReport(problems=("no changed files found in the diff",))
@@ -153,14 +155,13 @@ async def review_pr(
         ):
             problems.append(f"the repository doesn't hold this change: {diffed.path} differs")
 
-    found = await _secret_findings(files, fingerprint)
+    found = await _secret_findings(files, fingerprint, secrets)
     rules, rules_notice = await _rules(files, sandbox)
     notices += rules_notice
 
     listing = "\n".join(f"{f.status}: {f.path}" for f in files)
-    shown = redact(
-        diff_text, keep_lines=True
-    )  # a key found above must not be sent on to the model provider
+    # Nothing found above may be sent on to the model provider.
+    shown = redact(_without_secret_files(diff_text, files), secrets, keep_lines=True)
     if len(visible(shown)) > MAX_CHARS:  # measured as the reviewers will get it
         problems.append(f"the diff is over {MAX_CHARS} characters; reviewers saw only its ends")
     task = f"Changed files:\n{fenced('files', listing)}\n\nThe change:\n{fenced('diff', shown)}"
@@ -273,14 +274,45 @@ async def review_pr(
     )
 
 
+def _holds_secrets(diff: FileDiff) -> bool:
+    return is_secret_path(diff.path) or is_secret_path(diff.old_path or "")
+
+
+def _without_secret_files(diff_text: str, files: tuple[FileDiff, ...]) -> str:
+    """The diff as reviewers may see it: a credential file is named, never quoted. Its values
+    need not look like a key (`PASSWORD=hunter2`)."""
+    if not any(_holds_secrets(f) for f in files):
+        return diff_text
+    withheld = "[contents withheld: a credential file]"
+    return "".join(f"--- {f.path}\n{withheld}\n" if _holds_secrets(f) else f.patch for f in files)
+
+
 async def _secret_findings(
-    files: tuple[FileDiff, ...], fingerprint: Callable[[str, int], Awaitable[str]]
+    files: tuple[FileDiff, ...],
+    fingerprint: Callable[[str, int], Awaitable[str]],
+    secrets: tuple[str, ...],
 ) -> list[ReviewFinding]:
-    """Added lines that look like a key. The line itself is never quoted."""
+    """Credential files and added lines that look like a key. Neither is ever quoted."""
     found: list[ReviewFinding] = []
     for diff in files:
+        if _holds_secrets(diff) and diff.status != "deleted":
+            number = diff.added[0][0] if diff.added else 1
+            found.append(
+                ReviewFinding(
+                    path=diff.path,
+                    line=number,
+                    severity="important",
+                    claim="A file that normally holds credentials is part of this change.",
+                    evidence="Its name marks it as an environment, key or credential file.",
+                    angle="secrets",
+                    why="Found by name, not by a model. Revoke anything real in it.",
+                    fingerprint=await fingerprint(diff.path, number),
+                    inline=number in diff.commentable,
+                )
+            )
+            continue
         for number, text in diff.added:
-            if redact(text) == text:
+            if redact(text, secrets) == text:
                 continue
             found.append(
                 ReviewFinding(

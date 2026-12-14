@@ -318,3 +318,26 @@ def test_scrubbing_one_field_leaves_the_rest_of_the_report() -> None:
 
     assert "second" in render(cleaned)
     assert ReviewReport.model_validate_json(cleaned.model_dump_json()) == cleaned
+
+
+async def test_a_credential_file_and_a_configured_secret_never_reach_the_model() -> None:
+    diff = (
+        DIFF.replace("return a / b", 'token = "s3cr3t-configured-value"')
+        + "diff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n@@ -0,0 +1 @@\n+PASSWORD=hunter2\n"
+    )
+    spawner = Scripted()
+
+    report = await review_pr(
+        diff,
+        Repo({"calc.py": 'def div(a, b):\n    token = "s3cr3t-configured-value"\n'}),
+        spawner,
+        secrets=("s3cr3t-configured-value",),
+    )
+
+    asked = "".join(task for _, task in spawner.asked)  # type: ignore[attr-defined]
+    assert "hunter2" not in asked and "s3cr3t" not in asked
+    assert "contents withheld" in asked and "def div" in asked
+    assert [(f.path, f.severity) for f in report.findings] == [
+        (".env", "important"),
+        ("calc.py", "important"),
+    ]

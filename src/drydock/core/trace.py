@@ -48,6 +48,12 @@ def redact(text: str, secrets: Iterable[str] = (), *, keep_lines: bool = False) 
     )
 
 
+def key_like(text: str, secrets: Iterable[str] = ()) -> set[str]:
+    """The secrets and key-shaped strings in `text`."""
+    found = {secret for secret in secrets if secret and secret in text}
+    return found | {match[0] for match in _KEY_SHAPES.finditer(text)}
+
+
 def new_run_id() -> str:
     """Sortable by time, unique enough to never collide in one runs folder."""
     return f"{datetime.now(UTC):%Y%m%d-%H%M%S}-{uuid4().hex[:6]}"

@@ -6,7 +6,8 @@ call happens here and nothing a model wrote can ping, close or link anything.
 
 from collections.abc import Sequence
 
-from drydock.core.trace import REDACTED, redact
+from drydock.core.trace import key_like
+from drydock.core.untrusted import without_hidden_comments
 from drydock.integrations.github_api import (
     TRUSTED_AUTHORS,
     Comment,
@@ -27,9 +28,10 @@ MAX_TITLE = 72
 def issue_text(issue: Issue, comments: Sequence[Comment]) -> str:
     """The report to work from: the issue, plus what people with a say in the repo added.
     Anyone can comment on a public issue, so other comments are left out."""
-    parts = [issue.title, issue.body]
+    # Each part is cleaned by itself, so an unclosed comment can't hide the parts after it.
+    parts = [issue.title, without_hidden_comments(issue.body)]
     parts += [
-        f"Comment from a maintainer:\n{c.body}"
+        f"Comment from a maintainer:\n{without_hidden_comments(c.body)}"
         for c in comments
         if c.author_association in TRUSTED_AUTHORS
     ]
@@ -50,8 +52,8 @@ async def open_fix_pr(
     files = [FileUpdate(path=c.path, before=c.before, after=c.after) for c in report.fix.changes]
     files.append(FileUpdate(path=report.repro.test_path, before=None, after=report.test_content))
     for update in files:
-        before = redact(update.before or "", secrets).count(REDACTED)
-        if redact(update.after, secrets).count(REDACTED) > before:
+        # Compared by value, so swapping one key for another is caught too.
+        if key_like(update.after, secrets) - key_like(update.before or "", secrets):
             raise GitHubError(f"{update.path} would add something that looks like a key")
 
     keys = tuple(secrets)
