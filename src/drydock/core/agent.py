@@ -253,6 +253,7 @@ class _Run[T: FrozenModel]:
             summary=summary,
             usage=self.ledger.usage,
             cost_usd=self.ledger.total_usd,
+            unpriced=bool(self.ledger.unpriced_models),
             turns=self.turns,
         )
 

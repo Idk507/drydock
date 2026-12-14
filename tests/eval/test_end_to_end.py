@@ -161,3 +161,19 @@ async def test_cost_survives_an_aborted_run(
     # Triage, four explorers and the localizer ran before the sandbox failed.
     assert (result.stage, result.cost_usd) == ("ERROR", 3.0)
     assert "docker went away" in result.reason and result.seconds > 0
+
+
+async def test_an_unpriced_model_is_not_reported_as_free(tmp_path: Path) -> None:
+    case = CASES[0]
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    async def create(source: Path) -> HostSandbox:
+        return HostSandbox(source, scratch)
+
+    client = FakeLLMClient(script(case, case.fixed))  # its model has no price
+
+    results = await evaluate([case], create, Spawner(client), tmp_path / "runs", tmp_path / "w")
+
+    text = summary(results)
+    assert "$0.0000" not in text and text.endswith("cost unknown")

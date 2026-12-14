@@ -25,3 +25,25 @@ class Spawner:
         """Run one child to completion with a new conversation."""
         agent = Agent(spec, self.client, tools, output_type, tracer=self.tracer)
         return await agent.run(task)
+
+
+@dataclass(frozen=True)
+class MeteredSpawner(Spawner):
+    """Adds up what the children cost, so a run that aborts can still say what it spent."""
+
+    spent: list[tuple[float, bool]] = field(default_factory=list)
+
+    async def spawn[T: FrozenModel](
+        self, spec: AgentSpec, task: str, *, tools: ToolRegistry, output_type: type[T]
+    ) -> AgentResult[T]:
+        result = await super().spawn(spec, task, tools=tools, output_type=output_type)
+        self.spent.append((result.cost_usd, result.unpriced))
+        return result
+
+    @property
+    def cost_usd(self) -> float:
+        return sum(cost for cost, _ in self.spent)
+
+    @property
+    def unpriced(self) -> bool:
+        return any(unknown for _, unknown in self.spent)

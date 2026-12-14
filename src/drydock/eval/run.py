@@ -7,17 +7,15 @@ The patched code is run in a sandbox like any other; only `git apply` touches it
 import asyncio
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
 from pathlib import Path
 
-from drydock.core.agent import AgentSpec
 from drydock.core.blackboard import Blackboard
-from drydock.core.messages import AgentResult, FrozenModel
-from drydock.core.subagent import Spawner
-from drydock.core.tools import ToolRegistry
+from drydock.core.messages import FrozenModel
+from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.trace import new_run_id
 from drydock.eval.seeded_bugs import HIDDEN_TEST, SeededBug
 from drydock.llm.client import LLMError
+from drydock.llm.pricing import cost_text
 from drydock.pipelines.fix_issue import fix_issue
 from drydock.pipelines.verify import run_suite
 from drydock.sandbox.base import ExecSandbox, SandboxError
@@ -26,26 +24,13 @@ from drydock.sandbox.base import ExecSandbox, SandboxError
 SandboxFactory = Callable[[Path], Awaitable[ExecSandbox]]
 
 
-@dataclass(frozen=True)
-class _MeteredSpawner(Spawner):
-    """Adds up what agents cost, so a run that aborts still reports what it spent."""
-
-    costs: list[float] = field(default_factory=list)
-
-    async def spawn[T: FrozenModel](
-        self, spec: AgentSpec, task: str, *, tools: ToolRegistry, output_type: type[T]
-    ) -> AgentResult[T]:
-        result = await super().spawn(spec, task, tools=tools, output_type=output_type)
-        self.costs.append(result.cost_usd)
-        return result
-
-
 class CaseResult(FrozenModel):
     name: str
     stage: str
     resolved: bool
     reason: str = ""
     cost_usd: float = 0.0
+    unpriced: bool = False
     seconds: float = 0.0
 
 
@@ -55,7 +40,7 @@ async def evaluate_case(
     started = time.monotonic()
     repo = workdir / case.name
     case.write(repo)
-    metered = _MeteredSpawner(spawner.client, spawner.tracer)
+    metered = MeteredSpawner(spawner.client, spawner.tracer)
     try:
         sandbox = await create(repo)
         try:
@@ -70,7 +55,8 @@ async def evaluate_case(
             stage="ERROR",
             resolved=False,
             reason=str(error),
-            cost_usd=sum(metered.costs),
+            cost_usd=metered.cost_usd,
+            unpriced=metered.unpriced,
             seconds=time.monotonic() - started,
         )
 
@@ -95,6 +81,7 @@ async def evaluate_case(
         resolved=resolved,
         reason=reason,
         cost_usd=report.cost_usd,
+        unpriced=metered.unpriced,
         seconds=time.monotonic() - started,
     )
 
@@ -121,12 +108,13 @@ async def evaluate(
 def summary(results: Sequence[CaseResult]) -> str:
     lines = [
         f"{'PASS' if r.resolved else 'FAIL'}  {r.name:<16} {r.stage:<13} "
-        f"${r.cost_usd:.4f} {r.seconds:6.0f}s  {r.reason[:120]}".rstrip()
+        f"{cost_text(r.cost_usd, r.unpriced)} {r.seconds:6.0f}s  {r.reason[:120]}".rstrip()
         for r in results
     ]
     resolved = sum(r.resolved for r in results)
     total_cost = sum(r.cost_usd for r in results)
-    lines.append(f"resolved {resolved}/{len(results)}, cost ${total_cost:.4f}")
+    total = cost_text(total_cost, any(r.unpriced for r in results))
+    lines.append(f"resolved {resolved}/{len(results)}, cost {total}")
     return "\n".join(lines)
 
 

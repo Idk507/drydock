@@ -17,13 +17,14 @@ from drydock.config import ConfigError, ModelTier, Settings
 from drydock.core.agent import Agent, AgentSpec, Answer
 from drydock.core.blackboard import Blackboard
 from drydock.core.messages import AgentResult
-from drydock.core.subagent import Spawner
+from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.core.trace import Tracer, new_run_id, redact
 from drydock.eval.run import CaseResult, evaluate, summary
 from drydock.eval.seeded_bugs import CASES, SeededBug
 from drydock.llm.client import LLMError
 from drydock.llm.factory import create_client
+from drydock.llm.pricing import cost_text
 from drydock.pipelines.fix_issue import FixReport, fix_issue
 from drydock.sandbox.base import SandboxError
 from drydock.sandbox.docker_provider import DockerSandbox
@@ -140,12 +141,13 @@ def fix(
     try:
         tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
         board = Blackboard.open(settings.runs_dir, run_id)
+        spawner = MeteredSpawner(client, tracer)
         report = asyncio.run(
             _fix(
                 issue,
                 repo,
                 policy,
-                Spawner(client, tracer),
+                spawner,
                 board,
                 exclude=[settings.runs_dir],
             )
@@ -170,7 +172,8 @@ def fix(
         patch.write_text(report.fix.diff, encoding="utf-8", errors="replace", newline="\n")
         typer.echo(f"\n{_printable(redact(report.fix.diff, secrets))}")
         typer.echo(f"Patch saved to: {patch}")
-    typer.echo(f"\ncost ${report.cost_usd:.4f}; run: {settings.runs_dir / run_id}", err=True)
+    cost = cost_text(report.cost_usd, spawner.unpriced)
+    typer.echo(f"\ncost {cost}; run: {settings.runs_dir / run_id}", err=True)
     if report.stage != "VERIFIED":
         raise typer.Exit(1)
 
