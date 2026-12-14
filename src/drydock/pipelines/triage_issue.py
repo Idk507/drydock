@@ -23,8 +23,8 @@ MAX_APPLIED = 3
 MAX_LABELS_SHOWN = 200
 # A label with one of these words can set off a workflow or a bot.
 _ACTION_WORDS = frozenset(
-    {"approve", "approved", "auto", "automerge", "ci", "deploy", "merge", "publish", "release",
-     "run", "ship", "trigger"}
+    {"approve", "approved", "auto", "automerge", "ci", "deploy", "e2e", "lgtm", "merge", "ok",
+     "publish", "release", "run", "safe", "ship", "test", "tests", "trigger"}
 )  # fmt: skip
 
 
@@ -61,7 +61,8 @@ async def triage_issue(
 ) -> TriageResult:
     candidates = similar_issues(issue, others)
     listed = "\n\n".join(
-        f"#{other.number} ({other.state}): {other.title}\n{other.body[:600]}"
+        f"#{other.number} ({other.state}): {other.title}\n"
+        f"{without_hidden_comments(other.body)[:600]}"
         for other, _ in candidates
     )
     text = without_hidden_comments(f"{issue.title}\n\n{issue.body}")
@@ -100,7 +101,7 @@ async def triage_issue(
 
 
 def _starts_things(label: str) -> bool:
-    return not _ACTION_WORDS.isdisjoint(re.findall(r"[a-z]+", label.casefold()))
+    return not _ACTION_WORDS.isdisjoint(re.findall(r"[a-z0-9]+", label.casefold()))
 
 
 def _terms(issue: Issue) -> Counter[str]:

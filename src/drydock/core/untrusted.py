@@ -10,12 +10,14 @@ import re
 import unicodedata
 from uuid import uuid4
 
+from drydock.core.markdown import CODE
+
 MAX_CHARS = 40_000
 
 # A code span or block (kept: the reader sees it), or an HTML comment (hidden from the reader).
 # A comment that opens a line and is never closed hides everything after it.
 _CODE_OR_COMMENT = re.compile(
-    r"(```.*?(?:```|\Z)|~~~.*?(?:~~~|\Z)|`[^`\n]*`)"
+    rf"(?P<code>{CODE})"
     r"|<!--.*?-->"
     r"|(?m:^)[ ]{0,3}<!--(?!.*?-->).*\Z",
     re.DOTALL,
@@ -24,7 +26,7 @@ _CODE_OR_COMMENT = re.compile(
 
 def without_hidden_comments(markdown: str) -> str:
     """Drop HTML comments, which GitHub doesn't show but a model reads."""
-    return _CODE_OR_COMMENT.sub(lambda m: m.group(1) or "[hidden comment removed]", markdown)
+    return _CODE_OR_COMMENT.sub(lambda m: m["code"] or "[hidden comment removed]", markdown)
 
 
 def visible(text: str) -> str:

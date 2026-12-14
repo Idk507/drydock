@@ -186,9 +186,7 @@ class GitHub:
 
         head = (await self._json("GET", f"/git/ref/heads/{base}"))["object"]["sha"]
         tree = (await self._json("GET", f"/git/commits/{head}"))["tree"]["sha"]
-        listing = await self._json("GET", f"/git/trees/{tree}", params={"recursive": "1"})
-        modes = {e["path"]: e["mode"] for e in listing["tree"] if e["type"] == "blob"}
-
+        trees: dict[str, list[dict[str, Any]]] = {}
         entries: list[dict[str, str]] = []
         for update in files:
             current = await self._file(update.path, head)
@@ -201,7 +199,7 @@ class GitHub:
             blob = await self._json(
                 "POST", "/git/blobs", json={"content": content, "encoding": "utf-8"}
             )
-            mode = modes.get(update.path, "100644")
+            mode = "100644" if current is None else await self._mode(tree, update.path, trees)
             entries.append({"path": update.path, "mode": mode, "type": "blob", "sha": blob["sha"]})
 
         new_tree = await self._json("POST", "/git/trees", json={"base_tree": tree, "tree": entries})
@@ -222,6 +220,20 @@ class GitHub:
         return PullRequest(number=data["number"], url=data["html_url"], base=base)
 
     # --- plumbing ---
+
+    async def _mode(self, tree: str, path: str, seen: dict[str, list[dict[str, Any]]]) -> str:
+        """The file's mode, so an executable stays one. Read folder by folder: the one-call
+        listing of a big repository is cut short."""
+        entry: dict[str, Any] = {"sha": tree}
+        for name in path.split("/"):
+            sha = entry["sha"]
+            if sha not in seen:
+                seen[sha] = (await self._json("GET", f"/git/trees/{sha}"))["tree"]
+            found = next((e for e in seen[sha] if e["path"] == name), None)
+            if found is None:
+                raise GitHubError(f"can't find {path} in the tree to keep its mode")
+            entry = found
+        return str(entry["mode"])
 
     async def _file(self, path: str, ref: str) -> str | None:
         response = await self._http.get(f"/contents/{quote(path)}", params={"ref": ref})
