@@ -260,3 +260,26 @@ async def test_leftover_processes_are_killed_and_commands_take_turns() -> None:
     await asyncio.gather(sandbox.exec(["one"]), sandbox.exec(["two"]))
 
     assert log == ["one", "kill", "two", "kill"]
+
+
+async def test_reads_wait_for_a_running_command() -> None:
+    log: list[str] = []
+
+    async def docker(
+        args: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
+    ) -> RawResult:
+        log.append(args[2] if args[2] != "sh" else "kill")
+        await asyncio.sleep(0.01)
+        return RawResult(0, b"", b"")
+
+    sandbox = DockerSandbox("c1", SandboxPolicy(), docker)
+
+    await asyncio.gather(sandbox.exec(["x"]), sandbox.read_text("a.py"))
+
+    assert log == ["timeout", "kill", "head"]
+
+
+def test_the_first_process_reaps_and_expires() -> None:
+    command = run_arguments("c1", SandboxPolicy(lifetime_s=90))[-3:]
+
+    assert command[:2] == ["sh", "-c"] and "+ 90" in command[2]
