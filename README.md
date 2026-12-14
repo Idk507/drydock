@@ -88,11 +88,12 @@ Once per clone, turn on the hook that blocks pushing secrets:
 git config core.hooksPath .githooks
 ```
 
-## In progress: reproduce a bug (`drydock fix`)
+## In progress: reproduce and fix a bug (`drydock fix`)
 
 `fix` triages an issue, sends four explorers over the code in parallel, localizes the cause and
 writes a failing test. The test only counts if Drydock runs it on an untouched copy of the repo
-and sees it fail. Fixing the bug comes next.
+and sees it fail. Then three fixers try in parallel, and each patch is run: the new test must pass
+and no passing test may break. You get a diff; your repository is not changed.
 
 It needs Docker running, and the sandbox image built once:
 

@@ -1,11 +1,13 @@
-"""Issue -> triage -> explore (in parallel) -> localize -> reproduce. Fixing comes in Phase 4.
+"""Issue -> triage -> explore (in parallel) -> localize -> reproduce -> fix (in parallel) -> verify.
 
 The order is code, not a model's choice. The one claim that matters, "this test fails on the
-unfixed code", is checked here by running it; the reproducer's word is not taken for it.
-If any step can't be completed the run stops at NEEDS_INFO with the reason.
+unfixed code", is checked here by running it; the reproducer's word is not taken for it. The same
+goes for fixes: `verify` runs each one. A run that can't reproduce stops at NEEDS_INFO, one with no
+acceptable patch at NO_VALID_FIX. The user's repository is never changed; the fix is a diff.
 """
 
 from drydock.agents.explorer import STRATEGIES, Candidates, explorer_spec
+from drydock.agents.fixer import HINTS, Patch, fixer_spec, write_file_tool
 from drydock.agents.localizer import LOCALIZER, Localization, merge_candidates
 from drydock.agents.repro_judge import REPRO_JUDGE, Judgement
 from drydock.agents.reproducer import REPRODUCER, Repro, write_test_tool
@@ -16,7 +18,8 @@ from drydock.core.messages import AgentResult, FrozenModel
 from drydock.core.subagent import Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.pipelines.proof import PROVEN, proof_command
-from drydock.sandbox.base import ExecSandbox
+from drydock.pipelines.verify import Attempt, best, run_suite, verify
+from drydock.sandbox.base import ExecResult, ExecSandbox
 from drydock.tools.fs import fs_tools
 from drydock.tools.search import search_tools
 from drydock.tools.shell import format_result, shell_tools
@@ -29,6 +32,8 @@ class FixReport(FrozenModel):
     localization: Localization | None = None
     repro: Repro | None = None
     test_content: str = ""  # the reproduction test itself
+    fix: Attempt | None = None  # the accepted patch
+    attempts: tuple[Attempt, ...] = ()
     failure_output: str = ""
     cost_usd: float = 0.0
 
@@ -44,14 +49,18 @@ async def fix_issue(
     board: Blackboard,
     *,
     strategies: tuple[str, ...] = tuple(STRATEGIES),
+    hints: tuple[str, ...] = tuple(HINTS),
     max_parallel: int = 4,
 ) -> FixReport:
-    """Run up to REPRODUCED. `sandbox` holds a copy of the repo at the base commit."""
+    """`sandbox` holds a copy of the repo at the base commit. Without `hints`, stop once the
+    bug is reproduced."""
     if board.stage != "INTAKE":
         raise ValueError(f"run is already at {board.stage}; resuming is not supported yet")
     spent = 0.0
     triage: TriageReport | None = None
     localization: Localization | None = None
+    base: ExecSandbox | None = None
+    attempts: tuple[Attempt, ...] = ()
     readers = [*fs_tools(sandbox), *search_tools(sandbox)]
 
     def take[T: FrozenModel](result: AgentResult[T]) -> T:
@@ -107,26 +116,23 @@ async def fix_issue(
 
         # Copied before the reproducer runs: it can execute commands, so its own workspace
         # can't prove that the test fails on unchanged code.
-        pristine = await sandbox.snapshot()
+        base = await sandbox.snapshot()
         written: dict[str, str] = {}
         writer = write_test_tool(sandbox, existing, written)
-        try:
-            repro = take(
-                await spawner.spawn(
-                    REPRODUCER,
-                    f"{context}\n\nLocalization:\n{localization.model_dump_json()}",
-                    tools=ToolRegistry([*readers, writer, *shell_tools(sandbox)]),
-                    output_type=Repro,
-                )
+        repro = take(
+            await spawner.spawn(
+                REPRODUCER,
+                f"{context}\n\nLocalization:\n{localization.model_dump_json()}",
+                tools=ToolRegistry([*readers, writer, *shell_tools(sandbox)]),
+                output_type=Repro,
             )
-            # Only the text given to tests.write counts, never what a command left on disk.
-            content = written.get(repro.test_path)
-            if content is None:
-                raise _Stop(f"{repro.test_path!r} was not written with tests.write")
-            await pristine.write_text(repro.test_path, content)
-            proof = await pristine.exec(proof_command(repro.test_path))
-        finally:
-            await pristine.close()
+        )
+        # Only the text given to tests.write counts, never what a command left on disk.
+        content = written.get(repro.test_path)
+        if content is None:
+            raise _Stop(f"{repro.test_path!r} was not written with tests.write")
+        await base.write_text(repro.test_path, content)
+        proof = await _run_once(base, proof_command(repro.test_path))
         if proof.exit_code != PROVEN or proof.timed_out:
             raise _Stop(
                 f"{repro.test_path} does not fail on the unfixed code "
@@ -145,8 +151,56 @@ async def fix_issue(
             raise _Stop(f"{repro.test_path} fails, but not for this bug: {judgement.reason}")
         board.put("repro", repro)
         board.advance("REPRODUCED")
+
+        winner: Attempt | None = None
+        if hints:
+            board.advance("FIXING")
+            baseline = await run_suite(base, {})
+            if baseline is None:
+                raise _Stop("the existing tests did not report results, so no fix can be judged")
+            task = (
+                f"{context}\n\nLocalization:\n{localization.model_dump_json()}\n\n"
+                f"Reproduction test: {repro.test_path}"
+            )
+            fixed_base = base
+
+            async def fix_one(hint: str) -> tuple[float, Attempt]:
+                workspace = await fixed_base.snapshot()
+                try:
+                    changes: dict[str, str] = {}
+                    tools = [
+                        *fs_tools(workspace),
+                        *search_tools(workspace),
+                        write_file_tool(workspace, changes),
+                        *shell_tools(workspace),
+                    ]
+                    result = await spawner.spawn(
+                        fixer_spec(hint), task, tools=ToolRegistry(tools), output_type=Patch
+                    )
+                finally:
+                    await workspace.close()
+                # A fixer that ran out of turns may still have a good patch.
+                checked = await verify(fixed_base, hint, changes, repro.test_path, baseline)
+                why = result.output.rationale if result.output else result.summary
+                return result.cost_usd, checked.model_copy(update={"rationale": why})
+
+            tried = await fan_out(fix_one, hints, max_parallel=max_parallel)
+            spent += sum(o.value[0] for o in tried if o.value is not None)
+            attempts = tuple(
+                o.value[1]
+                if o.value is not None
+                else Attempt(hint=hint, ok=False, reason=o.error or "cancelled")
+                for hint, o in zip(hints, tried, strict=True)
+            )
+            winner = best(list(attempts))
+            if winner is None:
+                board.advance("NO_VALID_FIX")
+            else:
+                board.put("fix", winner)
+                board.advance("VERIFIED")
     except _Stop as stop:
-        board.advance("NEEDS_INFO")
+        # FIXING can only end in a verdict; anything earlier needs more information.
+        board.advance("NO_VALID_FIX" if _stage(board) == "FIXING" else "NEEDS_INFO")
         return FixReport(
             stage=board.stage,
             reason=str(stop),
@@ -154,12 +208,32 @@ async def fix_issue(
             localization=localization,
             cost_usd=spent,
         )
+    finally:
+        if base is not None:
+            await base.close()
     return FixReport(
         stage=board.stage,
+        reason="no patch passed verification" if _stage(board) == "NO_VALID_FIX" else "",
         triage=triage,
         localization=localization,
         repro=repro,
         test_content=content,
         failure_output=format_result(proof),
+        fix=winner,
+        attempts=attempts,
         cost_usd=spent,
     )
+
+
+def _stage(board: Blackboard) -> Stage:
+    # Read through a call: type checkers otherwise assume the stage never changed.
+    return board.stage
+
+
+async def _run_once(base: ExecSandbox, argv: list[str]) -> ExecResult:
+    """Run on a throwaway copy, so a test's side effects don't stay in `base`."""
+    copy = await base.snapshot()
+    try:
+        return await copy.exec(argv)
+    finally:
+        await copy.close()

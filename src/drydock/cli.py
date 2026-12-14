@@ -113,7 +113,8 @@ def fix(
         str, typer.Option(help="Sandbox image, built from docker/sandbox.Dockerfile")
     ] = "drydock-sandbox",
 ) -> None:
-    """Reproduce a bug with a failing test, inside a sandbox. Fixing it is not built yet."""
+    """Reproduce a bug with a failing test and propose a verified fix, inside a sandbox.
+    Your repository is not changed: the fix is saved as a diff."""
     _tolerant_output()
     try:
         issue = issue_file.read_text(encoding="utf-8-sig", errors="replace").strip()
@@ -157,8 +158,16 @@ def fix(
         saved.write_text(report.test_content, encoding="utf-8", errors="replace")
         typer.echo(f"Saved to: {saved}")
         typer.echo(f"\n{_printable(redact(report.failure_output, secrets))}")
+    for attempt in report.attempts:
+        verdict = "accepted" if attempt.ok else _printable(redact(attempt.reason, secrets))
+        typer.echo(f"fixer {attempt.hint}: {verdict}")
+    if report.fix is not None:
+        patch = settings.runs_dir / run_id / "fix.patch"
+        patch.write_text(report.fix.diff, encoding="utf-8", errors="replace", newline="\n")
+        typer.echo(f"\n{_printable(redact(report.fix.diff, secrets))}")
+        typer.echo(f"Patch saved to: {patch}")
     typer.echo(f"\ncost ${report.cost_usd:.4f}; run: {settings.runs_dir / run_id}", err=True)
-    if report.stage != "REPRODUCED":
+    if report.stage != "VERIFIED":
         raise typer.Exit(1)
 
 

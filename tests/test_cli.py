@@ -103,7 +103,7 @@ def _fix_args(repo: Path, text: str) -> list[str]:
     return ["fix", "--repo", str(repo), "--issue-file", str(issue)]
 
 
-@pytest.mark.parametrize(("stage", "code"), [("REPRODUCED", 0), ("NEEDS_INFO", 1)])
+@pytest.mark.parametrize(("stage", "code"), [("VERIFIED", 0), ("NEEDS_INFO", 1)])
 def test_fix_reports_the_outcome_and_closes_the_sandbox(
     repo: Path, monkeypatch: pytest.MonkeyPatch, stage: Stage, code: int
 ) -> None:

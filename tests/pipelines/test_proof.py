@@ -6,7 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from drydock.pipelines.proof import PROVEN, proof_command
+from drydock.pipelines.proof import (
+    PROVEN,
+    SuiteResult,
+    parse_results,
+    proof_command,
+    suite_command,
+)
 
 FAILING = "from app import add\n\ndef test_add():\n    assert add(1, 1) == 2\n"
 
@@ -43,3 +49,35 @@ def test_a_repo_file_cannot_replace_pytest(tmp_path: Path) -> None:
     fake = {"pytest.py": "import sys\nsys.exit(42)\n"}
 
     assert run(tmp_path, "def test_ok():\n    pass\n", fake) != PROVEN
+
+
+def suite(root: Path, files: dict[str, str]) -> SuiteResult | None:
+    for name, text in files.items():
+        (root / name).parent.mkdir(exist_ok=True)
+        (root / name).write_text(text, encoding="utf-8")
+    command = suite_command("n1", python=sys.executable)
+    done = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=60)
+    return parse_results(done.stdout, "n1")
+
+
+def test_the_suite_reports_each_test(tmp_path: Path) -> None:
+    result = suite(
+        tmp_path,
+        {
+            "tests/test_a.py": "def test_ok():\n    print(1)\n\ndef test_no():\n    assert 0\n",
+            "tests/test_broken.py": "import nothing_here\n",
+        },
+    )
+
+    assert result is not None
+    assert result.passed == ("tests/test_a.py::test_ok",)
+    assert "tests/test_a.py::test_no" in result.failed
+    assert result.code == 1
+
+
+def test_results_need_the_right_nonce() -> None:
+    line = 'DRYDOCK-RESULTS other {"code": 0, "passed": ["x"]}'
+
+    assert parse_results(line, "n1") is None
+    assert parse_results("DRYDOCK-RESULTS n1 not-json", "n1") is None
+    assert parse_results("", "n1") is None
