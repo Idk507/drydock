@@ -5,14 +5,16 @@ accepted if the reproduction test passes, every test that passed before still pa
 change is within the size budget. Among accepted patches the smallest wins.
 """
 
+import re
 from collections.abc import Mapping
 from difflib import unified_diff
 from uuid import uuid4
 
 from drydock.core.messages import FrozenModel
-from drydock.pipelines.proof import SuiteResult, parse_results, suite_command
+from drydock.pipelines.proof import NONCE_FILE, SuiteResult, parse_results, suite_command
 from drydock.sandbox.base import ExecSandbox, SandboxError
 
+BOM = chr(0xFEFF)  # the byte-order mark some Windows editors write
 MAX_CHANGED_FILES = 5
 MAX_CHANGED_LINES = 200
 
@@ -27,6 +29,13 @@ class Attempt(FrozenModel):
     rationale: str = ""
 
 
+class Baseline(FrozenModel):
+    """The unfixed code's results, with the reproduction test in place."""
+
+    passed: frozenset[str]  # passed both times it was run, so a flaky test isn't held to it
+    repro_failed: frozenset[str]  # the reproduction's failing tests: a fix must make these pass
+
+
 async def run_suite(
     base: ExecSandbox, changes: Mapping[str, str], *paths: str
 ) -> SuiteResult | None:
@@ -36,10 +45,23 @@ async def run_suite(
         for path, content in changes.items():
             await copy.write_text(path, content)
         nonce = uuid4().hex
-        result = await copy.exec(suite_command(nonce, *paths))
+        await copy.write_text(NONCE_FILE, nonce)
+        result = await copy.exec(suite_command(*paths))
         return None if result.timed_out else parse_results(result.stdout, nonce)
     finally:
         await copy.close()
+
+
+async def measure_baseline(base: ExecSandbox, test_path: str) -> Baseline | None:
+    first = await run_suite(base, {})
+    second = await run_suite(base, {})
+    repro = await run_suite(base, {}, test_path)
+    if first is None or second is None or repro is None or not repro.failed:
+        return None
+    return Baseline(
+        passed=frozenset(first.passed) & frozenset(second.passed),
+        repro_failed=frozenset(repro.failed),
+    )
 
 
 async def verify(
@@ -47,10 +69,13 @@ async def verify(
     hint: str,
     changes: Mapping[str, str],
     test_path: str,
-    baseline: SuiteResult,
+    baseline: Baseline,
 ) -> Attempt:
-    """`base` is the unfixed code plus the reproduction test; `baseline` its test results."""
-    diff, lines, files = await _diff(base, changes)
+    """`base` is the unfixed code plus the reproduction test."""
+    files_before, unreadable = await _originals(base, changes)
+    # Keep each file's line endings and byte-order mark: a model writes plain "\n".
+    changes = {path: _like(files_before.get(path), text) for path, text in changes.items()}
+    diff, lines, files = _diff(files_before, changes)
 
     def attempt(reason: str = "") -> Attempt:
         return Attempt(
@@ -62,19 +87,25 @@ async def verify(
             changed_files=files,
         )
 
+    if unreadable:
+        return attempt(f"can't patch {unreadable}: it isn't readable UTF-8 text")
     if not files:
         return attempt("no source file was changed")
     if files > MAX_CHANGED_FILES or lines > MAX_CHANGED_LINES:
         return attempt(f"too large: {lines} lines in {files} files")
     repro = await run_suite(base, changes, test_path)
-    if repro is None or repro.code != 0 or not repro.passed:
+    # A skipped test isn't a passing one: every test that failed before must now pass.
+    if repro is None or repro.code != 0 or not baseline.repro_failed <= set(repro.passed):
         return attempt("the reproduction test does not pass")
     after = await run_suite(base, changes)
     if after is None:
         return attempt("the test suite did not report its results")
-    broken = sorted(set(baseline.passed) - set(after.passed))
+    broken = baseline.passed - set(after.passed)
     if broken:
-        return attempt(f"broke {len(broken)} passing test(s), e.g. {broken[0]}")
+        again = await run_suite(base, changes)  # once more, in case one is flaky
+        broken -= set(again.passed) if again else set()
+    if broken:
+        return attempt(f"broke {len(broken)} passing test(s), e.g. {min(broken)}")
     return attempt()
 
 
@@ -84,30 +115,50 @@ def best(attempts: list[Attempt]) -> Attempt | None:
     return min(accepted, key=lambda a: (a.changed_lines, a.changed_files, a.hint), default=None)
 
 
-async def _diff(base: ExecSandbox, changes: Mapping[str, str]) -> tuple[str, int, int]:
+async def _originals(base: ExecSandbox, changes: Mapping[str, str]) -> tuple[dict[str, str], str]:
+    """The current text of each changed file that exists, and the first one that can't be read."""
+    existing = set(await base.list_files())
+    originals: dict[str, str] = {}
+    for path in sorted(changes):
+        if path not in existing:
+            continue  # a new file
+        try:
+            originals[path] = (await base.read_bytes(path)).decode("utf-8")
+        except (SandboxError, UnicodeDecodeError):
+            return originals, path
+    return originals, ""
+
+
+def _like(before: str | None, content: str) -> str:
+    if before is None:
+        return content
+    content = content.removeprefix(BOM)
+    if "\r\n" in before:
+        content = content.replace("\r\n", "\n").replace("\n", "\r\n")
+    return (BOM if before.startswith(BOM) else "") + content
+
+
+def _lines(text: str) -> list[str]:
+    # Only "\n" ends a line for git; str.splitlines also splits on form feeds and the like.
+    return [line for line in re.split(r"(?<=\n)", text) if line]
+
+
+def _diff(before: Mapping[str, str], changes: Mapping[str, str]) -> tuple[str, int, int]:
     chunks: list[str] = []
     changed_lines = changed_files = 0
     for path, content in sorted(changes.items()):
-        try:
-            before = await base.read_text(path)
-            source = f"a/{path}"
-        except SandboxError:
-            before, source = "", "/dev/null"
         lines = list(
             unified_diff(
-                before.splitlines(keepends=True),
-                content.splitlines(keepends=True),
-                source,
+                _lines(before.get(path, "")),
+                _lines(content),
+                f"a/{path}" if path in before else "/dev/null",
                 f"b/{path}",
             )
         )
         if not lines:
             continue
         changed_files += 1
-        changed_lines += sum(
-            line.startswith(("+", "-"))
-            for line in lines[2:]  # [0:2] are the file headers
-        )
+        changed_lines += sum(line.startswith(("+", "-")) for line in lines[2:])  # skip headers
         chunks += [
             line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n"
             for line in lines

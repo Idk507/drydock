@@ -18,7 +18,7 @@ from drydock.core.tools import ToolRegistry
 from drydock.llm.client import LLMResponse
 from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines.fix_issue import FixReport, fix_issue
-from drydock.pipelines.proof import PROVEN
+from drydock.pipelines.proof import NONCE_FILE, PROVEN
 from drydock.sandbox.base import ExecResult, SandboxError
 
 
@@ -35,6 +35,9 @@ class MemorySandbox:
 
     async def list_files(self) -> Sequence[str]:
         return sorted(self.files)
+
+    async def read_bytes(self, path: str) -> bytes:
+        return (await self.read_text(path)).encode("utf-8")
 
     async def write_text(self, path: str, text: str) -> None:
         self.files[path] = text
@@ -233,7 +236,7 @@ class Suite(MemorySandbox):
         script = argv[3]
         if "DRYDOCK-RESULTS" not in script:
             return ExecResult(exit_code=PROVEN, stdout="1 failed", stderr="")
-        nonce, *paths = argv[4:]
+        nonce, paths = self.files[NONCE_FILE], argv[5:]
         source = self.files["app.py"]
         passed = [] if "boom" in source else ["tests/test_app.py::test_zero"]
         failed = [] if "a + b" in source else [f"{PATH}::test_x"]
@@ -330,3 +333,60 @@ async def test_a_fixer_cannot_write_tests_or_test_config(path: str) -> None:
     )
 
     assert result.is_error and changes == {}
+
+
+def results(sandbox: MemorySandbox, passed: list[str]) -> ExecResult:
+    found = {"code": 0, "passed": passed}
+    line = f"DRYDOCK-RESULTS {sandbox.files[NONCE_FILE]} {json.dumps(found)}\n"
+    return ExecResult(exit_code=0, stdout=line, stderr="")
+
+
+class Skips(Suite):
+    """A patch that makes the reproduction skip itself: nothing fails, but it doesn't pass."""
+
+    async def exec(self, argv: Sequence[str]) -> ExecResult:
+        if "DRYDOCK-RESULTS" in argv[3] and "skip" in self.files["app.py"]:
+            return results(self, ["tests/test_app.py::test_zero"])
+        return await super().exec(argv)
+
+    async def snapshot(self) -> "Skips":
+        copy = Skips()
+        copy.files = dict(self.files)
+        return copy
+
+
+class NoResults(Suite):
+    async def exec(self, argv: Sequence[str]) -> ExecResult:
+        if "DRYDOCK-RESULTS" in argv[3]:
+            return ExecResult(exit_code=1, stdout="", stderr="boom")
+        return await super().exec(argv)
+
+    async def snapshot(self) -> "NoResults":
+        copy = NoResults()
+        copy.files = dict(self.files)
+        return copy
+
+
+async def fix_with(tmp_path: Path, sandbox: Suite, replies: list[LLMResponse]) -> FixReport:
+    return await fix_issue(
+        "add(1, 1) returns 0",
+        sandbox,
+        Spawner(FakeLLMClient([*script(), *replies])),
+        Blackboard.open(tmp_path, "r"),
+        strategies=("symbols",),
+        hints=("minimal",),
+    )
+
+
+async def test_a_skipped_reproduction_is_not_a_pass(tmp_path: Path) -> None:
+    report = await fix_with(tmp_path, Skips(), patched("# skip\n" + GOOD))
+
+    assert report.stage == "NO_VALID_FIX"
+    assert "does not pass" in report.attempts[0].reason
+
+
+async def test_a_reproduction_is_kept_when_fixing_cannot_start(tmp_path: Path) -> None:
+    report = await fix_with(tmp_path, NoResults(), [])
+
+    assert report.stage == "NO_VALID_FIX" and report.repro is not None
+    assert report.test_content == "def test_x(): ..."

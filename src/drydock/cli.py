@@ -127,7 +127,8 @@ def fix(
     try:
         settings = Settings()
         client = create_client(settings)
-        policy = SandboxPolicy(image=image)
+        # Whole test suites run in here, and several fixers take a while.
+        policy = SandboxPolicy(image=image, exec_timeout_s=600, lifetime_s=4 * 3600)
     except (ConfigError, ValidationError) as error:
         _fail(str(error))
 

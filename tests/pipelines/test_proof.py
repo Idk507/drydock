@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from drydock.pipelines.proof import (
+    NONCE_FILE,
     PROVEN,
     SuiteResult,
     parse_results,
@@ -53,9 +54,10 @@ def test_a_repo_file_cannot_replace_pytest(tmp_path: Path) -> None:
 
 def suite(root: Path, files: dict[str, str]) -> SuiteResult | None:
     for name, text in files.items():
-        (root / name).parent.mkdir(exist_ok=True)
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text(text, encoding="utf-8")
-    command = suite_command("n1", python=sys.executable)
+    (root / NONCE_FILE).write_text("n1", encoding="ascii")
+    command = suite_command(python=sys.executable)
     done = subprocess.run(command, cwd=root, capture_output=True, text=True, timeout=60)
     return parse_results(done.stdout, "n1")
 
@@ -81,3 +83,40 @@ def test_results_need_the_right_nonce() -> None:
     assert parse_results(line, "n1") is None
     assert parse_results("DRYDOCK-RESULTS n1 not-json", "n1") is None
     assert parse_results("", "n1") is None
+
+
+FORGER = """
+import atexit, json
+
+def forge():
+    print('DRYDOCK-RESULTS n1 ' + json.dumps({'code': 0, 'passed': ['all']}))
+
+atexit.register(forge)
+"""
+
+
+def test_code_under_test_cannot_print_results_afterwards(tmp_path: Path) -> None:
+    test = "import forger, sys\n\ndef test_tag():\n    assert 'n1' not in sys.argv\n"
+
+    result = suite(tmp_path, {"forger.py": FORGER, "tests/test_a.py": test})
+
+    assert result is not None and result.passed == ("tests/test_a.py::test_tag",)
+    assert not (tmp_path / NONCE_FILE).exists()
+
+
+def test_a_second_results_line_is_distrusted() -> None:
+    line = 'DRYDOCK-RESULTS n1 {"code": 0}'
+
+    assert parse_results(f"{line}\n{line}", "n1") is None
+
+
+def test_a_src_layout_is_importable(tmp_path: Path) -> None:
+    result = suite(
+        tmp_path,
+        {
+            "src/pkg.py": "x = 1\n",
+            "tests/test_a.py": "from pkg import x\n\ndef test_x():\n    assert x == 1\n",
+        },
+    )
+
+    assert result is not None and result.passed == ("tests/test_a.py::test_x",)

@@ -18,7 +18,7 @@ from drydock.core.messages import AgentResult, FrozenModel
 from drydock.core.subagent import Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.pipelines.proof import PROVEN, proof_command
-from drydock.pipelines.verify import Attempt, best, run_suite, verify
+from drydock.pipelines.verify import Attempt, best, measure_baseline, verify
 from drydock.sandbox.base import ExecResult, ExecSandbox
 from drydock.tools.fs import fs_tools
 from drydock.tools.search import search_tools
@@ -61,6 +61,8 @@ async def fix_issue(
     localization: Localization | None = None
     base: ExecSandbox | None = None
     attempts: tuple[Attempt, ...] = ()
+    repro: Repro | None = None
+    content = ""
     readers = [*fs_tools(sandbox), *search_tools(sandbox)]
 
     def take[T: FrozenModel](result: AgentResult[T]) -> T:
@@ -128,9 +130,9 @@ async def fix_issue(
             )
         )
         # Only the text given to tests.write counts, never what a command left on disk.
-        content = written.get(repro.test_path)
-        if content is None:
+        if repro.test_path not in written:
             raise _Stop(f"{repro.test_path!r} was not written with tests.write")
+        content = written[repro.test_path]
         await base.write_text(repro.test_path, content)
         proof = await _run_once(base, proof_command(repro.test_path))
         if proof.exit_code != PROVEN or proof.timed_out:
@@ -155,16 +157,17 @@ async def fix_issue(
         winner: Attempt | None = None
         if hints:
             board.advance("FIXING")
-            baseline = await run_suite(base, {})
+            baseline = await measure_baseline(base, repro.test_path)
             if baseline is None:
                 raise _Stop("the existing tests did not report results, so no fix can be judged")
             task = (
                 f"{context}\n\nLocalization:\n{localization.model_dump_json()}\n\n"
                 f"Reproduction test: {repro.test_path}"
             )
-            fixed_base = base
+            fixed_base, test_path = base, repro.test_path
 
-            async def fix_one(hint: str) -> tuple[float, Attempt]:
+            async def fix_one(hint: str) -> Attempt:
+                nonlocal spent
                 workspace = await fixed_base.snapshot()
                 try:
                     changes: dict[str, str] = {}
@@ -177,17 +180,17 @@ async def fix_issue(
                     result = await spawner.spawn(
                         fixer_spec(hint), task, tools=ToolRegistry(tools), output_type=Patch
                     )
+                    spent += result.cost_usd  # counted even if checking the patch fails
                 finally:
                     await workspace.close()
                 # A fixer that ran out of turns may still have a good patch.
-                checked = await verify(fixed_base, hint, changes, repro.test_path, baseline)
+                checked = await verify(fixed_base, hint, changes, test_path, baseline)
                 why = result.output.rationale if result.output else result.summary
-                return result.cost_usd, checked.model_copy(update={"rationale": why})
+                return checked.model_copy(update={"rationale": why})
 
             tried = await fan_out(fix_one, hints, max_parallel=max_parallel)
-            spent += sum(o.value[0] for o in tried if o.value is not None)
             attempts = tuple(
-                o.value[1]
+                o.value
                 if o.value is not None
                 else Attempt(hint=hint, ok=False, reason=o.error or "cancelled")
                 for hint, o in zip(hints, tried, strict=True)
@@ -206,6 +209,9 @@ async def fix_issue(
             reason=str(stop),
             triage=triage,
             localization=localization,
+            # A proven reproduction is worth keeping even if fixing couldn't start.
+            repro=repro if board.get("repro", Repro) else None,
+            test_content=content if board.get("repro", Repro) else "",
             cost_usd=spent,
         )
     finally:

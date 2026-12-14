@@ -3,7 +3,8 @@
 pytest's exit code 1 is not enough: a missing pytest, a broken fixture or a repo file called
 `pytest.py` all produce it. This script imports pytest before the repo is importable and exits
 with `PROVEN` only if a test body ran and failed. Code under test runs in the same process and
-could still fake that, so a person should read the test, and a fix must also make it pass.
+could still fake that, so a person should read the test (and the diff), and a fix must also make
+it pass.
 """
 
 from pydantic import ValidationError
@@ -13,7 +14,7 @@ from drydock.core.messages import FrozenModel
 PROVEN = 42
 
 _SCRIPT = f"""
-import sys
+import os, sys
 import pytest  # before the repo is on sys.path, so no repo file can stand in for it
 
 class Proof:
@@ -24,6 +25,8 @@ class Proof:
             self.failed = True
 
 sys.path.insert(0, ".")
+if os.path.isdir("src"):
+    sys.path.insert(1, "src")
 proof = Proof()
 code = pytest.main(["-q", "-p", "no:cacheprovider", sys.argv[1]], plugins=[proof])
 sys.exit({PROVEN} if code == 1 and proof.failed else 10 + int(code))
@@ -38,8 +41,15 @@ def proof_command(test_path: str, python: str = "python") -> list[str]:
 _MARK = "DRYDOCK-RESULTS"
 
 _SUITE = f"""
-import contextlib, io, json, sys
+import contextlib, io, json, os, sys
 import pytest  # before the repo is on sys.path, as above
+
+# The tag for the results line is read and deleted before any repo code is imported.
+with open(sys.argv[1], encoding="ascii") as handle:
+    nonce = handle.read().strip()
+os.remove(sys.argv[1])
+paths = sys.argv[2:]
+del sys.argv[1:]
 
 class Results:
     def __init__(self):
@@ -52,19 +62,26 @@ class Results:
             self.passed.add(report.nodeid)
 
 sys.path.insert(0, ".")
+if os.path.isdir("src"):
+    sys.path.insert(1, "src")
 results = Results()
 sink = io.StringIO()
 options = ["-q", "-p", "no:cacheprovider", "--continue-on-collection-errors"]
 with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
-    code = pytest.main(options + sys.argv[2:], plugins=[results])
+    code = pytest.main(options + paths, plugins=[results])
 found = dict(
     code=int(code),
     passed=sorted(results.passed - results.failed),
     failed=sorted(results.failed),
 )
-print()
-print("{_MARK}", sys.argv[1], json.dumps(found))
+out = sys.__stdout__
+out.write(chr(10) + "{_MARK} " + nonce + " " + json.dumps(found) + chr(10))
+out.flush()
+os._exit(0)  # nothing registered by the code under test gets to print after this
 """
+
+# Where the tag is put for the script to pick up, relative to the repo root.
+NONCE_FILE = ".drydock-results-tag"
 
 
 class SuiteResult(FrozenModel):
@@ -73,18 +90,19 @@ class SuiteResult(FrozenModel):
     failed: tuple[str, ...] = ()
 
 
-def suite_command(nonce: str, *paths: str, python: str = "python") -> list[str]:
-    """Run tests (all of them, or `paths`) and report which passed, on a line tagged `nonce`."""
-    return [python, "-P", "-c", _SUITE, nonce, *paths]
+def suite_command(*paths: str, python: str = "python") -> list[str]:
+    """Run tests (all of them, or `paths`) and report which passed. Write a fresh random tag to
+    `NONCE_FILE` first; the report line carries it."""
+    return [python, "-P", "-c", _SUITE, NONCE_FILE, *paths]
 
 
 def parse_results(stdout: str, nonce: str) -> SuiteResult | None:
     """None if the run didn't get as far as reporting (crash, timeout, cut-off output)."""
     prefix = f"{_MARK} {nonce} "
-    for line in reversed(stdout.splitlines()):
-        if line.startswith(prefix):
-            try:
-                return SuiteResult.model_validate_json(line.removeprefix(prefix))
-            except ValidationError:
-                return None
-    return None
+    found = [line for line in stdout.splitlines() if line.startswith(prefix)]
+    if len(found) != 1:  # a second one means something else printed it too
+        return None
+    try:
+        return SuiteResult.model_validate_json(found[0].removeprefix(prefix))
+    except ValidationError:
+        return None

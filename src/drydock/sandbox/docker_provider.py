@@ -225,6 +225,9 @@ class DockerSandbox:
         return "/".join((WORKSPACE, *parts))
 
     async def read_text(self, path: str) -> str:
+        return (await self.read_bytes(path)).decode("utf-8-sig", errors="replace")
+
+    async def read_bytes(self, path: str) -> bytes:
         target = self._inside(path)
         if self._cache is not None:
             data = self._cache.get(target.removeprefix(f"{WORKSPACE}/"))
@@ -240,7 +243,7 @@ class DockerSandbox:
             raise SandboxError(f"{path!r} is larger than {MAX_READ_BYTES} bytes")
         if b"\0" in data:
             raise SandboxError(f"{path!r} looks binary")
-        return data.decode("utf-8-sig", errors="replace")
+        return data
 
     async def list_files(self) -> Sequence[str]:
         if self._cache is not None:
