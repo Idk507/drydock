@@ -19,7 +19,7 @@ from drydock.core.fanout import fan_out
 from drydock.core.messages import AgentResult, FrozenModel
 from drydock.core.subagent import Spawner
 from drydock.core.tools import ToolRegistry
-from drydock.pipelines.proof import NONCE_FILE, is_proven, proof_command
+from drydock.pipelines.proof import is_proven, new_tag_file, proof_command
 from drydock.pipelines.verify import Attempt, best, measure_baseline, verify
 from drydock.sandbox.base import ExecResult, ExecSandbox
 from drydock.tools.fs import fs_tools
@@ -245,8 +245,9 @@ async def _prove(base: ExecSandbox, test_path: str) -> tuple[ExecResult, bool]:
     copy = await base.snapshot()
     try:
         nonce = uuid4().hex
-        await copy.write_text(NONCE_FILE, nonce)
-        result = await copy.exec(proof_command(test_path))
+        tag_file = new_tag_file()
+        await copy.write_text(tag_file, nonce)
+        result = await copy.exec(proof_command(test_path, tag_file))
     finally:
         await copy.close()
     return result, not result.timed_out and is_proven(result.exit_code, result.stdout, nonce)

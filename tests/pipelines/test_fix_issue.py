@@ -18,7 +18,7 @@ from drydock.core.tools import ToolRegistry
 from drydock.llm.client import LLMResponse
 from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines.fix_issue import FixReport, fix_issue
-from drydock.pipelines.proof import NONCE_FILE, PROVEN
+from drydock.pipelines.proof import PROVEN
 from drydock.sandbox.base import ExecResult, SandboxError
 
 
@@ -44,7 +44,7 @@ class MemorySandbox:
 
     async def exec(self, argv: Sequence[str]) -> ExecResult:
         self.ran_against.append(dict(self.files))
-        mark = f"DRYDOCK-PROVEN {self.files.get(NONCE_FILE, '')}"
+        mark = f"DRYDOCK-PROVEN {self.files.get(argv[4] if len(argv) > 4 else '', '')}"
         return ExecResult(exit_code=self.pytest_exit, stdout=f"1 failed\n{mark}\n", stderr="")
 
     async def snapshot(self) -> "MemorySandbox":
@@ -236,9 +236,9 @@ class Suite(MemorySandbox):
     async def exec(self, argv: Sequence[str]) -> ExecResult:
         script = argv[3]
         if "DRYDOCK-RESULTS" not in script:
-            mark = f"DRYDOCK-PROVEN {self.files[NONCE_FILE]}"
+            mark = f"DRYDOCK-PROVEN {self.files[argv[4]]}"
             return ExecResult(exit_code=PROVEN, stdout=f"1 failed\n{mark}\n", stderr="")
-        nonce, paths = self.files[NONCE_FILE], argv[5:]
+        nonce, paths = self.files[argv[4]], argv[5:]
         source = self.files["app.py"]
         passed = [] if "boom" in source else ["tests/test_app.py::test_zero"]
         failed = [] if "a + b" in source else [f"{PATH}::test_x"]
@@ -322,7 +322,6 @@ async def test_the_smallest_accepted_patch_wins(tmp_path: Path) -> None:
         "pytest.py",
         "./app.py",
         "../app.py",
-        NONCE_FILE,
         "hook.pth",
         ".git/config",
     ],
@@ -340,7 +339,8 @@ async def test_a_fixer_cannot_write_tests_or_test_config(path: str) -> None:
 
 def results(sandbox: MemorySandbox, passed: list[str]) -> ExecResult:
     found = {"code": 0, "passed": passed}
-    line = f"DRYDOCK-RESULTS {sandbox.files[NONCE_FILE]} {json.dumps(found)}\n"
+    nonce = next(v for k, v in sandbox.files.items() if k.startswith(".drydock-tag-"))
+    line = f"DRYDOCK-RESULTS {nonce} {json.dumps(found)}\n"
     return ExecResult(exit_code=0, stdout=line, stderr="")
 
 
@@ -403,7 +403,7 @@ class FailsInSuite(Suite):
         if whole_suite and "a + b" in self.files["app.py"]:
             found = {"code": 1, "passed": ["tests/test_app.py::test_zero"]}
             found["failed"] = [f"{PATH}::test_x"]
-            line = f"DRYDOCK-RESULTS {self.files[NONCE_FILE]} {json.dumps(found)}\n"
+            line = f"DRYDOCK-RESULTS {self.files[argv[4]]} {json.dumps(found)}\n"
             return ExecResult(exit_code=0, stdout=line, stderr="")
         return await super().exec(argv)
 

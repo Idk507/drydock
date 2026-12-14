@@ -11,7 +11,7 @@ from difflib import unified_diff
 from uuid import uuid4
 
 from drydock.core.messages import FrozenModel
-from drydock.pipelines.proof import NONCE_FILE, SuiteResult, parse_results, suite_command
+from drydock.pipelines.proof import SuiteResult, new_tag_file, parse_results, suite_command
 from drydock.sandbox.base import ExecSandbox, SandboxError
 
 BOM = chr(0xFEFF)  # the byte-order mark some Windows editors write
@@ -45,8 +45,9 @@ async def run_suite(
         for path, content in changes.items():
             await copy.write_text(path, content)
         nonce = uuid4().hex
-        await copy.write_text(NONCE_FILE, nonce)
-        result = await copy.exec(suite_command(*paths))
+        tag_file = new_tag_file()
+        await copy.write_text(tag_file, nonce)
+        result = await copy.exec(suite_command(tag_file, *paths))
         return None if result.timed_out else parse_results(result.stdout, nonce)
     finally:
         await copy.close()

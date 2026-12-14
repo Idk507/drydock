@@ -12,7 +12,6 @@ from drydock.agents import UNTRUSTED
 from drydock.core.agent import AgentSpec
 from drydock.core.messages import FrozenModel
 from drydock.core.tools import Tool, tool
-from drydock.pipelines.proof import NONCE_FILE
 from drydock.sandbox.base import SKIPPED_DIRS, ExecSandbox, relative_parts
 
 HINTS = {
@@ -28,7 +27,6 @@ _PROTECTED_NAMES = frozenset(
         ".pytest.ini",
         "pytest.toml",
         ".pytest.toml",
-        NONCE_FILE,
         "tox.ini",
         "setup.cfg",
         "pyproject.toml",
