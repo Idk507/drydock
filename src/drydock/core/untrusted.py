@@ -13,8 +13,12 @@ from uuid import uuid4
 MAX_CHARS = 40_000
 
 # A code span or block (kept: the reader sees it), or an HTML comment (hidden from the reader).
+# A comment that opens a line and is never closed hides everything after it.
 _CODE_OR_COMMENT = re.compile(
-    r"(```.*?(?:```|\Z)|~~~.*?(?:~~~|\Z)|`[^`\n]*`)|<!--.*?-->", re.DOTALL
+    r"(```.*?(?:```|\Z)|~~~.*?(?:~~~|\Z)|`[^`\n]*`)"
+    r"|<!--.*?-->"
+    r"|(?m:^)[ ]{0,3}<!--(?!.*?-->).*\Z",
+    re.DOTALL,
 )
 
 

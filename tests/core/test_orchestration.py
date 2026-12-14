@@ -11,6 +11,7 @@ from drydock.core.fanout import fan_out, fan_out_reduce
 from drydock.core.messages import FrozenModel
 from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.tools import ToolRegistry
+from drydock.llm.client import LLMResponse
 from drydock.llm.fake import FakeLLMClient
 
 SPEC = AgentSpec(name="child", system_prompt="s")
@@ -155,3 +156,17 @@ async def test_a_run_out_of_time_starts_no_more_agents() -> None:
 
     assert result.stop_reason == "budget"
     assert client.requests == []
+
+
+async def test_an_agent_still_running_at_the_deadline_is_cancelled() -> None:
+    class Stuck(FakeLLMClient):
+        async def complete(self, *args: object, **kwargs: object) -> LLMResponse:
+            await asyncio.sleep(60)
+            raise AssertionError("not reached")
+
+    spawner = MeteredSpawner(Stuck([]), max_seconds=0.05)
+
+    result = await spawner.spawn(SPEC, "task", tools=ToolRegistry(), output_type=Answer)
+
+    assert result.stop_reason == "budget"
+    assert spawner.spent == [(0.0, False)]

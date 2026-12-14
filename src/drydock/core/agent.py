@@ -77,8 +77,9 @@ class Agent[T: FrozenModel]:
         self._tracer = tracer or Tracer()
         self._sleep = sleep
 
-    async def run(self, task: str) -> AgentResult[T]:
-        run = _Run[T](self, task)
+    async def run(self, task: str, *, ledger: CostLedger | None = None) -> AgentResult[T]:
+        """A caller that may cancel the run passes its own `ledger`, to know what was spent."""
+        run = _Run[T](self, task, ledger or CostLedger())
         self._tracer.event("agent_start", agent=self.spec.name, task=task)
         result = await run.loop()
         self._tracer.event(
@@ -97,14 +98,14 @@ class Agent[T: FrozenModel]:
 class _Run[T: FrozenModel]:
     """The state of one `Agent.run`: conversation, turn count and spend."""
 
-    def __init__(self, agent: Agent[T], task: str) -> None:
+    def __init__(self, agent: Agent[T], task: str, ledger: CostLedger) -> None:
         self.agent = agent
         self.spec = agent.spec
         self.messages = [
             Message(role="system", text=agent.spec.system_prompt),
             Message(role="user", text=task),
         ]
-        self.ledger = CostLedger()
+        self.ledger = ledger
         self.turns = 0
 
     def _definitions(self) -> list[ToolDefinition]:

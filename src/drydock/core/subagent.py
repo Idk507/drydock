@@ -5,6 +5,7 @@ messages; those are only in the trace. `Spawner` holds what every child in a run
 model client and the tracer), so callers name only what differs: spec, tools and output type.
 """
 
+import asyncio
 from dataclasses import dataclass, field
 from time import monotonic
 
@@ -13,6 +14,7 @@ from drydock.core.messages import AgentResult, FrozenModel
 from drydock.core.tools import ToolRegistry
 from drydock.core.trace import Tracer
 from drydock.llm.client import LLMClient
+from drydock.llm.pricing import CostLedger
 
 
 @dataclass(frozen=True)
@@ -21,11 +23,17 @@ class Spawner:
     tracer: Tracer = field(default_factory=Tracer)
 
     async def spawn[T: FrozenModel](
-        self, spec: AgentSpec, task: str, *, tools: ToolRegistry, output_type: type[T]
+        self,
+        spec: AgentSpec,
+        task: str,
+        *,
+        tools: ToolRegistry,
+        output_type: type[T],
+        ledger: CostLedger | None = None,
     ) -> AgentResult[T]:
         """Run one child to completion with a new conversation."""
         agent = Agent(spec, self.client, tools, output_type, tracer=self.tracer)
-        return await agent.run(task)
+        return await agent.run(task, ledger=ledger)
 
 
 @dataclass(frozen=True)
@@ -33,8 +41,9 @@ class MeteredSpawner(Spawner):
     """Adds up what the children cost, so a run that aborts can still say what it spent, and
     holds the whole run to a budget.
 
-    No child starts once the money or time is gone, and each is capped at the money left when it
-    starts. Children running side by side can together overshoot, by no more than their own caps.
+    No child starts once the money or time is gone, a child still running at the deadline is
+    cancelled, and each is capped at the money left when it starts. Children running side by side
+    can together overshoot, by no more than their own caps.
     Models with no known price cost "0.0", so only the time limit and the per-agent token limit
     bound those.
     """
@@ -45,16 +54,42 @@ class MeteredSpawner(Spawner):
     started: float = field(default_factory=monotonic)
 
     async def spawn[T: FrozenModel](
-        self, spec: AgentSpec, task: str, *, tools: ToolRegistry, output_type: type[T]
+        self,
+        spec: AgentSpec,
+        task: str,
+        *,
+        tools: ToolRegistry,
+        output_type: type[T],
+        ledger: CostLedger | None = None,
     ) -> AgentResult[T]:
-        if self.max_seconds is not None and monotonic() - self.started >= self.max_seconds:
-            return _refused(spec, output_type, f"the run's {self.max_seconds:.0f}s are used up")
+        time_up = f"the run's {self.max_seconds or 0:.0f}s are used up"
+        seconds_left = None
+        if self.max_seconds is not None:
+            seconds_left = self.max_seconds - (monotonic() - self.started)
+            if seconds_left <= 0:
+                return _refused(spec, output_type, time_up)
         if self.max_usd is not None:
             left = self.max_usd - self.cost_usd
             if left <= 0:
                 return _refused(spec, output_type, f"the run's ${self.max_usd:.2f} is spent")
             spec = spec.model_copy(update={"max_usd": min(spec.max_usd, left)})
-        result = await super().spawn(spec, task, tools=tools, output_type=output_type)
+        ledger = ledger or CostLedger()
+        try:
+            async with asyncio.timeout(seconds_left) as deadline:
+                result = await super().spawn(
+                    spec, task, tools=tools, output_type=output_type, ledger=ledger
+                )
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+            self.tracer.event("agent_cancelled", agent=spec.name, reason=time_up)
+            result = _refused(spec, output_type, time_up).model_copy(
+                update={
+                    "usage": ledger.usage,
+                    "cost_usd": ledger.total_usd,
+                    "unpriced": bool(ledger.unpriced_models),
+                }
+            )
         self.spent.append((result.cost_usd, result.unpriced))
         return result
 
