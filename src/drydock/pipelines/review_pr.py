@@ -20,6 +20,7 @@ from drydock.core.subagent import Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.core.trace import redact
 from drydock.core.untrusted import MAX_CHARS, fenced, visible
+from drydock.pipelines.lint_hints import lint_hints
 from drydock.sandbox.base import ExecSandbox, SandboxError, is_secret_path, path_matches
 from drydock.tools.fs import fs_tools
 from drydock.tools.search import search_tools
@@ -182,6 +183,11 @@ async def review_pr(
     task = f"Changed files:\n{fenced('files', listing)}\n\nThe change:\n{fenced('diff', shown)}"
     if rules:
         task += f"\n\nThis repository's review rules:\n{fenced('rules', rules)}"
+    if hints := await lint_hints(sandbox, files):
+        task += (
+            "\n\nLeads from a linter on the added lines. Each may be wrong or beside the point: "
+            f"check it against the code before reporting anything.\n{fenced('lint', hints)}"
+        )
 
     angles = ("correctness",) if depth == "quick" else tuple(ANGLES)
     reviews = await fan_out(
