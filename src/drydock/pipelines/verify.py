@@ -6,7 +6,7 @@ change is within the size budget. Among accepted patches the smallest wins.
 """
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from difflib import unified_diff
 from uuid import uuid4
 
@@ -41,6 +41,7 @@ class Baseline(FrozenModel):
 
     passed: frozenset[str]  # passed both times it was run, so a flaky test isn't held to it
     repro_failed: frozenset[str]  # the reproduction's failing tests: a fix must make these pass
+    still_broken: frozenset[str] = frozenset()  # uncollectable files a fix is not asked to mend
 
 
 async def run_suite(
@@ -69,6 +70,7 @@ async def measure_baseline(base: ExecSandbox, test_path: str) -> Baseline | None
     return Baseline(
         passed=frozenset(first.passed) & frozenset(second.passed),
         repro_failed=frozenset(repro.failed),
+        still_broken=frozenset(first.broken) | frozenset(second.broken),
     )
 
 
@@ -76,10 +78,11 @@ async def verify(
     base: ExecSandbox,
     hint: str,
     changes: Mapping[str, str],
-    test_path: str,
+    test_paths: str | Sequence[str],
     baseline: Baseline,
 ) -> Attempt:
-    """`base` is the unfixed code plus the reproduction test."""
+    """`base` is the unfixed code plus the failing tests, found in `test_paths`."""
+    paths = [test_paths] if isinstance(test_paths, str) else list(test_paths)
     files_before, unreadable = await _originals(base, changes)
     # Keep each file's line endings and byte-order mark: a model writes plain "\n".
     changes = {path: _like(files_before.get(path), text) for path, text in changes.items()}
@@ -104,9 +107,11 @@ async def verify(
         return attempt(f"can't patch {unreadable}: it isn't readable UTF-8 text")
     if not files:
         return attempt("no source file was changed")
+    if set(changes) & {path.split("::")[0] for path in paths}:
+        return attempt("it changes the failing test itself")
     if files > MAX_CHANGED_FILES or lines > MAX_CHANGED_LINES:
         return attempt(f"too large: {lines} lines in {files} files")
-    repro = await run_suite(base, changes, test_path)
+    repro = await run_suite(base, changes, *paths)
     # A skipped test isn't a passing one: every test that failed before must now pass.
     if repro is None or repro.code != 0 or not baseline.repro_failed <= set(repro.passed):
         return attempt("the reproduction test does not pass")
@@ -115,6 +120,11 @@ async def verify(
         return attempt("the test suite did not report its results")
     if not baseline.repro_failed <= set(after.passed):
         return attempt("the reproduction test does not pass when the whole suite runs")
+    if unimportable := set(after.broken) - baseline.still_broken:
+        return attempt(f"test files can't be collected, e.g. {min(unimportable)}")
+    # A session-level failure (coverage gate, plugin error) leaves CI red with nothing to name.
+    if after.code not in (0, 5) and not (after.failed or after.broken):
+        return attempt(f"pytest still fails (exit {after.code}) with no failing test")
     broken = baseline.passed - set(after.passed)
     if broken:
         again = await run_suite(base, changes)  # once more, in case one is flaky

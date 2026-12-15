@@ -1,0 +1,95 @@
+"""CI is red: find the tests that fail here too, and fix the code so they pass.
+
+No model decides what is broken. The suite is run twice on the unchanged code: a test that
+failed both times is broken, one that failed once is flaky and nobody is asked to "fix" it.
+The patch is judged the same way as for an issue (`verify`).
+"""
+
+from typing import Literal
+
+from drydock.agents.fixer import HINTS
+from drydock.core.messages import FrozenModel
+from drydock.core.subagent import Spawner
+from drydock.core.untrusted import fenced
+from drydock.pipelines.fixers import run_fixers
+from drydock.pipelines.verify import Attempt, Baseline, best, run_suite
+from drydock.sandbox.base import ExecSandbox
+
+Outcome = Literal["VERIFIED", "NO_VALID_FIX", "NOTHING_FAILS", "CANNOT_JUDGE"]
+MAX_NAMED = 50
+MAX_LOG = 8_000
+_PASSED_OR_EMPTY = (0, 5)  # pytest: all passed, or no tests collected
+
+
+class CiReport(FrozenModel):
+    outcome: Outcome
+    reason: str = ""
+    failing: tuple[str, ...] = ()
+    flaky: tuple[str, ...] = ()
+    fix: Attempt | None = None
+    attempts: tuple[Attempt, ...] = ()
+    cost_usd: float = 0.0
+
+
+async def fix_ci(
+    sandbox: ExecSandbox,
+    spawner: Spawner,
+    *,
+    log: str = "",
+    hints: tuple[str, ...] = tuple(HINTS),
+    max_parallel: int = 4,
+) -> CiReport:
+    """`sandbox` holds the failing commit. `log` is the CI output, if there is one."""
+    first = await run_suite(sandbox, {})
+    second = await run_suite(sandbox, {})
+    if first is None or second is None:
+        return CiReport(outcome="CANNOT_JUDGE", reason="the tests did not report results")
+    # A file that can't be imported is as red as a failing test.
+    red_first, red_second = {*first.failed, *first.broken}, {*second.failed, *second.broken}
+    failing = sorted(red_first & red_second)
+    flaky = tuple(sorted(red_first ^ red_second))
+    if "" in failing:
+        return CiReport(outcome="CANNOT_JUDGE", reason="pytest could not collect the project")
+    if not failing:
+        for run in (first, second):
+            if run.code not in _PASSED_OR_EMPTY and not (run.failed or run.broken):
+                return CiReport(
+                    outcome="CANNOT_JUDGE",
+                    reason=f"pytest failed (exit {run.code}) without a failing test",
+                )
+        why = "only flaky tests failed" if flaky else "every test passes here"
+        return CiReport(outcome="NOTHING_FAILS", reason=why, flaky=flaky)
+
+    task = f"These tests fail:\n{fenced('tests', chr(10).join(failing[:MAX_NAMED]))}"
+    if log:
+        task += f"\n\nThe end of the CI log:\n{fenced('output', log[-MAX_LOG:])}"
+    baseline = Baseline(
+        passed=frozenset(first.passed) & frozenset(second.passed),
+        repro_failed=frozenset(set(first.failed) & set(second.failed)),
+    )
+    cost = 0.0
+
+    def spent(usd: float) -> None:
+        nonlocal cost
+        cost += usd
+
+    attempts = await run_fixers(
+        sandbox,
+        spawner,
+        task,
+        baseline,
+        failing,  # these tests alone: a flaky neighbour in the same file must not reject a fix
+        hints=hints,
+        max_parallel=max_parallel,
+        spent=spent,
+    )
+    winner = best(list(attempts))
+    return CiReport(
+        outcome="VERIFIED" if winner else "NO_VALID_FIX",
+        reason="" if winner else "no patch passed verification (tests can't be edited)",
+        failing=tuple(failing),
+        flaky=flaky,
+        fix=winner,
+        attempts=attempts,
+        cost_usd=cost,
+    )

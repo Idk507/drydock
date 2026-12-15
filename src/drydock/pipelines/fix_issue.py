@@ -9,7 +9,7 @@ acceptable patch at NO_VALID_FIX. The user's repository is never changed; the fi
 from uuid import uuid4
 
 from drydock.agents.explorer import STRATEGIES, Candidates, explorer_spec
-from drydock.agents.fixer import HINTS, Patch, fixer_spec, write_file_tool
+from drydock.agents.fixer import HINTS
 from drydock.agents.localizer import LOCALIZER, Localization, merge_candidates
 from drydock.agents.repro_judge import REPRO_JUDGE, Judgement
 from drydock.agents.reproducer import REPRODUCER, Repro, write_test_tool
@@ -20,8 +20,9 @@ from drydock.core.messages import AgentResult, FrozenModel
 from drydock.core.subagent import Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.core.untrusted import fenced, without_hidden_comments
+from drydock.pipelines.fixers import run_fixers
 from drydock.pipelines.proof import is_proven, new_tag_file, proof_command
-from drydock.pipelines.verify import Attempt, best, measure_baseline, verify
+from drydock.pipelines.verify import Attempt, best, measure_baseline
 from drydock.sandbox.base import ExecResult, ExecSandbox
 from drydock.tools.fs import fs_tools
 from drydock.tools.search import search_tools
@@ -170,36 +171,20 @@ async def fix_issue(
                 f"{context}\n\nLocalization:\n{localization.model_dump_json()}\n\n"
                 f"Reproduction test: {repro.test_path}"
             )
-            fixed_base, test_path = base, repro.test_path
 
-            async def fix_one(hint: str) -> Attempt:
+            def add(usd: float) -> None:
                 nonlocal spent
-                workspace = await fixed_base.snapshot()
-                try:
-                    changes: dict[str, str] = {}
-                    tools = [
-                        *fs_tools(workspace),
-                        *search_tools(workspace),
-                        write_file_tool(workspace, changes),
-                        *shell_tools(workspace),
-                    ]
-                    result = await spawner.spawn(
-                        fixer_spec(hint), task, tools=ToolRegistry(tools), output_type=Patch
-                    )
-                    spent += result.cost_usd  # counted even if checking the patch fails
-                finally:
-                    await workspace.close()
-                # A fixer that ran out of turns may still have a good patch.
-                checked = await verify(fixed_base, hint, changes, test_path, baseline)
-                why = result.output.rationale if result.output else result.summary
-                return checked.model_copy(update={"rationale": why})
+                spent += usd
 
-            tried = await fan_out(fix_one, hints, max_parallel=max_parallel)
-            attempts = tuple(
-                o.value
-                if o.value is not None
-                else Attempt(hint=hint, ok=False, reason=o.error or "cancelled")
-                for hint, o in zip(hints, tried, strict=True)
+            attempts = await run_fixers(
+                base,
+                spawner,
+                task,
+                baseline,
+                (repro.test_path,),
+                hints=hints,
+                max_parallel=max_parallel,
+                spent=add,
             )
             winner = best(list(attempts))
             if winner is None:

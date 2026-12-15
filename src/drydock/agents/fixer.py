@@ -33,9 +33,11 @@ _PROTECTED_NAMES = frozenset(
         "pytest.py",
         "sitecustomize.py",
         "usercustomize.py",
+        "test.py",
+        "tests.py",
     }
 )
-_PROTECTED_DIRS = frozenset({"tests", "test", "pytest", "_pytest"}) | SKIPPED_DIRS
+_PROTECTED_DIRS = frozenset({"tests", "test", "testing", "pytest", "_pytest"}) | SKIPPED_DIRS
 
 
 class Patch(FrozenModel):

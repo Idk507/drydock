@@ -1,0 +1,56 @@
+"""Run several fixers side by side, each in its own copy, and check what each one changed."""
+
+from collections.abc import Callable, Sequence
+
+from drydock.agents.fixer import Patch, fixer_spec, write_file_tool
+from drydock.core.fanout import fan_out
+from drydock.core.subagent import Spawner
+from drydock.core.tools import ToolRegistry
+from drydock.pipelines.verify import Attempt, Baseline, verify
+from drydock.sandbox.base import ExecSandbox
+from drydock.tools.fs import fs_tools
+from drydock.tools.search import search_tools
+from drydock.tools.shell import shell_tools
+
+
+async def run_fixers(
+    base: ExecSandbox,
+    spawner: Spawner,
+    task: str,
+    baseline: Baseline,
+    test_paths: Sequence[str],
+    *,
+    hints: Sequence[str],
+    max_parallel: int,
+    spent: Callable[[float], None],
+) -> tuple[Attempt, ...]:
+    """One attempt per hint, in order. `base` holds the unfixed code and the failing tests."""
+
+    async def fix_one(hint: str) -> Attempt:
+        workspace = await base.snapshot()
+        try:
+            changes: dict[str, str] = {}
+            tools = [
+                *fs_tools(workspace),
+                *search_tools(workspace),
+                write_file_tool(workspace, changes),
+                *shell_tools(workspace),
+            ]
+            result = await spawner.spawn(
+                fixer_spec(hint), task, tools=ToolRegistry(tools), output_type=Patch
+            )
+            spent(result.cost_usd)  # counted even if checking the patch fails
+        finally:
+            await workspace.close()
+        # A fixer that ran out of turns may still have a good patch.
+        checked = await verify(base, hint, changes, test_paths, baseline)
+        why = result.output.rationale if result.output else result.summary
+        return checked.model_copy(update={"rationale": why})
+
+    tried = await fan_out(fix_one, hints, max_parallel=max_parallel)
+    return tuple(
+        o.value
+        if o.value is not None
+        else Attempt(hint=hint, ok=False, reason=o.error or "cancelled")
+        for hint, o in zip(hints, tried, strict=True)
+    )

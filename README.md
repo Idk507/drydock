@@ -114,6 +114,16 @@ uv run drydock eval --case pagination
 The pipeline is tested end to end with real pytest and `git apply` and a scripted model, and the
 sandbox passes on real Docker. It has not yet been run with a real model.
 
+## Red tests in CI (`drydock fix-ci`)
+
+```powershell
+uv run drydock fix-ci --repo C:\path\to\project --log-file ci.log
+```
+
+Runs the suite twice to find what really fails (a test that failed once is reported as flaky, not
+"fixed"), lets three fixers try, and accepts a patch only if those tests pass and nothing else
+breaks. It can't edit tests or configuration, and it pushes nothing: you get a diff.
+
 ## Review a change (`drydock review`)
 
 Four reviewers read a diff from different angles (correctness, security, tests, maintainability).

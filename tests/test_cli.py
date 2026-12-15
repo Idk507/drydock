@@ -1,5 +1,6 @@
 """Tests for `drydock ask`, with the scripted fake model. No network, no real `.env`."""
 
+import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -281,3 +282,23 @@ def test_writing_to_github_needs_the_number_before_anything_runs(
 
     assert result.exit_code == 2
     assert "needs --github and" in result.output
+
+
+def test_a_run_past_its_time_is_stopped_even_between_agents(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use(monkeypatch, FakeLLMClient([]))
+    monkeypatch.setenv("DRYDOCK_RUN_MAX_MINUTES", "0.001")
+    monkeypatch.setattr(cli, "GRACE_S", 0.0)
+    sandbox = AsyncMock()
+    monkeypatch.setattr(cli.DockerSandbox, "create", AsyncMock(return_value=sandbox))
+
+    async def slow(*args: object, **kwargs: object) -> None:
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(cli, "fix_ci", slow)
+
+    result = runner.invoke(cli.app, ["fix-ci", "--repo", str(repo)])
+
+    assert result.exit_code == 2 and "DRYDOCK_RUN_MAX_MINUTES" in result.output
+    sandbox.close.assert_awaited_once()
