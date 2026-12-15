@@ -271,6 +271,7 @@ class AgentResult[T: FrozenModel](FrozenModel):
     summary: str  # a short note for the parent, also shown in reports
     usage: Usage = Usage()
     cost_usd: NonNegativeFloat = 0.0
+    unpriced: bool = False  # some calls had no known price, so `cost_usd` leaves them out
     turns: NonNegativeInt = 0
 
     @model_validator(mode="after")

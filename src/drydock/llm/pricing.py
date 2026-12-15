@@ -132,3 +132,10 @@ class CostLedger:
     def unpriced_models(self) -> frozenset[str]:
         """Models used that have no price, so `total_usd` leaves them out."""
         return frozenset(self._unpriced)
+
+
+def cost_text(usd: float, unpriced: bool) -> str:
+    """For people. A call with no known price is never shown as free."""
+    if not unpriced:
+        return f"${usd:.4f}"
+    return f"over ${usd:.4f} (some calls unpriced)" if usd else "unknown"

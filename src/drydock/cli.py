@@ -1,4 +1,4 @@
-"""The `drydock` command: `ask` (a read-only question) and `fix` (reproduce an issue).
+"""The `drydock` command: `ask` (a question), `fix` (an issue) and `eval` (the seeded bugs).
 
 uv run drydock ask --repo . --i-know-this-is-unsafe "Where is the agent loop implemented?"
 """
@@ -7,6 +7,7 @@ import asyncio
 import sys
 import unicodedata
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated, Never
 
 import typer
@@ -16,11 +17,14 @@ from drydock.config import ConfigError, ModelTier, Settings
 from drydock.core.agent import Agent, AgentSpec, Answer
 from drydock.core.blackboard import Blackboard
 from drydock.core.messages import AgentResult
-from drydock.core.subagent import Spawner
+from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.core.trace import Tracer, new_run_id, redact
+from drydock.eval.run import CaseResult, evaluate, summary
+from drydock.eval.seeded_bugs import CASES, SeededBug
 from drydock.llm.client import LLMError
 from drydock.llm.factory import create_client
+from drydock.llm.pricing import cost_text
 from drydock.pipelines.fix_issue import FixReport, fix_issue
 from drydock.sandbox.base import SandboxError
 from drydock.sandbox.docker_provider import DockerSandbox
@@ -137,12 +141,13 @@ def fix(
     try:
         tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
         board = Blackboard.open(settings.runs_dir, run_id)
+        spawner = MeteredSpawner(client, tracer)
         report = asyncio.run(
             _fix(
                 issue,
                 repo,
                 policy,
-                Spawner(client, tracer),
+                spawner,
                 board,
                 exclude=[settings.runs_dir],
             )
@@ -167,7 +172,8 @@ def fix(
         patch.write_text(report.fix.diff, encoding="utf-8", errors="replace", newline="\n")
         typer.echo(f"\n{_printable(redact(report.fix.diff, secrets))}")
         typer.echo(f"Patch saved to: {patch}")
-    typer.echo(f"\ncost ${report.cost_usd:.4f}; run: {settings.runs_dir / run_id}", err=True)
+    cost = cost_text(report.cost_usd, spawner.unpriced)
+    typer.echo(f"\ncost {cost}; run: {settings.runs_dir / run_id}", err=True)
     if report.stage != "VERIFIED":
         raise typer.Exit(1)
 
@@ -186,6 +192,51 @@ async def _fix(
         return await fix_issue(issue, sandbox, spawner, board)
     finally:
         await sandbox.close()
+
+
+@app.command(name="eval")
+def eval_command(
+    case: Annotated[
+        list[str] | None, typer.Option("--case", help="Run only these (repeatable)")
+    ] = None,
+    image: Annotated[str, typer.Option(help="Sandbox image")] = "drydock-sandbox",
+) -> None:
+    """Run `fix` on ten small planted bugs and report how many it really fixes.
+    This calls your model many times: start with one --case."""
+    _tolerant_output()
+    names = {c.name for c in CASES}
+    unknown = sorted(set(case or ()) - names)
+    if unknown:
+        _fail(f"no such case: {', '.join(unknown)}; choose from {', '.join(sorted(names))}")
+    cases = [c for c in CASES if not case or c.name in case]
+    try:
+        settings = Settings()
+        client = create_client(settings)
+        policy = SandboxPolicy(image=image, exec_timeout_s=600, lifetime_s=4 * 3600)
+    except (ConfigError, ValidationError) as error:
+        _fail(str(error))
+
+    secrets = _secret_values(settings)
+    run_id = new_run_id()
+    try:
+        tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
+        with TemporaryDirectory(prefix="drydock-eval-") as workdir:
+            results = asyncio.run(
+                _eval(cases, policy, Spawner(client, tracer), settings.runs_dir, Path(workdir))
+            )
+    except OSError as error:
+        _fail(redact(str(error), secrets))
+    typer.echo(_printable(redact(summary(results), secrets)))
+    typer.echo(f"trace: {tracer.path}", err=True)
+
+
+async def _eval(
+    cases: list[SeededBug], policy: SandboxPolicy, spawner: Spawner, runs_dir: Path, workdir: Path
+) -> list[CaseResult]:
+    async def create(source: Path) -> DockerSandbox:
+        return await DockerSandbox.create(source, policy)
+
+    return await evaluate(cases, create, spawner, runs_dir, workdir)
 
 
 def _report(result: AgentResult[Answer], tracer: Tracer, secrets: list[str]) -> None:

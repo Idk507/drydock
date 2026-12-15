@@ -7,7 +7,10 @@ from typer.testing import CliRunner
 
 from drydock import cli
 from drydock.core.blackboard import Stage
+from drydock.core.subagent import MeteredSpawner
 from drydock.core.trace import read_trace
+from drydock.eval.run import CaseResult
+from drydock.eval.seeded_bugs import SeededBug
 from drydock.llm.client import LLMError
 from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines.fix_issue import FixReport
@@ -153,3 +156,46 @@ def test_fix_refuses_a_bad_image_name(
     result = runner.invoke(cli.app, [*_fix_args(repo, "it breaks"), f"--image={image}"])
 
     assert result.exit_code == 2 and "Error:" in result.output
+
+
+def test_eval_runs_the_chosen_case(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[str] = []
+
+    async def fake_evaluate(cases: list[SeededBug], *args: object) -> list[CaseResult]:
+        seen.extend(case.name for case in cases)
+        return [CaseResult(name=cases[0].name, stage="VERIFIED", resolved=True)]
+
+    use(monkeypatch, FakeLLMClient([]))
+    monkeypatch.setattr(cli, "evaluate", fake_evaluate)
+
+    result = runner.invoke(cli.app, ["eval", "--case", "median"])
+
+    assert result.exit_code == 0 and seen == ["median"]
+    assert "resolved 1/1" in result.output
+
+
+def test_eval_refuses_an_unknown_case(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    use(monkeypatch, FakeLLMClient([]))
+
+    result = runner.invoke(cli.app, ["eval", "--case", "nope"])
+
+    assert result.exit_code == 2 and "no such case" in result.output
+
+
+def test_fix_does_not_call_unpriced_spend_free(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def create(*args: object, **kwargs: object) -> _NoContainer:
+        return _NoContainer()
+
+    async def pipeline(
+        issue: str, sandbox: object, spawner: MeteredSpawner, board: object
+    ) -> object:
+        spawner.spent.append((0.0, True))
+        return FixReport(stage="NEEDS_INFO", reason="why")
+
+    use(monkeypatch, FakeLLMClient([]))
+    monkeypatch.setattr(cli.DockerSandbox, "create", create)
+    monkeypatch.setattr(cli, "fix_issue", pipeline)
+
+    result = runner.invoke(cli.app, _fix_args(repo, "it breaks"))
+
+    assert "cost unknown" in result.output
