@@ -1,11 +1,13 @@
 """The fix_issue pipeline with a scripted model and an in-memory sandbox. Nothing is executed."""
 
+import json
 from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
 
 from drydock.agents.explorer import Candidate, Candidates
+from drydock.agents.fixer import write_file_tool
 from drydock.agents.localizer import merge_candidates
 from drydock.agents.reproducer import write_test_tool
 from drydock.core.agent import SUBMIT_TOOL
@@ -34,12 +36,16 @@ class MemorySandbox:
     async def list_files(self) -> Sequence[str]:
         return sorted(self.files)
 
+    async def read_bytes(self, path: str) -> bytes:
+        return (await self.read_text(path)).encode("utf-8")
+
     async def write_text(self, path: str, text: str) -> None:
         self.files[path] = text
 
     async def exec(self, argv: Sequence[str]) -> ExecResult:
         self.ran_against.append(dict(self.files))
-        return ExecResult(exit_code=self.pytest_exit, stdout="1 failed", stderr="")
+        mark = f"DRYDOCK-PROVEN {self.files.get(argv[4] if len(argv) > 4 else '', '')}"
+        return ExecResult(exit_code=self.pytest_exit, stdout=f"1 failed\n{mark}\n", stderr="")
 
     async def snapshot(self) -> "MemorySandbox":
         copy = MemorySandbox(self.pytest_exit)
@@ -81,6 +87,7 @@ async def run(
         Spawner(FakeLLMClient(replies)),
         board,
         strategies=("symbols",),
+        hints=(),
     )
     return report, board
 
@@ -211,3 +218,212 @@ async def test_a_failure_for_another_reason_is_rejected(tmp_path: Path) -> None:
 
     assert (report.stage, board.stage) == ("NEEDS_INFO", "NEEDS_INFO")
     assert "asserts False" in report.reason and report.repro is None
+
+
+# --- Fixing and verifying ---
+
+
+def patched(content: str, rationale: str = "use plus") -> list[LLMResponse]:
+    return [
+        FakeLLMClient.tool_call("fs.write", path="app.py", content=content),
+        submit(rationale=rationale),
+    ]
+
+
+class Suite(MemorySandbox):
+    """Pretends to run pytest: the repro passes once `+` is used; "boom" breaks an old test."""
+
+    async def exec(self, argv: Sequence[str]) -> ExecResult:
+        script = argv[3]
+        if "DRYDOCK-RESULTS" not in script:
+            mark = f"DRYDOCK-PROVEN {self.files[argv[4]]}"
+            return ExecResult(exit_code=PROVEN, stdout=f"1 failed\n{mark}\n", stderr="")
+        nonce, paths = self.files[argv[4]], argv[5:]
+        source = self.files["app.py"]
+        passed = [] if "boom" in source else ["tests/test_app.py::test_zero"]
+        failed = [] if "a + b" in source else [f"{PATH}::test_x"]
+        if not failed:
+            passed.append(f"{PATH}::test_x")
+        if paths:
+            passed = [name for name in passed if name.startswith(PATH)]
+        found = {"code": int(bool(failed)), "passed": passed, "failed": failed}
+        return ExecResult(
+            exit_code=0, stdout=f"\nDRYDOCK-RESULTS {nonce} {json.dumps(found)}\n", stderr=""
+        )
+
+    async def snapshot(self) -> "Suite":
+        copy = Suite()
+        copy.files = dict(self.files)
+        return copy
+
+
+GOOD = "def add(a, b):\n    return a + b\n"
+
+
+async def fix(
+    tmp_path: Path, hints: tuple[str, ...], replies: list[LLMResponse]
+) -> tuple[FixReport, Suite]:
+    sandbox = Suite()
+    report = await fix_issue(
+        "add(1, 1) returns 0",
+        sandbox,
+        Spawner(FakeLLMClient([*script(), *replies])),
+        Blackboard.open(tmp_path, "r"),
+        strategies=("symbols",),
+        hints=hints,
+        max_parallel=1,
+    )
+    return report, sandbox
+
+
+async def test_a_verified_fix_is_a_diff_and_the_repo_is_untouched(tmp_path: Path) -> None:
+    report, sandbox = await fix(tmp_path, ("minimal",), patched(GOOD))
+
+    assert report.stage == "VERIFIED" and report.fix is not None
+    assert "-    return a - b\n+    return a + b\n" in report.fix.diff
+    assert (report.fix.changed_files, report.fix.changed_lines) == (1, 2)
+    assert report.fix.rationale == "use plus"
+    assert "a - b" in sandbox.files["app.py"]
+
+
+@pytest.mark.parametrize(
+    ("content", "why"),
+    [
+        ("def add(a, b):\n    return a * b\n", "does not pass"),
+        ("# boom\ndef add(a, b):\n    return a + b\n", "broke 1 passing test"),
+        (GOOD + "x = 1\n" * 300, "too large"),
+        ("def add(a, b):\n    return a - b\n", "no source file was changed"),
+    ],
+    ids=["wrong", "breaks-another", "too-big", "no-change"],
+)
+async def test_bad_patches_are_rejected(tmp_path: Path, content: str, why: str) -> None:
+    report, _ = await fix(tmp_path, ("minimal",), patched(content))
+
+    assert report.stage == "NO_VALID_FIX" and report.fix is None
+    assert why in report.attempts[0].reason
+
+
+async def test_the_smallest_accepted_patch_wins(tmp_path: Path) -> None:
+    bigger = "# adds\n# two numbers\n" + GOOD
+
+    report, _ = await fix(tmp_path, ("minimal", "root-cause"), [*patched(bigger), *patched(GOOD)])
+
+    assert report.fix is not None and report.fix.hint == "root-cause"
+    assert [a.ok for a in report.attempts] == [True, True]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "tests/test_app.py",
+        "conftest.py",
+        "pkg/test_thing.py",
+        "pyproject.toml",
+        "pytest.py",
+        "./app.py",
+        "../app.py",
+        "hook.pth",
+        ".git/config",
+    ],
+)
+async def test_a_fixer_cannot_write_tests_or_test_config(path: str) -> None:
+    changes: dict[str, str] = {}
+    registry = ToolRegistry([write_file_tool(MemorySandbox(), changes)])
+
+    result = await registry.run(
+        ToolCall(id="c", name="fs.write", arguments={"path": path, "content": "x"})
+    )
+
+    assert result.is_error and changes == {}
+
+
+def results(sandbox: MemorySandbox, passed: list[str]) -> ExecResult:
+    found = {"code": 0, "passed": passed}
+    nonce = next(v for k, v in sandbox.files.items() if k.startswith(".drydock-tag-"))
+    line = f"DRYDOCK-RESULTS {nonce} {json.dumps(found)}\n"
+    return ExecResult(exit_code=0, stdout=line, stderr="")
+
+
+class Skips(Suite):
+    """A patch that makes the reproduction skip itself: nothing fails, but it doesn't pass."""
+
+    async def exec(self, argv: Sequence[str]) -> ExecResult:
+        if "DRYDOCK-RESULTS" in argv[3] and "skip" in self.files["app.py"]:
+            return results(self, ["tests/test_app.py::test_zero"])
+        return await super().exec(argv)
+
+    async def snapshot(self) -> "Skips":
+        copy = Skips()
+        copy.files = dict(self.files)
+        return copy
+
+
+class NoResults(Suite):
+    async def exec(self, argv: Sequence[str]) -> ExecResult:
+        if "DRYDOCK-RESULTS" in argv[3]:
+            return ExecResult(exit_code=1, stdout="", stderr="boom")
+        return await super().exec(argv)
+
+    async def snapshot(self) -> "NoResults":
+        copy = NoResults()
+        copy.files = dict(self.files)
+        return copy
+
+
+async def fix_with(tmp_path: Path, sandbox: Suite, replies: list[LLMResponse]) -> FixReport:
+    return await fix_issue(
+        "add(1, 1) returns 0",
+        sandbox,
+        Spawner(FakeLLMClient([*script(), *replies])),
+        Blackboard.open(tmp_path, "r"),
+        strategies=("symbols",),
+        hints=("minimal",),
+    )
+
+
+async def test_a_skipped_reproduction_is_not_a_pass(tmp_path: Path) -> None:
+    report = await fix_with(tmp_path, Skips(), patched("# skip\n" + GOOD))
+
+    assert report.stage == "NO_VALID_FIX"
+    assert "does not pass" in report.attempts[0].reason
+
+
+async def test_a_reproduction_is_kept_when_fixing_cannot_start(tmp_path: Path) -> None:
+    report = await fix_with(tmp_path, NoResults(), [])
+
+    assert report.stage == "NO_VALID_FIX" and report.repro is not None
+    assert report.test_content == "def test_x(): ..."
+
+
+class FailsInSuite(Suite):
+    """The reproduction passes on its own but fails alongside the other tests."""
+
+    async def exec(self, argv: Sequence[str]) -> ExecResult:
+        whole_suite = "DRYDOCK-RESULTS" in argv[3] and len(argv) == 5
+        if whole_suite and "a + b" in self.files["app.py"]:
+            found = {"code": 1, "passed": ["tests/test_app.py::test_zero"]}
+            found["failed"] = [f"{PATH}::test_x"]
+            line = f"DRYDOCK-RESULTS {self.files[argv[4]]} {json.dumps(found)}\n"
+            return ExecResult(exit_code=0, stdout=line, stderr="")
+        return await super().exec(argv)
+
+    async def snapshot(self) -> "FailsInSuite":
+        copy = FailsInSuite()
+        copy.files = dict(self.files)
+        return copy
+
+
+async def test_the_reproduction_must_also_pass_with_the_others(tmp_path: Path) -> None:
+    report = await fix_with(tmp_path, FailsInSuite(), patched(GOOD))
+
+    assert report.stage == "NO_VALID_FIX"
+    assert "whole suite" in report.attempts[0].reason
+
+
+@pytest.mark.parametrize("kind", ["feature", "question", "other"])
+async def test_only_bugs_are_reproduced(tmp_path: Path, kind: str) -> None:
+    replies = script(triage={**TRIAGE, "type": kind})[:1]
+
+    report, _ = await run(tmp_path, MemorySandbox(), replies)
+
+    assert report.stage == "NEEDS_INFO" and f"a {kind}, not a bug" in report.reason

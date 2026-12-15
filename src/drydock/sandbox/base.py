@@ -136,6 +136,10 @@ class Sandbox(Protocol):
 class ExecSandbox(Sandbox, Protocol):
     """A sandbox that isolates well enough to change files and run code."""
 
+    async def read_bytes(self, path: str) -> bytes:
+        """The file exactly as stored, with the same refusals and size limit as `read_text`."""
+        ...
+
     async def write_text(self, path: str, text: str) -> None: ...
 
     async def exec(self, argv: Sequence[str]) -> ExecResult:
