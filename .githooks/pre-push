@@ -1,0 +1,4 @@
+#!/bin/sh
+# Blocks a push that would publish a secret. Enable once per clone:
+#   git config core.hooksPath .githooks
+exec uv run python scripts/check_secrets.py

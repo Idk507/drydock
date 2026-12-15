@@ -6,10 +6,12 @@ import pytest
 from pydantic import ValidationError
 
 from drydock.config import (
+    ANTHROPIC_MODELS,
     DRYDOCK_ROOT,
     ENV_FILE,
     PRESETS,
     ConfigError,
+    LLMEndpoint,
     Settings,
     resolve_env_file,
 )
@@ -19,11 +21,15 @@ ENV_NAMES = [
     "OPENAI_API_KEY",
     "HF_TOKEN",
     "NEBIUS_API_KEY",
+    "NVIDIA_API_KEY",
     "TAVILY_API_KEY",
     "GITHUB_TOKEN",
     "DRYDOCK_LLM_PROVIDER",
     "DRYDOCK_LLM_BASE_URL",
     "DRYDOCK_LLM_API_KEY",
+    "DRYDOCK_MODEL_FAST",
+    "DRYDOCK_MODEL_STANDARD",
+    "DRYDOCK_MODEL_STRONG",
     "DRYDOCK_RUNS_DIR",
     "DRYDOCK_LOG_LEVEL",
     "RUNS_DIR",
@@ -117,6 +123,14 @@ def test_rejects_unknown_log_level(monkeypatch: pytest.MonkeyPatch) -> None:
 
 # --- LLM providers ---
 
+TIER_MODELS = {"fast": "test-small", "standard": "test-medium", "strong": "test-large"}
+
+
+def set_tier_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Providers other than Anthropic have no default models."""
+    for tier, model in TIER_MODELS.items():
+        monkeypatch.setenv(f"DRYDOCK_MODEL_{tier.upper()}", model)
+
 
 @pytest.mark.parametrize(
     ("provider", "key_env", "protocol", "base_url"),
@@ -125,6 +139,7 @@ def test_rejects_unknown_log_level(monkeypatch: pytest.MonkeyPatch) -> None:
         ("openai", "OPENAI_API_KEY", "openai", "https://api.openai.com/v1/"),
         ("huggingface", "HF_TOKEN", "openai", "https://router.huggingface.co/v1"),
         ("nebius", "NEBIUS_API_KEY", "openai", "https://api.tokenfactory.nebius.com/v1/"),
+        ("nvidia", "NVIDIA_API_KEY", "openai", "https://integrate.api.nvidia.com/v1"),
     ],
 )
 def test_presets_resolve(
@@ -136,6 +151,7 @@ def test_presets_resolve(
 ) -> None:
     monkeypatch.setenv("DRYDOCK_LLM_PROVIDER", provider)
     monkeypatch.setenv(key_env, FAKE_KEY)
+    set_tier_models(monkeypatch)
 
     endpoint = Settings(_env_file=None).llm_endpoint()
 
@@ -145,11 +161,19 @@ def test_presets_resolve(
     assert endpoint.api_key is not None
     assert endpoint.api_key.get_secret_value() == FAKE_KEY
     assert FAKE_KEY not in repr(endpoint)
+    assert endpoint.models == TIER_MODELS
 
 
 def test_every_preset_is_tested() -> None:
     # A new provider row needs a test row above (openai_compatible has its own tests).
-    assert set(PRESETS) == {"anthropic", "openai", "huggingface", "nebius", "openai_compatible"}
+    assert set(PRESETS) == {
+        "anthropic",
+        "openai",
+        "huggingface",
+        "nebius",
+        "nvidia",
+        "openai_compatible",
+    }
 
 
 def test_default_provider_is_anthropic(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -183,6 +207,7 @@ def test_base_url_overrides_preset(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DRYDOCK_LLM_PROVIDER", "openai")
     monkeypatch.setenv("OPENAI_API_KEY", FAKE_KEY)
     monkeypatch.setenv("DRYDOCK_LLM_BASE_URL", "https://proxy.example.com/v1")
+    set_tier_models(monkeypatch)
 
     assert Settings(_env_file=None).llm_endpoint().base_url == "https://proxy.example.com/v1"
 
@@ -198,6 +223,7 @@ def test_openai_compatible_works_without_a_key(monkeypatch: pytest.MonkeyPatch) 
     # e.g. a local Ollama server.
     monkeypatch.setenv("DRYDOCK_LLM_PROVIDER", "openai_compatible")
     monkeypatch.setenv("DRYDOCK_LLM_BASE_URL", "http://localhost:11434/v1")
+    set_tier_models(monkeypatch)
 
     endpoint = Settings(_env_file=None).llm_endpoint()
 
@@ -210,11 +236,48 @@ def test_openai_compatible_uses_drydock_key(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("DRYDOCK_LLM_PROVIDER", "openai_compatible")
     monkeypatch.setenv("DRYDOCK_LLM_BASE_URL", "https://api.groq.com/openai/v1")
     monkeypatch.setenv("DRYDOCK_LLM_API_KEY", FAKE_KEY)
+    set_tier_models(monkeypatch)
 
     endpoint = Settings(_env_file=None).llm_endpoint()
 
     assert endpoint.api_key is not None
     assert endpoint.api_key.get_secret_value() == FAKE_KEY
+
+
+# --- Model tiers ---
+
+
+def test_anthropic_has_default_tier_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_KEY)
+
+    assert Settings(_env_file=None).llm_endpoint().models == ANTHROPIC_MODELS
+
+
+def test_tier_model_overrides_the_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_KEY)
+    monkeypatch.setenv("DRYDOCK_MODEL_STRONG", "claude-fable-5-2")
+
+    models = Settings(_env_file=None).llm_endpoint().models
+
+    assert models["strong"] == "claude-fable-5-2"
+    assert models["fast"] == ANTHROPIC_MODELS["fast"]
+
+
+@pytest.mark.parametrize("provider", ["openai", "huggingface", "nebius", "nvidia"])
+def test_other_providers_need_every_tier_model(
+    monkeypatch: pytest.MonkeyPatch, provider: str
+) -> None:
+    monkeypatch.setenv("DRYDOCK_LLM_PROVIDER", provider)
+    monkeypatch.setenv(PRESETS[provider].key_env, FAKE_KEY)  # type: ignore[index]
+    monkeypatch.setenv("DRYDOCK_MODEL_FAST", "test-small")
+
+    with pytest.raises(ConfigError) as error:
+        Settings(_env_file=None).llm_endpoint()
+
+    # Names exactly the missing variables.
+    assert "DRYDOCK_MODEL_STANDARD" in str(error.value)
+    assert "DRYDOCK_MODEL_STRONG" in str(error.value)
+    assert "DRYDOCK_MODEL_FAST" not in str(error.value)
 
 
 def env_example_entries() -> dict[str, str]:
@@ -313,6 +376,17 @@ def test_accepts_field_names_in_python(tmp_path: Path) -> None:
 def test_rejects_field_name_and_alias_together() -> None:
     with pytest.raises(TypeError, match="not both"):
         Settings(_env_file=None, llm_provider="openai", DRYDOCK_LLM_PROVIDER="nebius")
+
+
+def test_an_endpoint_needs_every_model_tier() -> None:
+    with pytest.raises(ValidationError, match="every tier"):
+        LLMEndpoint(
+            provider="openai",
+            protocol="openai",
+            base_url=None,
+            api_key=None,
+            models={"fast": "small"},  # type: ignore[dict-item]
+        )
 
 
 @pytest.mark.parametrize(

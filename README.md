@@ -74,7 +74,7 @@ Docker / OpenShell / MXC · GitHub REST via `httpx` · MCP Python SDK · pytest 
 ```powershell
 git clone https://github.com/Idk507/drydock; cd drydock
 uv sync
-copy .env.example .env   # add NEBIUS_API_KEY (or ANTHROPIC_API_KEY), TAVILY_API_KEY, GITHUB_TOKEN
+copy .env.example .env   # set DRYDOCK_LLM_PROVIDER and that provider's key (e.g. NVIDIA_API_KEY or ANTHROPIC_API_KEY), TAVILY_API_KEY, GITHUB_TOKEN
 uv run drydock fix --repo https://github.com/<owner>/<repo> --issue 42 --sandbox docker
 ```
 
