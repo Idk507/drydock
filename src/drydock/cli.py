@@ -22,10 +22,12 @@ from drydock.core.tools import ToolRegistry
 from drydock.core.trace import Tracer, new_run_id, redact
 from drydock.eval.run import CaseResult, evaluate, summary
 from drydock.eval.seeded_bugs import CASES, SeededBug
+from drydock.integrations.github_api import GitHub, GitHubError
 from drydock.llm.client import LLMClient, LLMError
 from drydock.llm.factory import create_client
 from drydock.llm.pricing import cost_text
 from drydock.pipelines.fix_issue import FixReport, fix_issue
+from drydock.pipelines.publish import issue_text, open_fix_pr, post_review
 from drydock.pipelines.review_pr import Depth, ReviewReport, render, review_pr, scrubbed
 from drydock.sandbox.base import SandboxError
 from drydock.sandbox.docker_provider import DockerSandbox
@@ -113,7 +115,17 @@ def ask(
 @app.command()
 def fix(
     repo: Annotated[Path, typer.Option("--repo", help="The repository with the bug")],
-    issue_file: Annotated[Path, typer.Option("--issue-file", help="The bug report, as text")],
+    issue_file: Annotated[
+        Path | None, typer.Option("--issue-file", help="The bug report, as text")
+    ] = None,
+    github: Annotated[
+        str | None, typer.Option(help="owner/name, to read the issue from GitHub")
+    ] = None,
+    issue_number: Annotated[int | None, typer.Option("--issue", help="Issue number")] = None,
+    open_pr: Annotated[
+        bool, typer.Option("--open-pr", help="Push a verified fix and open a draft PR")
+    ] = False,
+    base: Annotated[str, typer.Option(help="The PR's target branch")] = "main",
     image: Annotated[
         str, typer.Option(help="Sandbox image, built from docker/sandbox.Dockerfile")
     ] = "drydock-sandbox",
@@ -121,12 +133,18 @@ def fix(
     """Reproduce a bug with a failing test and propose a verified fix, inside a sandbox.
     Your repository is not changed: the fix is saved as a diff."""
     _tolerant_output()
-    try:
-        issue = issue_file.read_text(encoding="utf-8-sig", errors="replace").strip()
-    except OSError as error:
-        _fail(f"can't read the issue file: {error}")
-    if not issue:
-        _fail("the issue file is empty")
+    if (issue_file is None) == (github is None or issue_number is None):
+        _fail("give either --issue-file, or --github with --issue")
+    if open_pr and (github is None or issue_number is None):
+        _fail("--open-pr needs --github and --issue")
+    issue = ""
+    if issue_file is not None:
+        try:
+            issue = issue_file.read_text(encoding="utf-8-sig", errors="replace").strip()
+        except OSError as error:
+            _fail(f"can't read the issue file: {error}")
+        if not issue:
+            _fail("the issue file is empty")
     if not repo.is_dir():
         _fail(f"not a directory: {repo}")
     try:
@@ -138,6 +156,14 @@ def fix(
         _fail(str(error))
 
     secrets = _secret_values(settings)
+    if open_pr and settings.github_token is None:
+        _fail("--open-pr needs GITHUB_TOKEN")  # before spending anything on the fix
+    if issue_file is None:
+        assert github is not None and issue_number is not None
+        try:
+            issue = asyncio.run(_read_issue(github, settings.github_token, issue_number))
+        except GitHubError as error:
+            _fail(redact(str(error), secrets))
     run_id = new_run_id()
     try:
         tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
@@ -177,6 +203,31 @@ def fix(
     typer.echo(f"\ncost {cost}; run: {settings.runs_dir / run_id}", err=True)
     if report.stage != "VERIFIED":
         raise typer.Exit(1)
+    if open_pr:
+        assert github is not None and issue_number is not None
+
+        async def publish() -> str:
+            async with GitHub(github, settings.github_token) as client_:
+                pr = await open_fix_pr(
+                    client_,
+                    report,
+                    issue_number=issue_number,
+                    base=base,
+                    run_id=run_id,
+                    secrets=secrets,
+                )
+            return pr.url
+
+        try:
+            typer.echo(f"Draft PR: {asyncio.run(publish())}")
+        except GitHubError as error:
+            _fail(redact(str(error), secrets))
+
+
+async def _read_issue(repo: str, token: SecretStr | None, number: int) -> str:
+    async with GitHub(repo, token) as client:
+        issue = await client.issue(number)
+        return issue_text(issue, await client.comments(number))
 
 
 async def _fix(
@@ -199,8 +250,13 @@ async def _fix(
 def review(
     repo: Annotated[Path, typer.Option("--repo", help="The repository, with the change applied")],
     diff_file: Annotated[
-        Path, typer.Option("--diff-file", help="The change, e.g. from `git diff main...`")
-    ],
+        Path | None, typer.Option("--diff-file", help="The change, e.g. from `git diff main...`")
+    ] = None,
+    github: Annotated[str | None, typer.Option(help="owner/name, to review a PR")] = None,
+    pr: Annotated[int | None, typer.Option("--pr", help="PR number")] = None,
+    post: Annotated[
+        bool, typer.Option("--post", help="Post the result on the PR, as a comment only")
+    ] = False,
     depth: Annotated[str, typer.Option(help="quick, standard or deep")] = "standard",
     previous: Annotated[
         Path | None, typer.Option(help="review.json from an earlier run: report only what is new")
@@ -211,8 +267,12 @@ def review(
     Exits 1 if there is something important or the review is incomplete."""
     _tolerant_output()
     chosen = _as_depth(depth)
+    if (diff_file is None) == (github is None or pr is None):
+        _fail("give either --diff-file, or --github with --pr")
+    if post and (github is None or pr is None):
+        _fail("--post needs --github and --pr")
     try:
-        diff = _read_diff(diff_file)
+        diff = _read_diff(diff_file) if diff_file else ""
         earlier = ReviewReport.model_validate_json(previous.read_bytes()) if previous else None
     except (OSError, ValueError) as error:
         _fail(f"can't read the input: {error}")
@@ -226,6 +286,15 @@ def review(
         _fail(str(error))
 
     secrets = _secret_values(settings)
+    if post and settings.github_token is None:
+        _fail("--post needs GITHUB_TOKEN")
+    head = ""
+    if diff_file is None:
+        assert github is not None and pr is not None
+        try:
+            head, diff = asyncio.run(_read_pull(github, settings.github_token, pr))
+        except GitHubError as error:
+            _fail(redact(str(error), secrets))
     run_id = new_run_id()
     try:
         tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
@@ -248,6 +317,18 @@ def review(
     typer.echo(_printable(text))
     cost = cost_text(report.cost_usd, spawner.unpriced)
     typer.echo(f"cost {cost}; run: {run}", err=True)
+    if post:
+        assert github is not None and pr is not None
+
+        async def publish() -> None:
+            async with GitHub(github, settings.github_token) as client_:
+                await post_review(client_, pr, head, report, secrets=secrets)
+
+        try:
+            asyncio.run(publish())
+        except GitHubError as error:
+            _fail(redact(str(error), secrets))
+        typer.echo("Posted on the PR.", err=True)
     if report.blocking or not report.complete:
         raise typer.Exit(1)
 
@@ -269,6 +350,12 @@ async def _review(
         )
     finally:
         await sandbox.close()
+
+
+async def _read_pull(repo: str, token: SecretStr | None, number: int) -> tuple[str, str]:
+    async with GitHub(repo, token) as client:
+        pull = await client.pull(number)
+        return pull.head_sha, await client.pull_diff(number)
 
 
 def _read_diff(path: Path) -> str:

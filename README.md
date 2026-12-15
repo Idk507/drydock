@@ -135,6 +135,26 @@ uv run drydock review --repo . --diff-file change.diff
 - A reviewer that fails makes the review "incomplete", never clean.
 
 Review quality has not been measured: that needs a real model and a labelled set of diffs.
+
+## With GitHub
+
+Needs `GITHUB_TOKEN` in your `.env` for anything that writes (and to read private repositories).
+
+```powershell
+uv run drydock fix --repo C:\path\to\checkout --github owner/name --issue 42 --open-pr
+```
+
+```powershell
+uv run drydock review --repo C:\path\to\checkout --github owner/name --pr 7 --post
+```
+
+- Without `--open-pr` or `--post`, nothing is written to GitHub.
+- A fix is committed to a new `drydock/...` branch and opened as a **draft** PR. It is refused if
+  your checkout differs from the target branch in any file it changes.
+- A posted review only comments. Drydock can't merge, approve, close or move a branch.
+- Issue comments reach the agents only from the repository's owner, members and collaborators.
+
+This has been tested against a fake GitHub only.
 ## Quick start (Windows, PowerShell) - available after Phase 2
 
 ```powershell

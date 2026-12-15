@@ -237,3 +237,21 @@ def test_review_refuses_an_unknown_depth(repo: Path, monkeypatch: pytest.MonkeyP
     )
 
     assert result.exit_code == 2
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["fix", "--issue-file", "bug.md", "--github", "o/r", "--open-pr"],
+        ["review", "--diff-file", "x.diff", "--github", "o/r", "--post"],
+    ],
+)
+def test_writing_to_github_needs_the_number_before_anything_runs(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, args: list[str]
+) -> None:
+    use(monkeypatch, FakeLLMClient([]))
+
+    result = runner.invoke(cli.app, [*args, "--repo", str(repo)])
+
+    assert result.exit_code == 2
+    assert "needs --github and" in result.output
