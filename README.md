@@ -154,6 +154,15 @@ uv run drydock review --repo C:\path\to\checkout --github owner/name --pr 7 --po
 - A posted review only comments. Drydock can't merge, approve, close or move a branch.
 - Issue comments reach the agents only from the repository's owner, members and collaborators.
 
+To sort an incoming issue (type, priority, labels, likely duplicates):
+
+```powershell
+uv run drydock triage --github owner/name --issue 42
+```
+
+`--apply` adds only labels the repository already has, at high confidence, at most three, and
+never one that looks as if it starts automation (`auto-merge`, `deploy`, ...). It posts no comment.
+
 This has been tested against a fake GitHub only.
 ## Quick start (Windows, PowerShell) - available after Phase 2
 
