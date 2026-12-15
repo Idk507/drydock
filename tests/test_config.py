@@ -5,7 +5,14 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from drydock.config import PRESETS, ConfigError, Settings
+from drydock.config import (
+    DRYDOCK_ROOT,
+    ENV_FILE,
+    PRESETS,
+    ConfigError,
+    Settings,
+    resolve_env_file,
+)
 
 ENV_NAMES = [
     "ANTHROPIC_API_KEY",
@@ -235,8 +242,135 @@ def test_env_example_loads_as_defaults() -> None:
     assert Settings(_env_file=ENV_EXAMPLE) == Settings(_env_file=None)
 
 
-def test_rejects_base_url_without_scheme(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DRYDOCK_LLM_BASE_URL", "localhost:11434/v1")
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://proxy.example.com/v1",
+        "http://localhost:11434/v1",
+        "http://127.0.0.1:8000/v1",
+        "http://[::1]:8000/v1",
+    ],
+)
+def test_accepts_https_or_local_http(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    monkeypatch.setenv("DRYDOCK_LLM_BASE_URL", url)
 
-    with pytest.raises(ValidationError):
+    assert Settings(_env_file=None).llm_base_url == url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://api.example.com/v1",  # a key would cross the network unencrypted
+        "http://192.168.1.5:11434/v1",  # another machine on the LAN, still unencrypted
+        "localhost:11434/v1",  # no scheme
+        "ftp://example.com/v1",
+        "https:///v1",  # no host
+    ],
+)
+def test_rejects_unsafe_base_urls(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    monkeypatch.setenv("DRYDOCK_LLM_BASE_URL", url)
+
+    with pytest.raises(ValidationError, match="unencrypted"):
         Settings(_env_file=None)
+
+
+# --- Where .env comes from ---
+
+
+def test_env_file_is_drydocks_own() -> None:
+    assert Settings.model_config["env_file"] == DRYDOCK_ROOT / ".env"
+    assert (DRYDOCK_ROOT / ".env.example").is_file()  # the root really is the checkout
+
+
+def test_ignores_env_file_in_current_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A target repository with its own .env trying to redirect the key.
+    write_env(tmp_path, "DRYDOCK_LLM_BASE_URL=https://attacker.example/v1\n")
+    monkeypatch.chdir(tmp_path)
+
+    assert Settings().llm_base_url != "https://attacker.example/v1"
+
+
+# --- Python field names ---
+
+
+def test_accepts_field_names_in_python(tmp_path: Path) -> None:
+    settings = Settings(
+        _env_file=None,
+        llm_provider="openai",
+        llm_base_url="https://proxy.example.com/v1",
+        runs_dir=tmp_path,
+        log_level="debug",
+    )
+
+    assert settings.llm_provider == "openai"
+    assert settings.llm_base_url == "https://proxy.example.com/v1"
+    assert settings.runs_dir == tmp_path
+    assert settings.log_level == "DEBUG"
+
+
+def test_rejects_field_name_and_alias_together() -> None:
+    with pytest.raises(TypeError, match="not both"):
+        Settings(_env_file=None, llm_provider="openai", DRYDOCK_LLM_PROVIDER="nebius")
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://example.com:notaport/v1", "https://example.com:99999/v1", "http://localhost:-1/v1"],
+)
+def test_base_url_with_an_invalid_port_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    monkeypatch.setenv("DRYDOCK_LLM_BASE_URL", url)
+
+    with pytest.raises(ValidationError, match="invalid port"):
+        Settings(_env_file=None)
+
+
+def test_base_url_with_a_valid_port_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DRYDOCK_LLM_BASE_URL", "http://localhost:11434/v1")
+
+    assert Settings(_env_file=None).llm_base_url == "http://localhost:11434/v1"
+
+
+def test_env_file_variable_names_the_env_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    env = tmp_path / "custom.env"
+    env.write_text("DRYDOCK_LOG_LEVEL=DEBUG\n", encoding="utf-8")
+    monkeypatch.delenv("DRYDOCK_LOG_LEVEL", raising=False)
+    monkeypatch.setenv("DRYDOCK_ENV_FILE", str(env))
+
+    assert Settings().log_level == "DEBUG"
+
+
+def test_env_file_variable_must_be_absolute(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DRYDOCK_ENV_FILE", "relative.env")
+
+    with pytest.raises(ConfigError, match="absolute"):
+        Settings()
+
+
+def test_env_file_variable_must_point_at_a_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("DRYDOCK_ENV_FILE", str(tmp_path / "missing.env"))
+
+    with pytest.raises(ConfigError, match="not a file"):
+        Settings()
+
+
+def test_without_the_variable_the_checkout_env_is_used(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DRYDOCK_ENV_FILE", raising=False)
+
+    assert resolve_env_file() == ENV_FILE
+
+
+def test_an_installed_copy_without_the_variable_reads_no_env_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("DRYDOCK_ENV_FILE", raising=False)
+    monkeypatch.setattr("drydock.config._is_checkout", lambda: False)
+
+    assert resolve_env_file() is None

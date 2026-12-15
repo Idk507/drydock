@@ -1,15 +1,49 @@
 """Tests for drydock.core.messages."""
 
+import pickle
+from collections import UserDict
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Any
+
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    ValidationError,
+    field_serializer,
+    field_validator,
+)
 
-from drydock.core.messages import AgentResult, Message, ToolCall, ToolResult, Usage
+from drydock.core.messages import (
+    AgentResult,
+    FrozenDict,
+    FrozenModel,
+    Message,
+    ToolCall,
+    ToolResult,
+    Usage,
+)
 
 
-class Report(BaseModel):
+class Report(FrozenModel):
     """Stands in for a real output schema such as TriageReport."""
 
     verdict: str
+    # validate_default: a default is not validated otherwise, so it would stay a plain dict.
+    notes: Mapping[str, str] = Field(default_factory=dict, validate_default=True)
+    files: tuple[str, ...] = ()
+
+    @field_validator("notes", mode="after")
+    @classmethod
+    def _freeze_notes(cls, value: Mapping[str, str]) -> Mapping[str, str]:
+        return FrozenDict(value)  # a read-only copy
+
+    @field_serializer("notes")
+    def _thaw_notes(self, value: Mapping[str, str]) -> dict[str, str]:
+        return dict(value)  # back to plain JSON
 
 
 CALL = ToolCall(id="call_1", name="fs.read", arguments={"path": "src/app.py", "lines": [1, 20]})
@@ -122,6 +156,117 @@ def test_result_checks_the_output_type() -> None:
         )
 
 
+def test_result_rejects_a_mutable_output_model() -> None:
+    class LooseReport(BaseModel):
+        verdict: str
+
+    with pytest.raises(ValidationError, match="not a frozen model"):
+        AgentResult[LooseReport](  # type: ignore[type-var]  # T is bound to FrozenModel
+            agent="triage", stop_reason="final", output=LooseReport(verdict="bug"), summary="s"
+        )
+
+
+def test_a_valid_output_cannot_be_changed_afterwards() -> None:
+    notes = {"file": "src/app.py"}
+    result = AgentResult[Report](
+        agent="triage",
+        stop_reason="final",
+        output=Report(verdict="bug", notes=notes),
+        summary="s",
+    )
+
+    notes["file"] = "changed by the caller"  # the model took its own read-only copy
+
+    assert result.output is not None
+    assert result.output.notes == {"file": "src/app.py"}
+    with pytest.raises(TypeError):
+        result.output.notes["file"] = "changed"  # type: ignore[index]
+
+
+def test_result_rejects_mutable_containers_in_the_output() -> None:
+    class ListReport(FrozenModel):
+        files: list[str]
+
+    class DictReport(FrozenModel):
+        notes: dict[str, str]
+
+    class Inner(FrozenModel):
+        tags: set[str]
+
+    class Nested(FrozenModel):
+        inner: tuple[Inner, ...]
+
+    outputs: list[BaseModel] = [
+        ListReport(files=["a.py"]),
+        DictReport(notes={"k": "v"}),
+        Nested(inner=(Inner(tags={"x"}),)),
+    ]
+    for output in outputs:
+        with pytest.raises(ValidationError, match="deeply immutable"):
+            AgentResult(agent="triage", stop_reason="final", output=output, summary="s")
+
+
+def test_result_rejects_a_mutable_model_nested_in_the_output() -> None:
+    class Loose(BaseModel):
+        verdict: str
+
+    class Holder(FrozenModel):
+        loose: Loose
+
+    with pytest.raises(ValidationError, match="not a frozen model"):
+        AgentResult(
+            agent="triage",
+            stop_reason="final",
+            output=Holder(loose=Loose(verdict="x")),
+            summary="s",
+        )
+
+
+# --- Duplicate tool-call ids ---
+
+
+def test_assistant_rejects_repeated_tool_call_ids() -> None:
+    with pytest.raises(ValidationError, match="repeat an id"):
+        Message(role="assistant", tool_calls=(CALL, CALL))
+
+
+# --- Frozen all the way down ---
+
+
+def test_tool_arguments_are_read_only() -> None:
+    call = ToolCall(id="c", name="fs.read", arguments={"path": "a.py", "opts": {"lines": [1, 2]}})
+
+    with pytest.raises(TypeError):
+        call.arguments["path"] = "b.py"  # type: ignore[index]
+    nested = call.arguments["opts"]
+    assert isinstance(nested, Mapping)
+    with pytest.raises(TypeError):
+        nested["lines"] = []  # type: ignore[index]
+    assert nested["lines"] == (1, 2)  # lists become tuples
+
+
+def test_tool_arguments_ignore_later_changes_to_the_input() -> None:
+    arguments: dict[str, JsonValue] = {"path": "a.py", "lines": [1, 2]}
+    call = ToolCall(id="c", name="fs.read", arguments=arguments)
+
+    arguments["path"] = "b.py"
+    lines = arguments["lines"]
+    assert isinstance(lines, list)
+    lines.append(3)
+
+    assert call.arguments["path"] == "a.py"
+    assert call.arguments["lines"] == (1, 2)
+
+
+def test_tool_arguments_serialise_as_plain_json() -> None:
+    call = ToolCall(id="c", name="fs.read", arguments={"opts": {"lines": [1, 2]}})
+
+    assert call.model_dump()["arguments"] == {"opts": {"lines": [1, 2]}}
+    assert call.model_dump_json() == (
+        '{"id":"c","name":"fs.read","arguments":{"opts":{"lines":[1,2]}}}'
+    )
+
+
 # --- Frozen and strict ---
 
 
@@ -144,3 +289,96 @@ def test_models_are_frozen() -> None:
 def test_unknown_fields_are_rejected(model: type[BaseModel], fields: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
         model.model_validate(fields)
+
+
+# --- Review fixes: copies, defaults, bounds ---
+
+
+def test_a_tool_call_can_be_deep_copied_and_stays_read_only() -> None:
+    call = ToolCall(id="c", name="fs.read", arguments={"path": "a.py", "lines": [1, 2]})
+
+    copied = call.model_copy(deep=True)
+
+    assert copied == call
+    assert copied.arguments is not call.arguments
+    with pytest.raises(TypeError):
+        copied.arguments["path"] = "b.py"  # type: ignore[index]
+
+
+def test_a_tool_call_survives_pickling() -> None:
+    call = ToolCall(id="c", name="fs.read", arguments={"path": "a.py"})
+
+    assert pickle.loads(pickle.dumps(call)) == call
+
+
+def test_default_tool_arguments_are_read_only_too() -> None:
+    call = ToolCall(id="c", name="git.status")
+
+    with pytest.raises(TypeError):
+        call.arguments["x"] = 1  # type: ignore[index]
+
+
+def test_a_final_result_can_hold_a_deep_copied_output() -> None:
+    report = Report(verdict="bug", notes={"file": "a.py"})
+
+    assert report.model_copy(deep=True) == report
+
+
+def test_result_rejects_mappings_that_are_not_frozen_dicts() -> None:
+    class Wrapped(FrozenModel):
+        notes: Any
+
+    for notes in (UserDict({"k": "v"}), MappingProxyType({"k": "v"})):
+        with pytest.raises(ValidationError, match="may be mutable"):
+            AgentResult(
+                agent="triage",
+                stop_reason="final",
+                output=Wrapped(notes=notes),
+                summary="s",
+            )
+
+    ok = AgentResult(
+        agent="triage",
+        stop_reason="final",
+        output=Wrapped(notes=FrozenDict({"k": ("v",)})),
+        summary="s",
+    )
+    assert ok.output is not None
+
+
+def test_result_rejects_unknown_mutable_objects_but_allows_plain_values() -> None:
+    class Box:
+        def __init__(self) -> None:
+            self.items: list[int] = []
+
+    class Wrapped(FrozenModel):
+        model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
+        value: Any
+
+    for bad in (Box(), (1, Box()), frozenset({("a", Box())})):
+        with pytest.raises(ValidationError, match="immutable"):
+            AgentResult(agent="a", stop_reason="final", output=Wrapped(value=bad), summary="s")
+
+    from datetime import datetime
+    from decimal import Decimal
+
+    for good in (None, "x", 1, 2.5, True, b"b", Decimal("1.5"), datetime(2026, 1, 1), (1, "a")):
+        AgentResult(agent="a", stop_reason="final", output=Wrapped(value=good), summary="s")
+
+
+def test_result_checks_what_backs_an_enum() -> None:
+    from enum import Enum
+
+    class Plain(Enum):
+        A = "a"
+
+    class Backed(Enum):
+        A = [1, 2]  # noqa: RUF012
+
+    class Wrapped(FrozenModel):
+        model_config = ConfigDict(frozen=True, extra="forbid", arbitrary_types_allowed=True)
+        choice: Any
+
+    AgentResult(agent="a", stop_reason="final", output=Wrapped(choice=Plain.A), summary="s")
+    with pytest.raises(ValidationError, match="mutable list"):
+        AgentResult(agent="a", stop_reason="final", output=Wrapped(choice=Backed.A), summary="s")
