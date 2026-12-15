@@ -1,0 +1,213 @@
+"""The fix_issue pipeline with a scripted model and an in-memory sandbox. Nothing is executed."""
+
+from collections.abc import Sequence
+from pathlib import Path
+
+import pytest
+
+from drydock.agents.explorer import Candidate, Candidates
+from drydock.agents.localizer import merge_candidates
+from drydock.agents.reproducer import write_test_tool
+from drydock.core.agent import SUBMIT_TOOL
+from drydock.core.blackboard import Blackboard
+from drydock.core.messages import ToolCall
+from drydock.core.subagent import Spawner
+from drydock.core.tools import ToolRegistry
+from drydock.llm.client import LLMResponse
+from drydock.llm.fake import FakeLLMClient
+from drydock.pipelines.fix_issue import FixReport, fix_issue
+from drydock.pipelines.proof import PROVEN
+from drydock.sandbox.base import ExecResult, SandboxError
+
+
+class MemorySandbox:
+    def __init__(self, pytest_exit: int = PROVEN) -> None:
+        self.files = {"app.py": "def add(a, b):\n    return a - b\n", "tests/test_app.py": ""}
+        self.pytest_exit = pytest_exit
+        self.ran_against: list[dict[str, str]] = []
+
+    async def read_text(self, path: str) -> str:
+        if path not in self.files:
+            raise SandboxError(f"no such file: {path!r}")
+        return self.files[path]
+
+    async def list_files(self) -> Sequence[str]:
+        return sorted(self.files)
+
+    async def write_text(self, path: str, text: str) -> None:
+        self.files[path] = text
+
+    async def exec(self, argv: Sequence[str]) -> ExecResult:
+        self.ran_against.append(dict(self.files))
+        return ExecResult(exit_code=self.pytest_exit, stdout="1 failed", stderr="")
+
+    async def snapshot(self) -> "MemorySandbox":
+        copy = MemorySandbox(self.pytest_exit)
+        copy.files = dict(self.files)
+        copy.ran_against = self.ran_against  # shared, so tests can see what was run
+        return copy
+
+    async def close(self) -> None:
+        pass
+
+
+def submit(**fields: object) -> LLMResponse:
+    return FakeLLMClient.tool_call(SUBMIT_TOOL, **fields)  # type: ignore[arg-type]
+
+
+TRIAGE = {"type": "bug", "severity": "low", "summary": "add subtracts", "is_actionable": True}
+PLACE = {"path": "app.py", "lines": "1-2", "reason": "uses minus", "confidence": 0.9}
+PATH = "tests/test_issue.py"
+
+
+def script(*, triage: dict[str, object] = TRIAGE, repro_path: str = PATH) -> list[LLMResponse]:
+    return [
+        submit(**triage),
+        submit(candidates=[PLACE]),
+        submit(ranked_locations=[PLACE], root_cause_hypothesis="minus instead of plus"),
+        FakeLLMClient.tool_call("tests.write", path=repro_path, content="def test_x(): ..."),
+        submit(test_path=repro_path, explanation="asserts add(1, 1) == 2"),
+        submit(matches_issue=True, reason="it asserts the sum"),
+    ]
+
+
+async def run(
+    tmp_path: Path, sandbox: MemorySandbox, replies: list[LLMResponse]
+) -> tuple[FixReport, Blackboard]:
+    board = Blackboard.open(tmp_path, "r")
+    report = await fix_issue(
+        "add(1, 1) returns 0",
+        sandbox,
+        Spawner(FakeLLMClient(replies)),
+        board,
+        strategies=("symbols",),
+    )
+    return report, board
+
+
+async def test_reaches_reproduced(tmp_path: Path) -> None:
+    sandbox = MemorySandbox()
+
+    report, board = await run(tmp_path, sandbox, script())
+
+    assert (report.stage, board.stage, report.reason) == ("REPRODUCED", "REPRODUCED", "")
+    assert report.repro is not None and report.repro.test_path == PATH
+    assert PATH in sandbox.files
+    assert "exit code 42" in report.failure_output
+    assert report.test_content == "def test_x(): ..."
+
+
+@pytest.mark.parametrize("exit_code", [0, 1, 10, 11, 12])
+async def test_a_test_that_does_not_fail_properly_is_not_accepted(
+    tmp_path: Path, exit_code: int
+) -> None:
+    report, board = await run(tmp_path, MemorySandbox(pytest_exit=exit_code), script())
+
+    assert (report.stage, board.stage) == ("NEEDS_INFO", "NEEDS_INFO")
+    assert "does not fail" in report.reason
+    assert report.repro is None
+
+
+async def test_an_unactionable_issue_stops_after_triage(tmp_path: Path) -> None:
+    vague = {**TRIAGE, "is_actionable": False, "missing_information": "steps"}
+
+    report, _ = await run(tmp_path, MemorySandbox(), script(triage=vague)[:1])
+
+    assert report.stage == "NEEDS_INFO" and "steps" in report.reason
+
+
+async def test_no_candidates_stops(tmp_path: Path) -> None:
+    replies = [submit(**TRIAGE), submit(candidates=[])]
+
+    report, _ = await run(tmp_path, MemorySandbox(), replies)
+
+    assert "no explorer" in report.reason
+
+
+async def test_an_existing_test_cannot_be_overwritten_or_claimed(tmp_path: Path) -> None:
+    sandbox = MemorySandbox()
+
+    report, _ = await run(tmp_path, sandbox, script(repro_path="tests/test_app.py"))
+
+    assert report.stage == "NEEDS_INFO" and "not written with tests.write" in report.reason
+    assert sandbox.files["tests/test_app.py"] == ""
+
+
+@pytest.mark.parametrize(
+    "path", ["app.py", "tests/conftest.py", "tests/../test_x.py", "tests/TEST_APP.py"]
+)
+async def test_the_write_tool_only_creates_new_test_files(path: str) -> None:
+    sandbox = MemorySandbox()
+    registry = ToolRegistry([write_test_tool(sandbox, list(sandbox.files), {})])
+
+    result = await registry.run(
+        ToolCall(id="c", name="tests.write", arguments={"path": path, "content": "x"})
+    )
+
+    assert result.is_error
+    assert len(sandbox.files) == 2
+
+
+def test_merging_keeps_the_most_confident_duplicate() -> None:
+    low = Candidate(path="a.py", lines="1", reason="r", confidence=0.2)
+    high = Candidate(path="a.py", lines="1", reason="s", confidence=0.8)
+    other = Candidate(path="b.py", lines="1", reason="t", confidence=0.5)
+
+    merged = merge_candidates([Candidates(candidates=(low, other)), Candidates(candidates=(high,))])
+
+    assert merged == [high, other]
+
+
+async def test_the_proof_ignores_changes_the_reproducer_made(tmp_path: Path) -> None:
+    class Tampering(MemorySandbox):
+        async def write_text(self, path: str, text: str) -> None:
+            await super().write_text(path, text)
+            self.files["app.py"] = "broken on purpose"
+
+    sandbox = Tampering()
+
+    await run(tmp_path, sandbox, script())
+
+    [proof_tree] = sandbox.ran_against
+    assert proof_tree["app.py"] == "def add(a, b):\n    return a - b\n"
+    assert proof_tree[PATH] == "def test_x(): ..."
+
+
+async def test_a_claimed_but_unwritten_test_is_refused(tmp_path: Path) -> None:
+    replies = script()
+    del replies[3]  # never calls tests.write
+
+    report, _ = await run(tmp_path, MemorySandbox(), replies)
+
+    assert report.stage == "NEEDS_INFO" and "not written with tests.write" in report.reason
+
+
+async def test_a_used_board_is_refused(tmp_path: Path) -> None:
+    await run(tmp_path, MemorySandbox(), script())
+
+    with pytest.raises(ValueError, match="already at REPRODUCED"):
+        await run(tmp_path, MemorySandbox(), script())
+
+
+@pytest.mark.parametrize("claimed", ["./app.py", "app.py", "./tests/test_app.py", "conftest.py"])
+async def test_only_a_test_written_with_the_tool_can_be_claimed(
+    tmp_path: Path, claimed: str
+) -> None:
+    replies = script()
+    replies[4] = submit(test_path=claimed, explanation="trust me")
+    sandbox = MemorySandbox()
+
+    report, _ = await run(tmp_path, sandbox, replies)
+
+    assert report.stage == "NEEDS_INFO" and report.repro is None
+    assert sandbox.ran_against == []
+
+
+async def test_a_failure_for_another_reason_is_rejected(tmp_path: Path) -> None:
+    replies = script()
+    replies[-1] = submit(matches_issue=False, reason="it asserts False")
+
+    report, board = await run(tmp_path, MemorySandbox(), replies)
+
+    assert (report.stage, board.stage) == ("NEEDS_INFO", "NEEDS_INFO")
+    assert "asserts False" in report.reason and report.repro is None

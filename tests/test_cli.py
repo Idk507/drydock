@@ -6,9 +6,12 @@ import pytest
 from typer.testing import CliRunner
 
 from drydock import cli
+from drydock.core.blackboard import Stage
 from drydock.core.trace import read_trace
 from drydock.llm.client import LLMError
 from drydock.llm.fake import FakeLLMClient
+from drydock.pipelines.fix_issue import FixReport
+from drydock.sandbox.base import SandboxError
 
 runner = CliRunner()
 
@@ -85,3 +88,68 @@ def test_bad_repo_and_bad_tier(repo: Path, monkeypatch: pytest.MonkeyPatch) -> N
 
     assert (missing.exit_code, tier.exit_code) == (2, 2)
     assert "not a directory" in missing.output
+
+
+class _NoContainer:
+    closed = False
+
+    async def close(self) -> None:
+        _NoContainer.closed = True
+
+
+def _fix_args(repo: Path, text: str) -> list[str]:
+    issue = repo.parent / "bug.md"
+    issue.write_text(text, encoding="utf-8")
+    return ["fix", "--repo", str(repo), "--issue-file", str(issue)]
+
+
+@pytest.mark.parametrize(("stage", "code"), [("REPRODUCED", 0), ("NEEDS_INFO", 1)])
+def test_fix_reports_the_outcome_and_closes_the_sandbox(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, stage: Stage, code: int
+) -> None:
+    async def create(*args: object, **kwargs: object) -> _NoContainer:
+        return _NoContainer()
+
+    async def pipeline(*args: object) -> FixReport:
+        return FixReport(stage=stage, reason="why" if code else "")
+
+    use(monkeypatch, FakeLLMClient([]))
+    monkeypatch.setattr(cli.DockerSandbox, "create", create)
+    monkeypatch.setattr(cli, "fix_issue", pipeline)
+    _NoContainer.closed = False
+
+    result = runner.invoke(cli.app, _fix_args(repo, "it breaks"))
+
+    assert (result.exit_code, _NoContainer.closed) == (code, True)
+    assert stage in result.output
+
+
+def test_fix_without_docker_fails_cleanly(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def create(*args: object, **kwargs: object) -> _NoContainer:
+        raise SandboxError("docker could not start the container: not running")
+
+    use(monkeypatch, FakeLLMClient([]))
+    monkeypatch.setattr(cli.DockerSandbox, "create", create)
+
+    result = runner.invoke(cli.app, _fix_args(repo, "it breaks"))
+
+    assert result.exit_code == 2 and "not running" in result.output
+
+
+def test_fix_refuses_an_empty_issue(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    use(monkeypatch, FakeLLMClient([]))
+
+    result = runner.invoke(cli.app, _fix_args(repo, "  \n"))
+
+    assert result.exit_code == 2 and "empty" in result.output
+
+
+@pytest.mark.parametrize("image", ["a b", "--privileged"])
+def test_fix_refuses_a_bad_image_name(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, image: str
+) -> None:
+    use(monkeypatch, FakeLLMClient([]))
+
+    result = runner.invoke(cli.app, [*_fix_args(repo, "it breaks"), f"--image={image}"])
+
+    assert result.exit_code == 2 and "Error:" in result.output
