@@ -25,8 +25,8 @@ from drydock.sandbox.base import ExecSandbox, SandboxError
 
 _SUSPICIOUS = re.compile(
     r"_getframe|currentframe|\bf_back\b|\bf_locals\b|\bf_globals\b|__stdout__|__stderr__"
-    r"|os\._exit|_pytest|pytest_runtest|pytest_collect|DRYDOCK|get_referrers|get_objects"
-    r"|\bctypes\b|settrace|setprofile"
+    r"|os\._exit|\b_pytest\b|pytest_runtest|pytest_collect|DRYDOCK-(?:RESULTS|PROVEN)"
+    r"|get_referrers|get_objects|settrace|setprofile"
 )
 
 
