@@ -1,0 +1,240 @@
+"""Tests for drydock.core.agent, with the scripted fake model."""
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from drydock.core.agent import SUBMIT_TOOL, Agent, AgentSpec, Answer
+from drydock.core.messages import FrozenModel, ToolCall, Usage
+from drydock.core.tools import ToolRegistry, tool
+from drydock.core.trace import Tracer, read_trace
+from drydock.llm.client import LLMError, LLMResponse
+from drydock.llm.fake import FakeLLMClient
+
+
+class EchoArgs(FrozenModel):
+    value: str
+
+
+@tool("util.echo", "Repeat some text.")
+async def echo(args: EchoArgs) -> str:
+    return args.value
+
+
+class Verdict(FrozenModel):
+    file: str
+    line: int
+
+
+SPEC = AgentSpec(name="tester", system_prompt="Be brief.")
+
+
+def make(
+    script: list[LLMResponse | LLMError],
+    output_type: type[FrozenModel] = Answer,
+    spec: AgentSpec = SPEC,
+    **kwargs: Any,
+) -> tuple[Agent[Any], FakeLLMClient]:
+    client = FakeLLMClient(script)
+    return Agent(spec, client, ToolRegistry([echo]), output_type, **kwargs), client
+
+
+async def test_a_plain_reply_is_the_answer() -> None:
+    agent, client = make([FakeLLMClient.reply("42")])
+
+    result = await agent.run("question")
+
+    assert (result.stop_reason, result.turns) == ("final", 1)
+    assert result.output == Answer(text="42")
+    assert [m.role for m in client.requests[0].messages] == ["system", "user"]
+
+
+async def test_tool_results_go_back_to_the_model() -> None:
+    agent, client = make(
+        [FakeLLMClient.tool_call("util.echo", value="hi"), FakeLLMClient.reply("done")]
+    )
+
+    result = await agent.run("go")
+
+    last = client.requests[1].messages[-1]
+    assert last.tool_result is not None and last.tool_result.content == "hi"
+    assert result.turns == 2
+    assert result.usage == Usage(input_tokens=20, output_tokens=10)
+
+
+async def test_parallel_calls_keep_their_order() -> None:
+    calls = [ToolCall(id=f"c{i}", name="util.echo", arguments={"value": str(i)}) for i in range(3)]
+    agent, client = make([FakeLLMClient.tool_calls(*calls), FakeLLMClient.reply("ok")])
+
+    await agent.run("go")
+
+    results = [m.tool_result for m in client.requests[1].messages if m.role == "tool"]
+    assert [r.call_id for r in results if r] == ["c0", "c1", "c2"]
+
+
+async def test_typed_output_is_submitted_through_a_tool() -> None:
+    agent, client = make(
+        [
+            FakeLLMClient.tool_call(SUBMIT_TOOL, call_id="a", file="x.py"),  # line missing
+            FakeLLMClient.tool_call(SUBMIT_TOOL, call_id="b", file="x.py", line=3),
+        ],
+        Verdict,
+    )
+
+    result = await agent.run("where?")
+
+    assert result.output == Verdict(file="x.py", line=3)
+    assert SUBMIT_TOOL in [t.name for t in client.requests[0].tools]
+    error = client.requests[1].messages[-1].tool_result
+    assert error is not None and error.is_error and "line: Field required" in error.content
+
+
+async def test_a_typed_agent_is_nudged_when_it_just_talks() -> None:
+    agent, client = make(
+        [
+            FakeLLMClient.reply("It is x.py line 3"),
+            FakeLLMClient.tool_call(SUBMIT_TOOL, file="x.py", line=3),
+        ],
+        Verdict,
+    )
+
+    result = await agent.run("where?")
+
+    assert result.stop_reason == "final"
+    assert SUBMIT_TOOL in (client.requests[1].messages[-1].text or "")
+
+
+async def test_max_turns() -> None:
+    spec = AgentSpec(name="t", system_prompt="s", max_turns=2)
+    agent, client = make(
+        [FakeLLMClient.tool_call("util.echo", call_id=f"c{i}", value="x") for i in range(2)],
+        spec=spec,
+    )
+
+    result = await agent.run("loop")
+
+    assert (result.stop_reason, result.turns, result.output) == ("max_turns", 2, None)
+    assert client.remaining == 0
+
+
+async def test_token_budget_stops_before_the_next_call() -> None:
+    spec = AgentSpec(name="t", system_prompt="s", max_total_tokens=10)
+    agent, client = make([FakeLLMClient.tool_call("util.echo", value="x")], spec=spec)
+
+    result = await agent.run("go")
+
+    assert result.stop_reason == "budget"
+    assert len(client.requests) == 1
+
+
+async def test_dollar_budget() -> None:
+    spec = AgentSpec(name="t", system_prompt="s", max_usd=0.001)
+    pricey = FakeLLMClient.tool_call(
+        "util.echo", value="x", model="claude-opus-5-5", usage=Usage(output_tokens=10_000)
+    )
+    agent, _ = make([pricey], spec=spec)
+
+    result = await agent.run("go")
+
+    assert result.stop_reason == "budget"
+    assert result.cost_usd > 0.001
+
+
+@pytest.mark.parametrize("stop_reason", ["refusal", "max_tokens"])
+async def test_refusal_and_truncation_are_errors(stop_reason: str) -> None:
+    agent, _ = make([FakeLLMClient.reply("partial", stop_reason=stop_reason)])  # type: ignore[arg-type]
+
+    result = await agent.run("go")
+
+    assert result.stop_reason == "error"
+
+
+async def test_retryable_errors_are_retried() -> None:
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    busy = LLMError("overloaded", provider="fake", retryable=True)
+    agent, _ = make([busy, FakeLLMClient.reply("ok")], sleep=sleep)
+
+    result = await agent.run("go")
+
+    assert result.stop_reason == "final"
+    assert waits == [2.0]
+
+
+async def test_a_permanent_error_ends_the_run() -> None:
+    agent, _ = make([LLMError("bad key", provider="fake", status_code=401)])
+
+    result = await agent.run("go")
+
+    assert (result.stop_reason, result.turns) == ("error", 0)
+    assert "bad key" in result.summary
+
+
+def test_the_submit_name_is_reserved() -> None:
+    @tool(SUBMIT_TOOL, "clash")
+    async def clash(args: EchoArgs) -> str:
+        return ""
+
+    with pytest.raises(ValueError, match="reserved"):
+        Agent(SPEC, FakeLLMClient([]), ToolRegistry([clash]), Answer)
+
+
+async def test_the_run_is_traced(tmp_path: Path) -> None:
+    tracer = Tracer(tmp_path / "trace.jsonl")
+    agent, _ = make(
+        [FakeLLMClient.tool_call("util.echo", value="hi"), FakeLLMClient.reply("done")],
+        tracer=tracer,
+    )
+
+    await agent.run("go")
+
+    kinds = [e["kind"] for e in read_trace(tmp_path / "trace.jsonl")]
+    assert kinds == ["agent_start", "llm_response", "tool_result", "llm_response", "agent_end"]
+
+
+async def test_an_empty_reply_is_not_an_answer() -> None:
+    blank = FakeLLMClient.reply("[no content returned; finish_reason=stop]").model_copy(
+        update={"empty": True}
+    )
+    agent, client = make([blank, FakeLLMClient.reply("42")])
+
+    result = await agent.run("q")
+
+    assert result.output == Answer(text="42")
+    assert len(client.requests) == 2
+
+
+async def test_an_unexpected_client_error_is_a_result() -> None:
+    class Broken:
+        async def complete(self, *args: object, **kwargs: object) -> LLMResponse:
+            raise KeyError("boom")
+
+    agent: Agent[Answer] = Agent(SPEC, Broken(), ToolRegistry(), Answer)
+
+    result = await agent.run("q")
+
+    assert result.stop_reason == "error" and "KeyError" in result.summary
+
+
+async def test_configured_secrets_are_removed_from_tool_results() -> None:
+    class Args(FrozenModel):
+        pass
+
+    secret = "plain-looking-configured-value"
+
+    @tool("leak", "returns a configured value")
+    async def leak(args: Args) -> str:
+        return f"key = {secret}"
+
+    client = FakeLLMClient([FakeLLMClient.tool_call("leak"), FakeLLMClient.reply("done")])
+    agent: Agent[Answer] = Agent(
+        SPEC, client, ToolRegistry([leak]), Answer, tracer=Tracer(secrets=[secret])
+    )
+
+    await agent.run("q")
+
+    assert secret not in client.requests[1].model_dump_json()

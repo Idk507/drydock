@@ -1,0 +1,112 @@
+"""What tools may do to a target repository, whatever isolates it.
+
+Phase 1 needs only reading; Session 2.1 grows this into the full `Sandbox` protocol (exec,
+write, snapshot). Tools depend on this protocol, never on a provider, so swapping
+`LocalUnsafe` for Docker later changes no tool.
+
+Every path crossing this boundary is relative to the repo root and uses `/`.
+"""
+
+from collections.abc import Sequence
+from fnmatch import fnmatchcase
+from pathlib import PurePosixPath
+from typing import Protocol
+
+# Never read or listed, by any provider: their contents would be sent to the LLM provider.
+_SECRET_NAMES = frozenset(
+    {
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+        "_netrc",
+        ".git-credentials",
+        ".envrc",
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "credentials",
+        "credentials.json",
+        "secrets.json",
+        "secrets.yaml",
+        "secrets.yml",
+        "secrets.toml",
+    }
+)
+_SECRET_SUFFIXES = (
+    ".pem",
+    ".key",
+    ".pfx",
+    ".p12",
+    ".ppk",
+    ".jks",
+    ".keystore",
+    ".tfstate",
+    ".tfstate.backup",
+    ".tfvars",
+)
+_TEMPLATE_ENV = frozenset({".env.example", ".env.sample", ".env.template"})
+# Directories that are noise or internal state (`.git/config` can hold a token).
+SKIPPED_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".pytest_cache",
+        ".tox",
+        "dist",
+        "build",
+    }
+)
+
+
+class SandboxError(Exception):
+    """A file operation was refused or failed. The message is safe to show the model."""
+
+
+def is_secret_path(path: str) -> bool:
+    """True for files that hold credentials by convention. Case-insensitive, for Windows."""
+    parts = [part.lower() for part in PurePosixPath(path).parts]
+    if not parts:
+        return False
+    name = parts[-1]
+    if name in _TEMPLATE_ENV:
+        return False
+    return (
+        name == ".env"
+        or name.startswith((".env.", ".env-", ".env_"))
+        or name.endswith(".env")
+        or name in _SECRET_NAMES
+        or name.endswith(_SECRET_SUFFIXES)
+    )
+
+
+def path_matches(path: str, pattern: str) -> bool:
+    """Glob match on a whole relative path. `*` crosses `/`, and a leading `**/` is optional,
+    so `**/*.py` also finds files in the root."""
+    if fnmatchcase(path, pattern):
+        return True
+    return pattern.startswith("**/") and path_matches(path, pattern[3:])
+
+
+def incomplete_note(sandbox: object) -> str:
+    """A warning to add to a result when the sandbox could not list every file."""
+    if not getattr(sandbox, "truncated", False):
+        return ""
+    return "\n[the file list is incomplete: the repository is too large to search all of it]"
+
+
+class Sandbox(Protocol):
+    """Read access to one target repository."""
+
+    async def read_text(self, path: str) -> str:
+        """The file's text. Raises `SandboxError` if refused, missing, binary or too large."""
+        ...
+
+    async def list_files(self) -> Sequence[str]:
+        """Every readable file, sorted. Secret files and `SKIPPED_DIRS` are left out."""
+        ...

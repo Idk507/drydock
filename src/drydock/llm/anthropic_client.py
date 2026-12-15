@@ -191,7 +191,8 @@ def parse_response(reply: Mapping[str, Any], tools: Sequence[ToolDefinition] = (
             blocks=tuple(_echoable(blocks[:fallback_at]) + blocks[fallback_at:]),
         )
 
-    if text is None and not tool_calls and provider_blocks is None:
+    empty = text is None and not tool_calls
+    if empty and provider_blocks is None:
         # e.g. a refusal before any output. An assistant message can't be empty.
         text = f"[no content returned; stop_reason={reply.get('stop_reason')}]"
 
@@ -214,6 +215,7 @@ def parse_response(reply: Mapping[str, Any], tools: Sequence[ToolDefinition] = (
         usage=_usage_of(usage),
         model=_serving_model(reply, blocks, usage),
         other_attempts=other_attempts,
+        empty=empty,
     )
 
 

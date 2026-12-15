@@ -13,6 +13,7 @@ dependencies = [
     "openai",
     "pydantic>=2",
     "pydantic-settings",
+    "regex>=2026.11.30",
     "rich",
     "structlog",
     "tavily-python",
@@ -30,6 +31,7 @@ dev = [
     "pytest",
     "pytest-asyncio",
     "ruff",
+    "types-regex>=2026.12.8.20261209",
 ]
 
 [build-system]

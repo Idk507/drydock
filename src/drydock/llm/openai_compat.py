@@ -130,7 +130,8 @@ def parse_response(
     if message.get("refusal"):
         stop = "refusal"
         text = text or message["refusal"]
-    if text is None and not tool_calls:
+    empty = text is None and not tool_calls
+    if empty:
         text = f"[no content returned; finish_reason={finish}]"
 
     usage = reply.get("usage") or {}
@@ -143,6 +144,7 @@ def parse_response(
     return LLMResponse(
         message=Message(role="assistant", text=text, tool_calls=tool_calls),
         stop_reason=stop,
+        empty=empty,
         usage=Usage(
             input_tokens=uncached,
             output_tokens=usage.get("completion_tokens") or 0,

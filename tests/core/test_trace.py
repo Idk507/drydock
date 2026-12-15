@@ -1,0 +1,52 @@
+"""Tests for drydock.core.trace. All "keys" are built at runtime and fake."""
+
+from pathlib import Path
+
+from drydock.core.messages import ToolCall
+from drydock.core.trace import REDACTED, Tracer, new_run_id, read_trace, redact
+
+
+def test_redacts_known_values_and_key_shapes() -> None:
+    fake = "nvapi-" + "A" * 24
+
+    assert redact(f"a {fake} b") == f"a {REDACTED} b"
+    assert redact("token=hunter2-hunter2", ["hunter2-hunter2"]) == f"token={REDACTED}"
+    assert redact("plain text", ["", "absent"]) == "plain text"
+
+
+def test_redacts_a_whole_private_key() -> None:
+    dashes, label = "-" * 5, "PRIVATE KEY"  # assembled so the secret scan ignores it
+    block = f"{dashes}BEGIN {label}{dashes}\nabc\ndef\n{dashes}END {label}{dashes}"
+
+    assert redact(f"x {block} y") == f"x {REDACTED} y"
+
+
+def test_events_are_appended_as_redacted_json(tmp_path: Path) -> None:
+    fake = "sk-ant-" + "B" * 24
+    tracer = Tracer.for_run(tmp_path, "r1", secrets=["s3cret-value"])
+    call = ToolCall(id="c", name="fs.read", arguments={"path": "s3cret-value.txt"})
+
+    tracer.event("one", text=f"key {fake}", calls=(call,))
+    tracer.event("two", n=2)
+
+    assert tracer.path == tmp_path / "r1" / "trace.jsonl"
+    raw = tracer.path.read_text(encoding="utf-8")
+    assert fake not in raw and "s3cret-value" not in raw
+    events = read_trace(tracer.path)
+    assert [e["kind"] for e in events] == ["one", "two"]
+    assert events[0]["calls"][0]["arguments"]["path"] == f"{REDACTED}.txt"
+
+
+def test_a_torn_last_line_is_ignored(tmp_path: Path) -> None:
+    path = tmp_path / "t.jsonl"
+    path.write_text('{"kind": "a"}\n{"kind": "b', encoding="utf-8")
+
+    assert [e["kind"] for e in read_trace(path)] == ["a"]
+
+
+def test_no_path_means_no_writing() -> None:
+    Tracer().event("ignored")
+
+
+def test_run_ids_differ() -> None:
+    assert new_run_id() != new_run_id()

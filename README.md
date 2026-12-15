@@ -69,6 +69,25 @@ GitHub Issue
 Python 3.12 · `uv` · Typer (CLI) · Pydantic v2 · asyncio · Anthropic SDK + OpenAI-compatible client (OpenAI, Hugging Face, Nebius, any compatible endpoint) · Tavily (web search) ·
 Docker / OpenShell / MXC · GitHub REST via `httpx` · MCP Python SDK · pytest · Rich
 
+## Works today: ask about a repo (Phase 1)
+
+```powershell
+uv sync
+uv run drydock ask --repo . --i-know-this-is-unsafe "Where is the agent loop implemented?"
+```
+
+It only reads. There is no sandbox yet, hence the flag, and file contents are sent to your LLM
+provider (files that conventionally hold secrets, such as `.env` and `*.pem`, are refused).
+Set `DRYDOCK_LLM_PROVIDER` and that provider's key in `.env`; providers other than Anthropic also
+need `DRYDOCK_MODEL_FAST`, `DRYDOCK_MODEL_STANDARD` and `DRYDOCK_MODEL_STRONG`.
+Each run writes a redacted trace to `runs/<run_id>/trace.jsonl`.
+
+Once per clone, turn on the hook that blocks pushing secrets:
+
+```powershell
+git config core.hooksPath .githooks
+```
+
 ## Quick start (Windows, PowerShell) - available after Phase 2
 
 ```powershell
