@@ -1,6 +1,7 @@
 """Tests for `drydock ask`, with the scripted fake model. No network, no real `.env`."""
 
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from typer.testing import CliRunner
@@ -14,6 +15,7 @@ from drydock.eval.seeded_bugs import SeededBug
 from drydock.llm.client import LLMError
 from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines.fix_issue import FixReport
+from drydock.pipelines.review_pr import ReviewReport
 from drydock.sandbox.base import SandboxError
 
 runner = CliRunner()
@@ -199,3 +201,39 @@ def test_fix_does_not_call_unpriced_spend_free(repo: Path, monkeypatch: pytest.M
     result = runner.invoke(cli.app, _fix_args(repo, "it breaks"))
 
     assert "cost unknown" in result.output
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])
+def test_review_saves_the_report_and_fails_on_important_findings(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, encoding: str
+) -> None:
+    use(monkeypatch, FakeLLMClient([]))
+    sandbox = AsyncMock()
+    monkeypatch.setattr(cli.DockerSandbox, "create", AsyncMock(return_value=sandbox))
+    seen: list[str] = []
+
+    async def pipeline(diff: str, *args: object, **kwargs: object) -> ReviewReport:
+        seen.append(diff)
+        return ReviewReport(problems=("security review failed",))
+
+    monkeypatch.setattr(cli, "review_pr", pipeline)
+    diff = repo.parent / "change.diff"
+    diff.write_text("--- a/x\n+++ b/x\n", encoding=encoding, newline="\n")
+
+    result = runner.invoke(cli.app, ["review", "--repo", str(repo), "--diff-file", str(diff)])
+
+    assert result.exit_code == 1, result.output
+    assert "Incomplete review" in result.output
+    assert seen == ["--- a/x\n+++ b/x\n"]
+    assert list((repo.parent / "runs").glob("*/review.json"))
+    sandbox.close.assert_awaited_once()
+
+
+def test_review_refuses_an_unknown_depth(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    use(monkeypatch, FakeLLMClient([]))
+
+    result = runner.invoke(
+        cli.app, ["review", "--repo", str(repo), "--diff-file", "x", "--depth", "max"]
+    )
+
+    assert result.exit_code == 2

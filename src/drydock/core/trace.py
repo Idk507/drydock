@@ -26,17 +26,26 @@ _KEY_SHAPES = re.compile(
     r"|\bAKIA[0-9A-Z]{16}\b"  # AWS access key id
     r"|\bAIza[0-9A-Za-z_-]{30,}"  # Google API key
     r"|\bxox[baprs]-[0-9A-Za-z-]{10,}"  # Slack token
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
-    re.DOTALL,
+    # A private key is its header plus the base64 lines under it (plain, escaped in a string, or
+    # in a diff). Stopping at the first line of anything else matters: a header quoted in code
+    # must not hide the code after it.
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----"
+    r"(?:(?:\\[rn]|\r?\n)[ \t+\->\"']*"
+    r"(?:[A-Za-z0-9+/]*={0,2}|(?:Proc-Type|DEK-Info|Version|Comment):[^\r\n\\]*)"
+    r"(?=[\"',+ \t]*(?:\\[rn]|\r?\n|\Z))[\"',+ \t]*)*"
+    r"(?:(?:\\[rn]|\r?\n)?[ \t+\->\"']*-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----)?"
 )
 
 
-def redact(text: str, secrets: Iterable[str] = ()) -> str:
-    """`text` with known secret values and key-shaped strings replaced."""
+def redact(text: str, secrets: Iterable[str] = (), *, keep_lines: bool = False) -> str:
+    """`text` with known secret values and key-shaped strings replaced. With `keep_lines`, line
+    numbers in the result still point at the same places."""
     for secret in secrets:
         if secret:
             text = text.replace(secret, REDACTED)
-    return _KEY_SHAPES.sub(REDACTED, text)
+    return _KEY_SHAPES.sub(
+        lambda m: REDACTED + ("\n" * m[0].count("\n") if keep_lines else ""), text
+    )
 
 
 def new_run_id() -> str:

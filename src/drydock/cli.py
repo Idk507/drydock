@@ -1,4 +1,4 @@
-"""The `drydock` command: `ask` (a question), `fix` (an issue) and `eval` (the seeded bugs).
+"""The `drydock` command: `ask` (a question), `fix` (an issue), `review` (a diff) and `eval`.
 
 uv run drydock ask --repo . --i-know-this-is-unsafe "Where is the agent loop implemented?"
 """
@@ -22,10 +22,11 @@ from drydock.core.tools import ToolRegistry
 from drydock.core.trace import Tracer, new_run_id, redact
 from drydock.eval.run import CaseResult, evaluate, summary
 from drydock.eval.seeded_bugs import CASES, SeededBug
-from drydock.llm.client import LLMError
+from drydock.llm.client import LLMClient, LLMError
 from drydock.llm.factory import create_client
 from drydock.llm.pricing import cost_text
 from drydock.pipelines.fix_issue import FixReport, fix_issue
+from drydock.pipelines.review_pr import Depth, ReviewReport, render, review_pr, scrubbed
 from drydock.sandbox.base import SandboxError
 from drydock.sandbox.docker_provider import DockerSandbox
 from drydock.sandbox.local_unsafe import LocalUnsafeSandbox
@@ -141,12 +142,7 @@ def fix(
     try:
         tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
         board = Blackboard.open(settings.runs_dir, run_id)
-        spawner = MeteredSpawner(
-            client,
-            tracer,
-            max_usd=settings.run_max_usd,
-            max_seconds=settings.run_max_minutes * 60,
-        )
+        spawner = _metered(client, tracer, settings)
         report = asyncio.run(
             _fix(
                 issue,
@@ -197,6 +193,105 @@ async def _fix(
         return await fix_issue(issue, sandbox, spawner, board)
     finally:
         await sandbox.close()
+
+
+@app.command()
+def review(
+    repo: Annotated[Path, typer.Option("--repo", help="The repository, with the change applied")],
+    diff_file: Annotated[
+        Path, typer.Option("--diff-file", help="The change, e.g. from `git diff main...`")
+    ],
+    depth: Annotated[str, typer.Option(help="quick, standard or deep")] = "standard",
+    previous: Annotated[
+        Path | None, typer.Option(help="review.json from an earlier run: report only what is new")
+    ] = None,
+    image: Annotated[str, typer.Option(help="Sandbox image")] = "drydock-sandbox",
+) -> None:
+    """Review a change: several reviewers, then a second agent tries to disprove each finding.
+    Exits 1 if there is something important or the review is incomplete."""
+    _tolerant_output()
+    chosen = _as_depth(depth)
+    try:
+        diff = _read_diff(diff_file)
+        earlier = ReviewReport.model_validate_json(previous.read_bytes()) if previous else None
+    except (OSError, ValueError) as error:
+        _fail(f"can't read the input: {error}")
+    if not repo.is_dir():
+        _fail(f"not a directory: {repo}")
+    try:
+        settings = Settings()
+        client = create_client(settings)
+        policy = SandboxPolicy(image=image, exec_timeout_s=600, lifetime_s=4 * 3600)
+    except (ConfigError, ValidationError) as error:
+        _fail(str(error))
+
+    secrets = _secret_values(settings)
+    run_id = new_run_id()
+    try:
+        tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
+        spawner = _metered(client, tracer, settings)
+        report = asyncio.run(
+            _review(
+                diff, repo, policy, spawner, chosen, earlier, [settings.runs_dir], tuple(secrets)
+            )
+        )
+    except (LLMError, SandboxError, OSError) as error:
+        _fail(redact(str(error), secrets))
+
+    run = settings.runs_dir / run_id
+    report = scrubbed(report, tuple(secrets))
+    text = render(report)
+    (run / "review.md").write_text(text, encoding="utf-8", errors="replace")
+    (run / "review.json").write_text(
+        report.model_dump_json(indent=2), encoding="utf-8", errors="replace"
+    )
+    typer.echo(_printable(text))
+    cost = cost_text(report.cost_usd, spawner.unpriced)
+    typer.echo(f"cost {cost}; run: {run}", err=True)
+    if report.blocking or not report.complete:
+        raise typer.Exit(1)
+
+
+async def _review(
+    diff: str,
+    repo: Path,
+    policy: SandboxPolicy,
+    spawner: Spawner,
+    depth: Depth,
+    previous: ReviewReport | None,
+    exclude: list[Path],
+    secrets: tuple[str, ...],
+) -> ReviewReport:
+    sandbox = await DockerSandbox.create(repo, policy, exclude=exclude)
+    try:
+        return await review_pr(
+            diff, sandbox, spawner, depth=depth, previous=previous, secrets=secrets
+        )
+    finally:
+        await sandbox.close()
+
+
+def _read_diff(path: Path) -> str:
+    data = path.read_bytes()
+    # Windows PowerShell 5 writes `>` redirects as UTF-16.
+    encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    return data.decode(encoding, errors="replace")
+
+
+def _as_depth(depth: str) -> Depth:
+    for known in ("quick", "standard", "deep"):
+        if depth == known:
+            return known
+    _fail("--depth must be quick, standard or deep")
+
+
+def _metered(client: LLMClient, tracer: Tracer, settings: Settings) -> MeteredSpawner:
+    return MeteredSpawner(
+        client,
+        tracer,
+        max_usd=settings.run_max_usd,
+        max_seconds=settings.run_max_minutes * 60,
+    )
 
 
 @app.command(name="eval")
