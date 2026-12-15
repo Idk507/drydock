@@ -12,6 +12,8 @@ from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 from typing import Protocol
 
+from drydock.core.messages import FrozenModel
+
 # Never read or listed, by any provider: their contents would be sent to the LLM provider.
 _SECRET_NAMES = frozenset(
     {
@@ -85,6 +87,25 @@ def is_secret_path(path: str) -> bool:
     )
 
 
+def relative_parts(path: str) -> tuple[str, ...]:
+    """The parts of a repo-relative path, or `SandboxError` if it is anything else."""
+    normal = path.replace("\\", "/")
+    parts = PurePosixPath(normal).parts
+    if not parts or normal.startswith("/") or ":" in path or "\0" in path or ".." in parts:
+        raise SandboxError(f"path must be relative to the repo root: {path!r}")
+    return parts
+
+
+class ExecResult(FrozenModel):
+    """What a command did inside the sandbox. A failing command is a result, not an error."""
+
+    exit_code: int
+    stdout: str
+    stderr: str
+    timed_out: bool = False
+    truncated: bool = False
+
+
 def path_matches(path: str, pattern: str) -> bool:
     """Glob match on a whole relative path. `*` crosses `/`, and a leading `**/` is optional,
     so `**/*.py` also finds files in the root."""
@@ -110,3 +131,19 @@ class Sandbox(Protocol):
     async def list_files(self) -> Sequence[str]:
         """Every readable file, sorted. Secret files and `SKIPPED_DIRS` are left out."""
         ...
+
+
+class ExecSandbox(Sandbox, Protocol):
+    """A sandbox that isolates well enough to change files and run code."""
+
+    async def write_text(self, path: str, text: str) -> None: ...
+
+    async def exec(self, argv: Sequence[str]) -> ExecResult:
+        """Run a program (no shell) in the repo root, under the policy's limits."""
+        ...
+
+    async def snapshot(self) -> "ExecSandbox":
+        """An independent copy of the current workspace. Each fixer gets its own."""
+        ...
+
+    async def close(self) -> None: ...

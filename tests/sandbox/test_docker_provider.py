@@ -1,0 +1,339 @@
+"""Tests for the Docker provider with a fake `docker`, so they run without a daemon."""
+
+import asyncio
+import io
+import sys
+import tarfile
+from collections.abc import Sequence
+from functools import partial
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from drydock.core.messages import FrozenModel, ToolCall
+from drydock.core.tools import ToolRegistry, tool
+from drydock.sandbox import docker_provider
+from drydock.sandbox.base import SandboxError
+from drydock.sandbox.docker_provider import DockerSandbox, RawResult, pack_repo, run_arguments
+from drydock.sandbox.local_unsafe import LocalUnsafeSandbox
+from drydock.sandbox.policy import SandboxPolicy
+
+
+class FakeDocker:
+    def __init__(self, *results: RawResult) -> None:
+        self.calls: list[tuple[list[str], bytes | None]] = []
+        self.results = list(results)
+
+    async def __call__(
+        self, args: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
+    ) -> RawResult:
+        self.calls.append((list(args), stdin))
+        return self.results.pop(0) if self.results else RawResult(0, b"", b"")
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    (tmp_path / "app.py").write_text("print('hi')\n", encoding="utf-8")
+    (tmp_path / "run.sh").write_bytes(b"#!/bin/sh\n")
+    (tmp_path / ".env").write_text("KEY=not-real\n", encoding="utf-8")
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    return tmp_path
+
+
+def test_the_container_is_locked_down() -> None:
+    args = run_arguments("c1", SandboxPolicy(memory_mb=256, max_processes=32))
+
+    for flag in (
+        "--network=none",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--user=1000:1000",
+        "--memory=256m",
+        "--memory-swap=256m",
+        "--pids-limit=32",
+        "--pull=never",
+    ):
+        assert flag in args
+    assert not any(a.startswith(("--volume", "--mount", "--privileged", "-v")) for a in args)
+
+
+def test_an_allowlist_is_refused_not_ignored() -> None:
+    with pytest.raises(SandboxError, match="allowlist"):
+        run_arguments("c1", SandboxPolicy(network="allowlist", allow_hosts=("pypi.org",)))
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"network": "allowlist"},
+        {"allow_hosts": ("x",)},
+        {"image": "--privileged"},
+        {"image": "a b"},
+        {"memory_mb": 1},
+    ],
+)
+def test_bad_policies(fields: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        SandboxPolicy.model_validate(fields)
+
+
+async def test_create_copies_the_repo_without_secrets(repo: Path) -> None:
+    docker = FakeDocker()
+
+    await DockerSandbox.create(repo, runner=docker)
+
+    (start, _), (unpack, archive) = docker.calls
+    assert start[0] == "run" and unpack[-4:] == ["-xf", "-", "-C", "/workspace"]
+    assert archive is not None
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        modes = {member.name: member.mode for member in tar.getmembers()}
+    assert modes == {"app.py": 0o644, "run.sh": 0o755}
+
+
+async def test_a_failed_copy_removes_the_container(repo: Path) -> None:
+    docker = FakeDocker(RawResult(0, b"", b""), RawResult(2, b"", b"disk full"))
+
+    with pytest.raises(SandboxError, match="disk full"):
+        await DockerSandbox.create(repo, runner=docker)
+
+    assert docker.calls[-1][0][:2] == ["rm", "--force"]
+
+
+async def test_exec_passes_arguments_without_a_shell() -> None:
+    docker = FakeDocker(RawResult(1, b"out", b"err"))
+    sandbox = DockerSandbox("c1", SandboxPolicy(exec_timeout_s=5), docker)
+
+    result = await sandbox.exec(["pytest", "-q", "; rm -rf /"])
+
+    assert docker.calls[0][0] == [
+        "exec",
+        "c1",
+        "timeout",
+        "--signal=KILL",
+        "5",
+        "pytest",
+        "-q",
+        "; rm -rf /",
+    ]
+    assert (result.exit_code, result.stdout, result.stderr, result.timed_out) == (
+        1,
+        "out",
+        "err",
+        False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw", "lasted_s", "timed_out"),
+    [
+        (RawResult(137, b"", b""), 0.1, True),  # `timeout` killed it at the limit
+        (RawResult(137, b"", b""), 0.0, False),  # out of memory, or killed by itself
+        (RawResult(-1, b"", b"", True), 0.0, True),  # the daemon stopped answering
+    ],
+)
+async def test_exec_timeouts(raw: RawResult, lasted_s: float, timed_out: bool) -> None:
+    async def docker(
+        args: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
+    ) -> RawResult:
+        await asyncio.sleep(lasted_s)
+        return raw
+
+    sandbox = DockerSandbox("c1", SandboxPolicy(exec_timeout_s=0.05), docker)
+
+    assert (await sandbox.exec(["x"])).timed_out is timed_out
+
+
+@pytest.mark.parametrize("path", ["../x", "/etc/passwd", ".env", "a/../../b", "C:x", ""])
+async def test_paths_are_checked_before_docker_runs(path: str) -> None:
+    docker = FakeDocker()
+    sandbox = DockerSandbox("c1", SandboxPolicy(), docker)
+
+    with pytest.raises(SandboxError):
+        await sandbox.read_text(path)
+    with pytest.raises(SandboxError):
+        await sandbox.write_text(path, "x")
+    assert docker.calls == []
+
+
+async def test_write_keeps_the_path_out_of_the_script() -> None:
+    docker = FakeDocker()
+
+    await DockerSandbox("c1", SandboxPolicy(), docker).write_text("a/$(id).py", "text")
+
+    args, stdin = docker.calls[0]
+    assert args[-1] == "/workspace/a/$(id).py" and "$(id)" not in args[-3]
+    assert stdin == b"text"
+
+
+async def test_list_files_hides_secrets() -> None:
+    listing = b"/workspace/a.py\0/workspace/.env\0/workspace/node_modules/x.js\0"
+    docker = FakeDocker(RawResult(0, listing, b""))
+
+    assert await DockerSandbox("c1", SandboxPolicy(), docker).list_files() == ["a.py"]
+
+
+async def test_close_is_idempotent() -> None:
+    docker = FakeDocker()
+    sandbox = DockerSandbox("c1", SandboxPolicy(), docker)
+
+    await sandbox.close()
+    await sandbox.close()
+
+    assert len(docker.calls) == 1
+
+
+async def test_an_oversized_repo_is_refused_before_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "big.bin").write_bytes(b"x" * 101)
+    monkeypatch.setattr(docker_provider, "MAX_COPY_BYTES", 100)
+    monkeypatch.setattr(Path, "read_bytes", lambda self: pytest.fail("read an oversized file"))
+
+    with pytest.raises(SandboxError, match="larger than"):
+        await pack_repo(tmp_path)
+
+
+@pytest.mark.parametrize("raw", [RawResult(125, b"", b"cannot start"), None])
+async def test_a_failed_or_cancelled_start_removes_the_container(raw: RawResult | None) -> None:
+    calls: list[str] = []
+
+    async def docker(
+        args: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
+    ) -> RawResult:
+        calls.append(args[0])
+        if args[0] == "run":
+            if raw is None:
+                raise asyncio.CancelledError
+            return raw
+        return RawResult(0, b"", b"")
+
+    with pytest.raises((SandboxError, asyncio.CancelledError)):
+        await DockerSandbox._start(SandboxPolicy(), docker)
+
+    assert calls == ["run", "rm"]
+
+
+async def test_a_failed_removal_can_be_retried() -> None:
+    docker = FakeDocker(RawResult(1, b"", b"busy"))
+    sandbox = DockerSandbox("c1", SandboxPolicy(), docker)
+
+    await sandbox.close()
+    await sandbox.close()
+    await sandbox.close()
+
+    assert len(docker.calls) == 2
+
+
+async def test_reads_come_from_the_copy_until_something_runs(repo: Path) -> None:
+    docker = FakeDocker()
+    sandbox = await DockerSandbox.create(repo, runner=docker)
+
+    assert await sandbox.list_files() == ["app.py", "run.sh"]
+    assert (await sandbox.read_text("app.py")).splitlines() == ["print('hi')"]
+    assert len(docker.calls) == 2  # start and unpack only
+
+    await sandbox.exec(["true"])
+    await sandbox.read_text("app.py")
+
+    assert docker.calls[-1][0][2] == "head"
+
+
+async def test_excluded_folders_are_not_copied(repo: Path) -> None:
+    (repo / "runs").mkdir()
+    (repo / "runs" / "trace.jsonl").write_text("{}", encoding="utf-8")
+
+    archive = await pack_repo(repo, [repo / "runs"])
+
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        assert sorted(tar.getnames()) == ["app.py", "run.sh"]
+        assert all(member.mtime > 315_532_800 for member in tar.getmembers())  # after 1980
+
+
+async def test_a_partial_listing_is_not_copied(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        docker_provider, "LocalUnsafeSandbox", partial(LocalUnsafeSandbox, max_files=1)
+    )
+
+    with pytest.raises(SandboxError, match="too many files"):
+        await pack_repo(repo)
+
+
+async def test_leftover_processes_are_killed_and_commands_take_turns() -> None:
+    log: list[str] = []
+
+    async def docker(
+        args: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
+    ) -> RawResult:
+        log.append("kill" if "kill -9 -1" in args[-1] else args[-1])
+        await asyncio.sleep(0.01)
+        return RawResult(0, b"", b"")
+
+    sandbox = DockerSandbox("c1", SandboxPolicy(), docker)
+
+    await asyncio.gather(sandbox.exec(["one"]), sandbox.exec(["two"]))
+
+    assert log == ["one", "kill", "two", "kill"]
+
+
+async def test_reads_wait_for_a_running_command() -> None:
+    log: list[str] = []
+
+    async def docker(
+        args: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
+    ) -> RawResult:
+        log.append(args[2] if args[2] != "sh" else "kill")
+        await asyncio.sleep(0.01)
+        return RawResult(0, b"", b"")
+
+    sandbox = DockerSandbox("c1", SandboxPolicy(), docker)
+
+    await asyncio.gather(sandbox.exec(["x"]), sandbox.read_text("a.py"))
+
+    assert log == ["timeout", "kill", "head"]
+
+
+def test_the_first_process_reaps_and_expires() -> None:
+    command = run_arguments("c1", SandboxPolicy(lifetime_s=90))[-3:]
+
+    assert command[:2] == ["sh", "-c"] and "+ 90" in command[2]
+
+
+async def test_binaries_and_executable_files_stay_executable(tmp_path: Path) -> None:
+    (tmp_path / "tool").write_bytes(b"\x7fELF\x02\x01\x01")
+    (tmp_path / "marked").write_bytes(b"data")
+    (tmp_path / "marked").chmod(0o755)
+
+    with tarfile.open(fileobj=io.BytesIO(await pack_repo(tmp_path))) as archive:
+        modes = {member.name: member.mode for member in archive.getmembers()}
+
+    assert modes["tool"] == 0o755
+    # Windows has no executable bit to read back.
+    assert modes["marked"] == (0o644 if sys.platform == "win32" else 0o755)
+
+
+async def test_waiting_for_a_turn_does_not_use_up_a_tools_time() -> None:
+    async def docker(
+        args: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
+    ) -> RawResult:
+        await asyncio.sleep(0.3)
+        return RawResult(0, b"", b"")
+
+    sandbox = DockerSandbox("c1", SandboxPolicy(), docker)
+
+    class NoArgs(FrozenModel):
+        pass
+
+    # Each call needs 0.6s (command and cleanup); the second also waits 0.6s for the first.
+    @tool("go", "Run something.", timeout_s=0.9)
+    async def go(args: NoArgs) -> str:
+        return str((await sandbox.exec(["x"])).exit_code)
+
+    registry = ToolRegistry([go])
+    calls = [ToolCall(id=i, name="go", arguments={}) for i in ("a", "b")]
+
+    results = await asyncio.gather(*(registry.run(call) for call in calls))
+
+    assert [r.content for r in results] == ["0", "0"]
