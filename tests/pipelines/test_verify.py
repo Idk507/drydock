@@ -9,7 +9,7 @@ import pytest
 from drydock.pipelines import verify as verify_module
 from drydock.pipelines.proof import SuiteResult
 from drydock.pipelines.verify import BOM, Baseline, _diff, _like
-from drydock.sandbox.base import ExecSandbox
+from drydock.sandbox.base import ExecSandbox, SandboxError
 
 PAGE_BREAK, LINE_SEP = chr(12), chr(0x2028)  # str.splitlines breaks on both; git does not
 
@@ -62,11 +62,17 @@ async def test_the_reproduction_must_pass_in_the_full_suite(
 
     async def run_suite(base: object, changes: object, *paths: str) -> SuiteResult:
         ran = bool(paths) or in_full_suite == "passed"
-        return SuiteResult(code=0, passed=(repro,) if ran else (), failed=())
+        canary = tuple(
+            f"{p}::test_canary_{p[:-3].rsplit('_', 1)[1]}" for p in paths if "canary" in p
+        )
+        return SuiteResult(code=0, passed=(repro,) if ran else (), failed=canary)
 
     class Empty:
         async def list_files(self) -> list[str]:
             return []
+
+        async def read_bytes(self, path: str) -> bytes:
+            raise SandboxError(path)
 
     monkeypatch.setattr(verify_module, "run_suite", run_suite)
     baseline = Baseline(passed=frozenset(), repro_failed=frozenset({repro}))

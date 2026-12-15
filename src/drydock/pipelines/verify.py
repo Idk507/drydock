@@ -11,6 +11,7 @@ from difflib import unified_diff
 from uuid import uuid4
 
 from drydock.core.messages import FrozenModel
+from drydock.pipelines.forgery import make_controls, suspicious_lines
 from drydock.pipelines.proof import SuiteResult, new_tag_file, parse_results, suite_command
 from drydock.sandbox.base import ExecSandbox, SandboxError
 
@@ -111,9 +112,25 @@ async def verify(
         return attempt("it changes the failing test itself")
     if files > MAX_CHANGED_FILES or lines > MAX_CHANGED_LINES:
         return attempt(f"too large: {lines} lines in {files} files")
-    repro = await run_suite(base, changes, *paths)
-    # A skipped test isn't a passing one: every test that failed before must now pass.
-    if repro is None or repro.code != 0 or not baseline.repro_failed <= set(repro.passed):
+    if reaching := suspicious_lines(files_before, changes):
+        return attempt(f"it reaches into the test runner ({reaching})")
+
+    async def on_base(files: Mapping[str, str], *tests: str) -> SuiteResult | None:
+        return await run_suite(base, files, *tests)
+
+    controls = await make_controls(base, paths, baseline.repro_failed, on_base)
+    repro = await run_suite(base, {**changes, **controls.files}, *paths, *controls.run_paths)
+    # A skipped test isn't a passing one: every test that failed before must now pass, and so
+    # must the copies. Only the canary may fail.
+    wanted = baseline.repro_failed | controls.expected
+    if repro is not None and controls.canary_id not in repro.failed:
+        return attempt("the test results look forged: a test that must fail did not report failing")
+    if (
+        repro is None
+        or repro.broken
+        or set(repro.failed) - {controls.canary_id}
+        or not wanted <= set(repro.passed)
+    ):
         return attempt("the reproduction test does not pass")
     after = await run_suite(base, changes)
     if after is None:

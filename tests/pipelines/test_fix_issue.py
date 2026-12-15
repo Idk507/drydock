@@ -246,6 +246,8 @@ class Suite(MemorySandbox):
             passed.append(f"{PATH}::test_x")
         if paths:
             passed = [name for name in passed if name.startswith(PATH)]
+        # The verifier's control test, which a real pytest reports failing.
+        failed += [f"{p}::test_canary_{p[:-3].rsplit('_', 1)[1]}" for p in paths if "canary" in p]
         found = {"code": int(bool(failed)), "passed": passed, "failed": failed}
         return ExecResult(
             exit_code=0, stdout=f"\nDRYDOCK-RESULTS {nonce} {json.dumps(found)}\n", stderr=""
@@ -337,8 +339,10 @@ async def test_a_fixer_cannot_write_tests_or_test_config(path: str) -> None:
     assert result.is_error and changes == {}
 
 
-def results(sandbox: MemorySandbox, passed: list[str]) -> ExecResult:
-    found = {"code": 0, "passed": passed}
+def results(
+    sandbox: MemorySandbox, passed: list[str], failed: list[str] | None = None
+) -> ExecResult:
+    found = {"code": 0, "passed": passed, "failed": failed or []}
     nonce = next(v for k, v in sandbox.files.items() if k.startswith(".drydock-tag-"))
     line = f"DRYDOCK-RESULTS {nonce} {json.dumps(found)}\n"
     return ExecResult(exit_code=0, stdout=line, stderr="")
@@ -349,7 +353,10 @@ class Skips(Suite):
 
     async def exec(self, argv: Sequence[str]) -> ExecResult:
         if "DRYDOCK-RESULTS" in argv[3] and "skip" in self.files["app.py"]:
-            return results(self, ["tests/test_app.py::test_zero"])
+            canary = [
+                f"{p}::test_canary_{p[:-3].rsplit('_', 1)[1]}" for p in argv[5:] if "canary" in p
+            ]
+            return results(self, ["tests/test_app.py::test_zero"], canary)
         return await super().exec(argv)
 
     async def snapshot(self) -> "Skips":
