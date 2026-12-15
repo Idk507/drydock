@@ -19,6 +19,7 @@ from drydock.core.fanout import fan_out
 from drydock.core.messages import AgentResult, FrozenModel
 from drydock.core.subagent import Spawner
 from drydock.core.tools import ToolRegistry
+from drydock.core.untrusted import fenced, without_hidden_comments
 from drydock.pipelines.proof import is_proven, new_tag_file, proof_command
 from drydock.pipelines.verify import Attempt, best, measure_baseline, verify
 from drydock.sandbox.base import ExecResult, ExecSandbox
@@ -76,7 +77,7 @@ async def fix_issue(
 
     try:
         existing = await sandbox.list_files()
-        report_text = f"<issue>\n{issue}\n</issue>"
+        report_text = fenced("issue", without_hidden_comments(issue))
 
         triage = take(
             await spawner.spawn(
@@ -105,7 +106,8 @@ async def fix_issue(
         spent += sum(r.cost_usd for r in results)
         candidates = merge_candidates([r.output for r in results if r.output is not None])
         if not candidates:
-            raise _Stop("no explorer found any candidate location")
+            why = next((f": {r.summary}" for r in results if r.stop_reason == "budget"), "")
+            raise _Stop(f"no explorer found any candidate location{why}")
         board.advance("EXPLORED")
 
         listed = "\n".join(c.model_dump_json() for c in candidates)
@@ -147,8 +149,8 @@ async def fix_issue(
         judgement = take(
             await spawner.spawn(
                 REPRO_JUDGE,
-                f"{report_text}\n\n<test path={repro.test_path!r}>\n{content}\n</test>\n\n"
-                f"<output>\n{format_result(proof)[-4000:]}\n</output>",
+                f"{report_text}\n\nTest file {repro.test_path!r}:\n{fenced('test', content)}\n\n"
+                f"Its output:\n{fenced('output', format_result(proof)[-4000:])}",
                 tools=ToolRegistry(),
                 output_type=Judgement,
             )

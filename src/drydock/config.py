@@ -19,7 +19,14 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PositiveFloat,
+    SecretStr,
+    field_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # src/drydock/config.py -> the checkout root, where `.env.example` lives.
@@ -191,6 +198,9 @@ class Settings(BaseSettings):
     anthropic_fallbacks: bool = Field(default=True, validation_alias="DRYDOCK_ANTHROPIC_FALLBACKS")
     runs_dir: Path = Field(default=Path("runs"), validation_alias="DRYDOCK_RUNS_DIR")
     log_level: LogLevel = Field(default="INFO", validation_alias="DRYDOCK_LOG_LEVEL")
+    # A ceiling for one whole run, on top of each agent's own budget.
+    run_max_usd: PositiveFloat = Field(default=3.0, validation_alias="DRYDOCK_RUN_MAX_USD")
+    run_max_minutes: PositiveFloat = Field(default=30.0, validation_alias="DRYDOCK_RUN_MAX_MINUTES")
 
     def __init__(self, **values: Any) -> None:
         # Let Python callers write `Settings(llm_provider="openai")`. This is done here, not with

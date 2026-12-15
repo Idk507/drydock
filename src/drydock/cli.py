@@ -141,7 +141,12 @@ def fix(
     try:
         tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
         board = Blackboard.open(settings.runs_dir, run_id)
-        spawner = MeteredSpawner(client, tracer)
+        spawner = MeteredSpawner(
+            client,
+            tracer,
+            max_usd=settings.run_max_usd,
+            max_seconds=settings.run_max_minutes * 60,
+        )
         report = asyncio.run(
             _fix(
                 issue,
