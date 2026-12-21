@@ -18,7 +18,7 @@ from drydock.agents.triage import TRIAGE, TriageReport
 from drydock.core.blackboard import Blackboard, Stage
 from drydock.core.fanout import fan_out
 from drydock.core.messages import AgentResult, FrozenModel
-from drydock.core.subagent import Spawner
+from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.core.untrusted import fenced, without_hidden_comments
 from drydock.integrations.tavily_client import TavilyClient
@@ -215,7 +215,7 @@ async def fix_issue(
             await base.close()
     return FixReport(
         stage=board.stage,
-        reason="no patch passed verification" if _stage(board) == "NO_VALID_FIX" else "",
+        reason=_no_patch(board) if hints and winner is None else "",
         triage=triage,
         localization=localization,
         repro=repro,
@@ -261,7 +261,9 @@ async def _fix_stage(
         extra_tools=[research_tool(web, spawner, spent)] if web else (),
     )
     winner = best(list(attempts))
-    if winner is None:
+    if winner is None and isinstance(spawner, MeteredSpawner) and spawner.cut_short:
+        pass  # not a verdict: stay at FIXING, so the run can be resumed
+    elif winner is None:
         board.advance("NO_VALID_FIX")
     else:
         board.put("fix", winner)
@@ -330,7 +332,7 @@ async def _resume(
                 web=web,
             )
             if winner is None:
-                reason = "no patch passed verification"
+                reason = _no_patch(board)
     except _Stop as stop:
         if _stage(board) == "FIXING":
             board.advance("NO_VALID_FIX")
@@ -339,7 +341,7 @@ async def _resume(
         await base.close()
     return FixReport(
         # A failed proof leaves the saved run resumable, but this attempt did not get there.
-        stage="NEEDS_INFO" if reason and board.stage in RESUMABLE else board.stage,
+        stage="NEEDS_INFO" if reason and board.stage == "REPRODUCED" else board.stage,
         reason=reason,
         triage=triage,
         localization=localization,
@@ -350,6 +352,15 @@ async def _resume(
         attempts=attempts,
         cost_usd=spent,
     )
+
+
+def _no_patch(board: Blackboard) -> str:
+    if board.stage == "FIXING":
+        return (
+            "the run's limit was reached before any patch passed; "
+            f"continue with --resume {board.run_id}"
+        )
+    return "no patch passed verification"
 
 
 def _stage(board: Blackboard) -> Stage:
