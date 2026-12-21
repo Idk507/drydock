@@ -1,5 +1,6 @@
 """Web search through Tavily's REST API. Runs on the host, never inside a sandbox."""
 
+import asyncio
 from typing import Any
 
 import httpx
@@ -31,8 +32,14 @@ class TavilyClient:
         self._http = http
         self._left = max_searches
         self._seen: dict[str, tuple[SearchHit, ...]] = {}
+        self._turn = asyncio.Lock()
 
     async def search(self, query: str) -> tuple[SearchHit, ...]:
+        # One at a time, so agents asking the same thing together pay for one search.
+        async with self._turn:
+            return await self._search(query)
+
+    async def _search(self, query: str) -> tuple[SearchHit, ...]:
         query = query[:MAX_QUERY_CHARS]
         if query in self._seen:
             return self._seen[query]

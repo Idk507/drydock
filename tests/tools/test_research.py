@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import httpx
@@ -34,6 +35,15 @@ async def test_searches_are_cached_and_capped() -> None:
     assert sent[0].headers["authorization"] == "Bearer tvly-test"
     with pytest.raises(TavilyError, match="used up"):
         await client.search("something else")
+
+
+async def test_the_same_search_at_once_is_sent_once() -> None:
+    sent: list[httpx.Request] = []
+    client = web(sent)
+
+    await asyncio.gather(client.search("how to x"), client.search("how to x"))
+
+    assert len(sent) == 1
 
 
 async def test_an_http_error_never_shows_the_key() -> None:
