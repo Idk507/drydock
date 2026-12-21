@@ -44,13 +44,15 @@ class MeteredSpawner(Spawner):
     No child starts once the money or time is gone, a child still running at the deadline is
     cancelled, and each is capped at the money left when it starts. Children running side by side
     can together overshoot, by no more than their own caps.
-    Models with no known price cost "0.0", so only the time limit and the per-agent token limit
-    bound those.
+    Models with no known price cost "0.0", so for those the token limit does the work of the
+    money one.
     """
 
     spent: list[tuple[float, bool]] = field(default_factory=list)
     max_usd: float | None = None
     max_seconds: float | None = None
+    max_tokens: int | None = None
+    used_tokens: list[int] = field(default_factory=list)
     started: float = field(default_factory=monotonic)
 
     async def spawn[T: FrozenModel](
@@ -73,6 +75,13 @@ class MeteredSpawner(Spawner):
             if left <= 0:
                 return _refused(spec, output_type, f"the run's ${self.max_usd:.2f} is spent")
             spec = spec.model_copy(update={"max_usd": min(spec.max_usd, left)})
+        if self.max_tokens is not None:
+            left_tokens = self.max_tokens - sum(self.used_tokens)
+            if left_tokens <= 0:
+                why = f"the run's {self.max_tokens} tokens are used up"
+                return _refused(spec, output_type, why)
+            capped = min(spec.max_total_tokens, left_tokens)
+            spec = spec.model_copy(update={"max_total_tokens": capped})
         ledger = ledger or CostLedger()
         try:
             async with asyncio.timeout(seconds_left) as deadline:
@@ -91,6 +100,13 @@ class MeteredSpawner(Spawner):
                 }
             )
         self.spent.append((result.cost_usd, result.unpriced))
+        usage = result.usage
+        self.used_tokens.append(
+            usage.input_tokens
+            + usage.output_tokens
+            + usage.cache_read_tokens
+            + usage.cache_write_tokens
+        )
         return result
 
     @property
