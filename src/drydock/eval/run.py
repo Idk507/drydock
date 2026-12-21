@@ -40,7 +40,10 @@ async def evaluate_case(
     started = time.monotonic()
     repo = workdir / case.name
     case.write(repo)
-    metered = MeteredSpawner(spawner.client, spawner.tracer)
+    if isinstance(spawner, MeteredSpawner):
+        metered = spawner.fresh()  # each case is one run, with the run's limits
+    else:
+        metered = MeteredSpawner(spawner.client, spawner.tracer)
     try:
         sandbox = await create(repo)
         try:

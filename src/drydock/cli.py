@@ -132,7 +132,8 @@ def fix(
     ] = None,
     issue_number: Annotated[int | None, typer.Option("--issue", help="Issue number")] = None,
     open_pr: Annotated[
-        bool, typer.Option("--open-pr", help="Push a verified fix and open a draft PR")
+        bool,
+        typer.Option("--open-pr", help="Push a fix and open a draft PR; CI runs it unread"),
     ] = False,
     base: Annotated[str, typer.Option(help="The PR's target branch")] = "main",
     image: Annotated[
@@ -600,7 +601,13 @@ def eval_command(
         tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
         with TemporaryDirectory(prefix="drydock-eval-") as workdir:
             results = asyncio.run(
-                _eval(cases, policy, Spawner(client, tracer), settings.runs_dir, Path(workdir))
+                _eval(
+                    cases,
+                    policy,
+                    _metered(client, tracer, settings),
+                    settings.runs_dir,
+                    Path(workdir),
+                )
             )
     except OSError as error:
         _fail(redact(str(error), secrets))

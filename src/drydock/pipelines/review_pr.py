@@ -182,7 +182,9 @@ async def review_pr(
         problems.append(f"the diff is over {MAX_CHARS} characters; reviewers saw only its ends")
     task = f"Changed files:\n{fenced('files', listing)}\n\nThe change:\n{fenced('diff', shown)}"
     if rules:
-        task += f"\n\nThis repository's review rules:\n{fenced('rules', rules)}"
+        task += (
+            f"\n\nThis repository's review rules:\n{fenced('rules', spawner.tracer.redact(rules))}"
+        )
     if hints := await lint_hints(sandbox, files):
         task += (
             "\n\nLeads from a linter on the added lines. Each may be wrong or beside the point: "

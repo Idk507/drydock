@@ -72,6 +72,7 @@ async def fix_issue(
     bug is reproduced. A board that already reached `RESUMABLE` goes straight to fixing."""
     if board.stage != "INTAKE" and board.stage not in RESUMABLE:
         raise ValueError(f"run is at {board.stage}; only {' or '.join(RESUMABLE)} can be resumed")
+    issue = spawner.tracer.redact(issue)  # a pasted key must not reach the model
     if board.stage in RESUMABLE:
         return await _resume(
             issue, sandbox, spawner, board, hints=hints, max_parallel=max_parallel, web=web

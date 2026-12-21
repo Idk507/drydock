@@ -139,3 +139,12 @@ async def test_a_partial_listing_says_so(tmp_path: Path) -> None:
     missed = (await run(registry, "search.grep", pattern="nothing")).content
 
     assert "incomplete" in listed and "incomplete" in missed
+
+
+@pytest.mark.parametrize("path", ["notes\n+++ b/setup.py", "a\rb", "a\x7fb"])
+async def test_a_file_name_cannot_hold_control_characters(
+    registry: ToolRegistry, path: str
+) -> None:
+    result = await run(registry, "fs.read", path=path)
+
+    assert result.is_error and "relative to the repo root" in result.content
