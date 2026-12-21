@@ -180,7 +180,7 @@ def _like(before: str | None, content: str) -> str:
     # And its last newline, or the lack of one.
     newline = "\r\n" if "\r\n" in before else "\n"
     if not before.endswith("\n"):
-        content = content.removesuffix(newline)
+        content = content.rstrip("\r\n")
     elif content and not content.endswith("\n"):
         content += newline
     return (BOM if before.startswith(BOM) else "") + content

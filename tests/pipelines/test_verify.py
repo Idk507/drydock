@@ -35,7 +35,7 @@ def git_apply(root: Path, diff: str) -> None:
         # Models often drop the last newline, or add one the file didn't have.
         ("a = 1\nb = 2\n", "a = 1\nb = 3"),
         ("a = 1\r\nb = 2\r\n", "a = 1\nb = 3"),
-        ("a = 1\nb = 2", "a = 1\nb = 3\n"),
+        ("a = 1\nb = 2", "a = 1\nb = 3\n\n\n"),
     ],
     ids=["lf", "crlf", "bom", "odd-breaks", "no-final-newline", "dropped", "dropped-crlf", "added"],
 )
