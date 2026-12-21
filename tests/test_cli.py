@@ -302,3 +302,14 @@ def test_a_run_past_its_time_is_stopped_even_between_agents(
 
     assert result.exit_code == 2 and "DRYDOCK_RUN_MAX_MINUTES" in result.output
     sandbox.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("run_id", ["missing", "../escape"])
+def test_resume_needs_a_saved_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, run_id: str
+) -> None:
+    use(monkeypatch, FakeLLMClient([]))
+
+    result = runner.invoke(cli.app, [*_fix_args(tmp_path, "it breaks"), "--resume", run_id])
+
+    assert result.exit_code != 0 and "no saved run" in result.output

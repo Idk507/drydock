@@ -6,6 +6,7 @@ goes for fixes: `verify` runs each one. A run that can't reproduce stops at NEED
 acceptable patch at NO_VALID_FIX. The user's repository is never changed; the fix is a diff.
 """
 
+from collections.abc import Callable
 from uuid import uuid4
 
 from drydock.agents.explorer import STRATEGIES, Candidates, explorer_spec
@@ -44,8 +45,16 @@ class FixReport(FrozenModel):
     cost_usd: float = 0.0
 
 
+class SavedTest(FrozenModel):
+    content: str
+
+
 class _Stop(Exception):
     pass
+
+
+# A run stopped in one of these has a proven reproduction saved, so only fixing is left.
+RESUMABLE: tuple[Stage, ...] = ("REPRODUCED", "FIXING")
 
 
 async def fix_issue(
@@ -60,9 +69,13 @@ async def fix_issue(
     web: TavilyClient | None = None,
 ) -> FixReport:
     """`sandbox` holds a copy of the repo at the base commit. Without `hints`, stop once the
-    bug is reproduced."""
-    if board.stage != "INTAKE":
-        raise ValueError(f"run is already at {board.stage}; resuming is not supported yet")
+    bug is reproduced. A board that already reached `RESUMABLE` goes straight to fixing."""
+    if board.stage != "INTAKE" and board.stage not in RESUMABLE:
+        raise ValueError(f"run is at {board.stage}; only {' or '.join(RESUMABLE)} can be resumed")
+    if board.stage in RESUMABLE:
+        return await _resume(
+            issue, sandbox, spawner, board, hints=hints, max_parallel=max_parallel, web=web
+        )
     spent = 0.0
     triage: TriageReport | None = None
     localization: Localization | None = None
@@ -162,40 +175,28 @@ async def fix_issue(
         if not judgement.matches_issue:
             raise _Stop(f"{repro.test_path} fails, but not for this bug: {judgement.reason}")
         board.put("repro", repro)
+        board.put("test", SavedTest(content=content))  # before the stage that promises it
         board.advance("REPRODUCED")
 
         winner: Attempt | None = None
         if hints:
-            board.advance("FIXING")
-            baseline = await measure_baseline(base, repro.test_path)
-            if baseline is None:
-                raise _Stop("the existing tests did not report results, so no fix can be judged")
-            task = (
-                f"{context}\n\nLocalization:\n{localization.model_dump_json()}\n\n"
-                f"Reproduction test: {repro.test_path}"
-            )
 
             def add(usd: float) -> None:
                 nonlocal spent
                 spent += usd
 
-            attempts = await run_fixers(
+            attempts, winner = await _fix_stage(
                 base,
                 spawner,
-                task,
-                baseline,
-                (repro.test_path,),
+                board,
+                context,
+                localization,
+                repro.test_path,
                 hints=hints,
                 max_parallel=max_parallel,
                 spent=add,
-                extra_tools=[research_tool(web, spawner, add)] if web else (),
+                web=web,
             )
-            winner = best(list(attempts))
-            if winner is None:
-                board.advance("NO_VALID_FIX")
-            else:
-                board.put("fix", winner)
-                board.advance("VERIFIED")
     except _Stop as stop:
         # FIXING can only end in a verdict; anything earlier needs more information.
         board.advance("NO_VALID_FIX" if _stage(board) == "FIXING" else "NEEDS_INFO")
@@ -219,6 +220,131 @@ async def fix_issue(
         localization=localization,
         repro=repro,
         test_content=content,
+        failure_output=format_result(proof),
+        fix=winner,
+        attempts=attempts,
+        cost_usd=spent,
+    )
+
+
+async def _fix_stage(
+    base: ExecSandbox,
+    spawner: Spawner,
+    board: Blackboard,
+    context: str,
+    localization: Localization,
+    test_path: str,
+    *,
+    hints: tuple[str, ...],
+    max_parallel: int,
+    spent: Callable[[float], None],
+    web: TavilyClient | None,
+) -> tuple[tuple[Attempt, ...], Attempt | None]:
+    if board.stage != "FIXING":
+        board.advance("FIXING")
+    baseline = await measure_baseline(base, test_path)
+    if baseline is None:
+        raise _Stop("the existing tests did not report results, so no fix can be judged")
+    task = (
+        f"{context}\n\nLocalization:\n{localization.model_dump_json()}\n\n"
+        f"Reproduction test: {test_path}"
+    )
+    attempts = await run_fixers(
+        base,
+        spawner,
+        task,
+        baseline,
+        (test_path,),
+        hints=hints,
+        max_parallel=max_parallel,
+        spent=spent,
+        extra_tools=[research_tool(web, spawner, spent)] if web else (),
+    )
+    winner = best(list(attempts))
+    if winner is None:
+        board.advance("NO_VALID_FIX")
+    else:
+        board.put("fix", winner)
+        board.advance("VERIFIED")
+    return attempts, winner
+
+
+async def _resume(
+    issue: str,
+    sandbox: ExecSandbox,
+    spawner: Spawner,
+    board: Blackboard,
+    *,
+    hints: tuple[str, ...],
+    max_parallel: int,
+    web: TavilyClient | None,
+) -> FixReport:
+    triage = board.get("triage", TriageReport)
+    localization = board.get("localization", Localization)
+    repro = board.get("repro", Repro)
+    saved = board.get("test", SavedTest)
+    if triage is None or localization is None or repro is None or saved is None:
+        raise ValueError("the saved run is missing what fixing needs; start a new one")
+    spent = 0.0
+
+    def add(usd: float) -> None:
+        nonlocal spent
+        spent += usd
+
+    context = (
+        f"{fenced('issue', without_hidden_comments(issue))}\n\nTriage:\n{triage.model_dump_json()}"
+    )
+    attempts: tuple[Attempt, ...] = ()
+    winner: Attempt | None = None
+    reason = ""
+    base = await sandbox.snapshot()
+    try:
+        await base.write_text(repro.test_path, saved.content)
+        # The repository may have moved on since the run stopped: prove it again.
+        proof, proven = await _prove(base, repro.test_path)
+        if not proven:
+            raise _Stop(f"{repro.test_path} no longer fails on this code; start a new run")
+        judged = await spawner.spawn(
+            REPRO_JUDGE,
+            f"{fenced('issue', without_hidden_comments(issue))}\n\n"
+            f"Test file {repro.test_path!r}:\n{fenced('test', saved.content)}\n\n"
+            f"Its output:\n{fenced('output', format_result(proof)[-4000:])}",
+            tools=ToolRegistry(),
+            output_type=Judgement,
+        )
+        add(judged.cost_usd)
+        if judged.output is None or not judged.output.matches_issue:
+            why = judged.output.reason if judged.output else judged.summary
+            raise _Stop(f"{repro.test_path} fails, but not shown to be for this bug: {why}")
+        if hints:
+            attempts, winner = await _fix_stage(
+                base,
+                spawner,
+                board,
+                context,
+                localization,
+                repro.test_path,
+                hints=hints,
+                max_parallel=max_parallel,
+                spent=add,
+                web=web,
+            )
+            if winner is None:
+                reason = "no patch passed verification"
+    except _Stop as stop:
+        if _stage(board) == "FIXING":
+            board.advance("NO_VALID_FIX")
+        reason = str(stop)
+    finally:
+        await base.close()
+    return FixReport(
+        # A failed proof leaves the saved run resumable, but this attempt did not get there.
+        stage="NEEDS_INFO" if reason and board.stage in RESUMABLE else board.stage,
+        reason=reason,
+        triage=triage,
+        localization=localization,
+        repro=repro,
+        test_content=saved.content,
         failure_output=format_result(proof),
         fix=winner,
         attempts=attempts,

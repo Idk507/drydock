@@ -189,10 +189,10 @@ async def test_a_claimed_but_unwritten_test_is_refused(tmp_path: Path) -> None:
     assert report.stage == "NEEDS_INFO" and "not written with tests.write" in report.reason
 
 
-async def test_a_used_board_is_refused(tmp_path: Path) -> None:
-    await run(tmp_path, MemorySandbox(), script())
+async def test_a_finished_board_is_refused(tmp_path: Path) -> None:
+    await run(tmp_path, MemorySandbox(), script(repro_path="tests/test_app.py"))
 
-    with pytest.raises(ValueError, match="already at REPRODUCED"):
+    with pytest.raises(ValueError, match="run is at NEEDS_INFO"):
         await run(tmp_path, MemorySandbox(), script())
 
 
@@ -276,6 +276,25 @@ async def fix(
         max_parallel=1,
     )
     return report, sandbox
+
+
+async def resume(tmp_path: Path, sandbox: Suite) -> FixReport:
+    return await fix_issue(
+        "add(1, 1) returns 0",
+        sandbox,
+        Spawner(FakeLLMClient([submit(matches_issue=True, reason="same bug"), *patched(GOOD)])),
+        Blackboard.open(tmp_path, "r"),
+        hints=("minimal",),
+        max_parallel=1,
+    )
+
+
+async def test_a_reproduced_run_resumes_at_fixing(tmp_path: Path) -> None:
+    await fix(tmp_path, (), [])
+
+    report = await resume(tmp_path, Suite())  # only the fixer's replies are scripted
+
+    assert report.stage == "VERIFIED" and report.test_content == "def test_x(): ..."
 
 
 async def test_a_verified_fix_is_a_diff_and_the_repo_is_untouched(tmp_path: Path) -> None:

@@ -32,7 +32,7 @@ from drydock.llm.client import LLMClient, LLMError
 from drydock.llm.factory import create_client
 from drydock.llm.pricing import cost_text
 from drydock.pipelines.fix_ci import CiReport, fix_ci
-from drydock.pipelines.fix_issue import FixReport, fix_issue
+from drydock.pipelines.fix_issue import RESUMABLE, FixReport, fix_issue
 from drydock.pipelines.publish import issue_text, open_fix_pr, post_review
 from drydock.pipelines.review_pr import Depth, ReviewReport, render, review_pr, scrubbed
 from drydock.pipelines.triage_issue import TriageResult, triage_issue
@@ -145,6 +145,10 @@ def fix(
             help="Let fixers look up library docs (their questions are sent to Tavily)",
         ),
     ] = False,
+    resume: Annotated[
+        str | None,
+        typer.Option(help="Run id of a run stopped after reproducing: only do the fixing"),
+    ] = None,
 ) -> None:
     """Reproduce a bug with a failing test and propose a verified fix, inside a sandbox.
     Your repository is not changed: the fix is saved as a diff."""
@@ -183,7 +187,9 @@ def fix(
             issue = asyncio.run(_read_issue(github, settings.github_token, issue_number))
         except GitHubError as error:
             _fail(redact(str(error), secrets))
-    run_id = new_run_id()
+    if resume is not None:
+        _check_resumable(settings.runs_dir, resume)
+    run_id = resume or new_run_id()
     try:
         tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
         board = Blackboard.open(settings.runs_dir, run_id)
@@ -245,6 +251,18 @@ def fix(
             typer.echo(f"Draft PR: {asyncio.run(publish())}")
         except GitHubError as error:
             _fail(redact(str(error), secrets))
+
+
+def _check_resumable(runs_dir: Path, run_id: str) -> None:
+    """Before `Blackboard.open`, which would start a new run for an unknown id."""
+    if not run_id.replace("-", "").isalnum() or not (runs_dir / run_id / "state.json").is_file():
+        _fail(f"no saved run {run_id!r} in {runs_dir}")
+    try:
+        stage = Blackboard.open(runs_dir, run_id).stage
+    except (OSError, ValueError) as error:
+        _fail(f"can't read that run: {error}")
+    if stage not in RESUMABLE:
+        _fail(f"that run is at {stage}; only {' or '.join(RESUMABLE)} can be resumed")
 
 
 async def _read_issue(repo: str, token: SecretStr | None, number: int) -> str:
