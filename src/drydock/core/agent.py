@@ -136,7 +136,7 @@ class _Run[T: FrozenModel]:
                 return self._stop("max_turns", f"no answer after {self.turns} model calls")
             # Some models keep reading until the turns run out, and everything read is lost.
             offered = definitions
-            if self.turns and self.turns == self.spec.max_turns - 1:
+            if self.turns == self.spec.max_turns - 1:
                 how = "Answer" if self.agent._plain_answer else f"Call {SUBMIT_TOOL}"
                 last = f"This is your last reply. {how} now with what you have."
                 if self.messages[-1].text != last:  # not again when a cut-off reply is retried
