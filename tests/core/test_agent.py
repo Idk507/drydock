@@ -276,3 +276,44 @@ async def test_lowering_the_limit_gives_up_and_never_loops() -> None:
     agent, client = make([cut, full, cut, cut])
     assert (await agent.run("go")).stop_reason == "error"
     assert len(client.requests) == 3
+
+
+async def test_the_model_is_told_when_its_last_reply_has_come() -> None:
+    spec = AgentSpec(name="t", system_prompt="s", max_turns=2)
+    agent, client = make(
+        [
+            FakeLLMClient.tool_call("nothing"),
+            FakeLLMClient.tool_call("submit_result", file="a", line=1),
+        ],
+        spec=spec,
+        output_type=Verdict,
+    )
+
+    result = await agent.run("go")
+
+    assert result.stop_reason == "final"
+    assert "last reply" not in str(client.requests[0].messages)
+    assert "last reply" in (client.requests[1].messages[-1].text or "")
+    assert [t.name for t in client.requests[1].tools] == ["submit_result"]
+
+
+async def test_a_plain_answer_agent_is_told_too() -> None:
+    spec = AgentSpec(name="t", system_prompt="s", max_turns=2)
+    agent, client = make(
+        [FakeLLMClient.tool_call("nothing"), FakeLLMClient.reply("done")], spec=spec
+    )
+
+    assert (await agent.run("go")).stop_reason == "final"
+    assert "last reply" in (client.requests[1].messages[-1].text or "")
+
+
+async def test_a_single_turn_agent_gets_the_last_reply_handling() -> None:
+    spec = AgentSpec(name="t", system_prompt="s", max_turns=1)
+    agent, client = make(
+        [FakeLLMClient.tool_call("submit_result", file="a", line=1)],
+        spec=spec,
+        output_type=Verdict,
+    )
+
+    assert (await agent.run("go")).stop_reason == "final"
+    assert [t.name for t in client.requests[0].tools] == ["submit_result"]

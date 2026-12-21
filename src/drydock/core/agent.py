@@ -134,8 +134,18 @@ class _Run[T: FrozenModel]:
                 return self._stop("budget", over)
             if self.turns >= self.spec.max_turns:
                 return self._stop("max_turns", f"no answer after {self.turns} model calls")
+            # Some models keep reading until the turns run out, and everything read is lost.
+            offered = definitions
+            if self.turns == self.spec.max_turns - 1:
+                how = "Answer" if self.agent._plain_answer else f"Call {SUBMIT_TOOL}"
+                last = f"This is your last reply. {how} now with what you have."
+                if self.messages[-1].text != last:  # not again when a cut-off reply is retried
+                    self.messages.append(Message(role="user", text=last))
+                # Being told isn't always enough: take the other tools away too.
+                if not self.agent._plain_answer:
+                    offered = [d for d in definitions if d.name == SUBMIT_TOOL]
             try:
-                response = await self._ask(definitions)
+                response = await self._ask(offered)
             except LLMError as error:
                 # Some servers refuse a reply limit that doesn't fit the model's context next to
                 # the prompt. Meet halfway until it fits, or is no longer worth it.

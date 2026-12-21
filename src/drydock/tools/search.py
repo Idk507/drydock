@@ -34,10 +34,14 @@ def search_tools(sandbox: Sandbox, *, budget_s: float = SEARCH_BUDGET_S) -> list
         timeout_s=90,
     )
     async def grep(args: GrepArgs) -> str:
+        flags = regex.IGNORECASE if args.ignore_case else 0
+        literal = ""
         try:
-            compiled = regex.compile(args.pattern, regex.IGNORECASE if args.ignore_case else 0)
-        except regex.error as error:
-            raise ValueError(f"invalid regular expression: {error}") from None
+            compiled = regex.compile(args.pattern, flags)
+        except regex.error:
+            # Models often search for code such as `def f(`, which is not a valid expression.
+            compiled = regex.compile(regex.escape(args.pattern), flags)
+            literal = "\n[not a valid regular expression, so searched as plain text]"
         matches: list[str] = []
         left = budget_s
         files = await sandbox.list_files()
@@ -62,9 +66,9 @@ def search_tools(sandbox: Sandbox, *, budget_s: float = SEARCH_BUDGET_S) -> list
             left -= time.monotonic() - started
             if len(matches) > args.max_matches:
                 kept = "\n".join(matches[: args.max_matches])
-                return f"{kept}\n[more matches; narrow the pattern or glob]{partial}"
+                return f"{kept}\n[more matches; narrow the pattern or glob]{literal}{partial}"
         found = "\n".join(matches) if matches else f"[no matches for {args.pattern!r}]"
-        return found + partial
+        return found + literal + partial
 
     return [grep]
 
