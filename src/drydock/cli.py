@@ -22,6 +22,8 @@ from drydock.core.messages import AgentResult
 from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.core.trace import Tracer, new_run_id, redact
+from drydock.eval.review_cases import REVIEW_CASES, ReviewCase
+from drydock.eval.review_run import ReviewResult, evaluate_reviews, review_summary
 from drydock.eval.run import CaseResult, evaluate, summary
 from drydock.eval.seeded_bugs import CASES, SeededBug
 from drydock.integrations.github_api import GitHub, GitHubError
@@ -582,6 +584,62 @@ async def _eval(
         return await DockerSandbox.create(source, policy)
 
     return await evaluate(cases, create, spawner, runs_dir, workdir)
+
+
+@app.command(name="eval-review")
+def eval_review_command(
+    case: Annotated[
+        list[str] | None, typer.Option("--case", help="Run only these (repeatable)")
+    ] = None,
+    image: Annotated[str, typer.Option(help="Sandbox image")] = "drydock-sandbox",
+) -> None:
+    """Run `review` on ten small labelled changes: how many planted defects it catches and how
+    many false alarms it raises. This calls your model many times: start with one --case."""
+    _tolerant_output()
+    names = {c.name for c in REVIEW_CASES}
+    unknown = sorted(set(case or ()) - names)
+    if unknown:
+        _fail(f"no such case: {', '.join(unknown)}; choose from {', '.join(sorted(names))}")
+    cases = [c for c in REVIEW_CASES if not case or c.name in case]
+    try:
+        settings = Settings()
+        client = create_client(settings)
+        policy = SandboxPolicy(image=image, exec_timeout_s=600, lifetime_s=4 * 3600)
+    except (ConfigError, ValidationError) as error:
+        _fail(str(error))
+
+    secrets = _secret_values(settings)
+    try:
+        tracer = Tracer.for_run(settings.runs_dir, new_run_id(), secrets=secrets)
+        with TemporaryDirectory(prefix="drydock-review-") as workdir:
+            results = asyncio.run(
+                _eval_review(cases, policy, Spawner(client, tracer), Path(workdir), settings)
+            )
+    except OSError as error:
+        _fail(redact(str(error), secrets))
+    typer.echo(_printable(redact(review_summary(results), secrets)))
+    typer.echo(f"trace: {tracer.path}", err=True)
+
+
+async def _eval_review(
+    cases: list[ReviewCase],
+    policy: SandboxPolicy,
+    spawner: Spawner,
+    workdir: Path,
+    settings: Settings,
+) -> list[ReviewResult]:
+    async def create(source: Path) -> DockerSandbox:
+        return await DockerSandbox.create(source, policy)
+
+    return await evaluate_reviews(
+        cases,
+        create,
+        spawner,
+        workdir,
+        max_seconds=settings.run_max_minutes * 60,
+        max_tokens=settings.run_max_tokens,
+        max_usd=settings.run_max_usd,
+    )
 
 
 def _report(result: AgentResult[Answer], tracer: Tracer, secrets: list[str]) -> None:
