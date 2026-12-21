@@ -177,6 +177,12 @@ def _like(before: str | None, content: str) -> str:
     content = content.removeprefix(BOM)
     if "\r\n" in before:
         content = content.replace("\r\n", "\n").replace("\n", "\r\n")
+    # And its last newline, or the lack of one.
+    newline = "\r\n" if "\r\n" in before else "\n"
+    if not before.endswith("\n"):
+        content = content.removesuffix(newline)
+    elif content and not content.endswith("\n"):
+        content += newline
     return (BOM if before.startswith(BOM) else "") + content
 
 

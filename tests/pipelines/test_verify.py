@@ -32,8 +32,12 @@ def git_apply(root: Path, diff: str) -> None:
             f"a = 1\n{PAGE_BREAK}b = 5\n{LINE_SEP}c = 3\n",
         ),
         ("a = 1\nb = 2", "a = 1\nb = 3"),
+        # Models often drop the last newline, or add one the file didn't have.
+        ("a = 1\nb = 2\n", "a = 1\nb = 3"),
+        ("a = 1\r\nb = 2\r\n", "a = 1\nb = 3"),
+        ("a = 1\nb = 2", "a = 1\nb = 3\n"),
     ],
-    ids=["lf", "crlf", "bom", "odd-breaks", "no-final-newline"],
+    ids=["lf", "crlf", "bom", "odd-breaks", "no-final-newline", "dropped", "dropped-crlf", "added"],
 )
 def test_the_patch_applies(tmp_path: Path, original: str, written: str) -> None:
     after = _like(original, written)
@@ -42,6 +46,7 @@ def test_the_patch_applies(tmp_path: Path, original: str, written: str) -> None:
 
     git_apply(tmp_path, diff)
 
+    assert after.endswith("\n") == original.endswith("\n")
     assert (tmp_path / "app.py").read_bytes() == after.encode("utf-8")
     assert (files, lines) == (1, 2)  # a line-ending difference isn't counted as a change
 
