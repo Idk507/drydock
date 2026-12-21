@@ -49,15 +49,22 @@ async def evaluate_reviews(
     workdir: Path,
     max_seconds: float | None = None,
     max_tokens: int | None = None,
+    max_usd: float | None = None,
 ) -> list[ReviewResult]:
-    """One case at a time. A case that errors counts as incomplete and caught nothing."""
+    """The limits are for the whole evaluation. One case at a time.
+
+    A case that errors counts as incomplete and caught nothing."""
     results: list[ReviewResult] = []
+    metered = MeteredSpawner(
+        spawner.client,
+        spawner.tracer,
+        max_usd=max_usd,
+        max_seconds=max_seconds,
+        max_tokens=max_tokens,
+    )
     for case in cases:
         started = time.monotonic()
         repo = workdir / case.name
-        metered = MeteredSpawner(
-            spawner.client, spawner.tracer, max_seconds=max_seconds, max_tokens=max_tokens
-        )
         try:
             case.write(repo)
             sandbox = await create(repo)

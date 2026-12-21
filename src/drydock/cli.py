@@ -638,6 +638,7 @@ async def _eval_review(
         workdir,
         max_seconds=settings.run_max_minutes * 60,
         max_tokens=settings.run_max_tokens,
+        max_usd=settings.run_max_usd,
     )
 
 
