@@ -22,7 +22,7 @@ async def lint_hints(sandbox: ExecSandbox, files: Sequence[FileDiff]) -> str:
     if not added or all(not lines for lines in added.values()):
         return ""
     command = ["ruff", "check", "--isolated", "--no-cache", "--select", RULES]
-    command += ["--output-format=json", *sorted(added)]
+    command += ["--output-format=json", "--", *sorted(added)]  # "--": names are not options
     try:
         result = await sandbox.exec(command)
     except SandboxError:

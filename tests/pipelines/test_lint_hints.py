@@ -53,7 +53,8 @@ async def test_only_hints_on_added_lines_are_kept_and_ruff_runs_isolated() -> No
         "calc.py:2 F401 `sys` imported but unused",
         "calc.py:3 F821 Undefined name `undefined_name`",
     ]
-    assert "--isolated" in ruff.argv and "calc.py" in ruff.argv
+    assert "--isolated" in ruff.argv
+    assert list(ruff.argv)[-2:] == ["--", "calc.py"]
 
 
 async def test_a_missing_or_broken_ruff_gives_no_hints_and_no_error() -> None:
