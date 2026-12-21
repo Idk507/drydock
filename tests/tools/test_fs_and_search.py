@@ -75,11 +75,12 @@ async def test_grep_caps_matches(registry: ToolRegistry) -> None:
     assert "more matches" in result.content
 
 
-async def test_grep_bad_pattern(registry: ToolRegistry) -> None:
-    result = await run(registry, "search.grep", pattern="(")
+async def test_grep_searches_a_bad_pattern_as_plain_text(registry: ToolRegistry) -> None:
+    result = await run(registry, "search.grep", pattern="def login(")
 
-    assert result.is_error
-    assert "invalid regular expression" in result.content
+    assert not result.is_error
+    assert "src/auth.py:3: def login(user):" in result.content
+    assert "searched as plain text" in result.content
 
 
 async def test_a_catastrophic_pattern_is_stopped(tmp_path: Path) -> None:

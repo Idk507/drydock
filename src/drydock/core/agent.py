@@ -134,6 +134,15 @@ class _Run[T: FrozenModel]:
                 return self._stop("budget", over)
             if self.turns >= self.spec.max_turns:
                 return self._stop("max_turns", f"no answer after {self.turns} model calls")
+            # Some models keep reading until the turns run out, and everything read is lost.
+            if (
+                self.turns == self.spec.max_turns - 1
+                and self.turns
+                and not self.agent._plain_answer
+            ):
+                last = f"This is your last reply. Call {SUBMIT_TOOL} now with what you have."
+                if self.messages[-1].text != last:  # not again when a cut-off reply is retried
+                    self.messages.append(Message(role="user", text=last))
             try:
                 response = await self._ask(definitions)
             except LLMError as error:
