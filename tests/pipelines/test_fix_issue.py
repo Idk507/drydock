@@ -282,7 +282,7 @@ async def resume(tmp_path: Path, sandbox: Suite) -> FixReport:
     return await fix_issue(
         "add(1, 1) returns 0",
         sandbox,
-        Spawner(FakeLLMClient(patched(GOOD))),
+        Spawner(FakeLLMClient([submit(matches_issue=True, reason="same bug"), *patched(GOOD)])),
         Blackboard.open(tmp_path, "r"),
         hints=("minimal",),
         max_parallel=1,

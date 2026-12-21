@@ -175,9 +175,8 @@ async def fix_issue(
         if not judgement.matches_issue:
             raise _Stop(f"{repro.test_path} fails, but not for this bug: {judgement.reason}")
         board.put("repro", repro)
+        board.put("test", SavedTest(content=content))  # before the stage that promises it
         board.advance("REPRODUCED")
-
-        board.put("test", SavedTest(content=content))
 
         winner: Attempt | None = None
         if hints:
@@ -305,6 +304,18 @@ async def _resume(
         proof, proven = await _prove(base, repro.test_path)
         if not proven:
             raise _Stop(f"{repro.test_path} no longer fails on this code; start a new run")
+        judged = await spawner.spawn(
+            REPRO_JUDGE,
+            f"{fenced('issue', without_hidden_comments(issue))}\n\n"
+            f"Test file {repro.test_path!r}:\n{fenced('test', saved.content)}\n\n"
+            f"Its output:\n{fenced('output', format_result(proof)[-4000:])}",
+            tools=ToolRegistry(),
+            output_type=Judgement,
+        )
+        add(judged.cost_usd)
+        if judged.output is None or not judged.output.matches_issue:
+            why = judged.output.reason if judged.output else judged.summary
+            raise _Stop(f"{repro.test_path} fails, but not shown to be for this bug: {why}")
         if hints:
             attempts, winner = await _fix_stage(
                 base,
