@@ -196,25 +196,6 @@ async def test_a_finished_board_is_refused(tmp_path: Path) -> None:
         await run(tmp_path, MemorySandbox(), script())
 
 
-async def resume(tmp_path: Path, sandbox: Suite) -> FixReport:
-    return await fix_issue(
-        "add(1, 1) returns 0",
-        sandbox,
-        Spawner(FakeLLMClient(patched(GOOD))),
-        Blackboard.open(tmp_path, "r"),
-        hints=("minimal",),
-        max_parallel=1,
-    )
-
-
-async def test_a_reproduced_run_resumes_at_fixing(tmp_path: Path) -> None:
-    await fix(tmp_path, (), [])
-
-    report = await resume(tmp_path, Suite())  # only the fixer's replies are scripted
-
-    assert report.stage == "VERIFIED" and report.test_content == "def test_x(): ..."
-
-
 @pytest.mark.parametrize("claimed", ["./app.py", "app.py", "./tests/test_app.py", "conftest.py"])
 async def test_only_a_test_written_with_the_tool_can_be_claimed(
     tmp_path: Path, claimed: str
@@ -295,6 +276,25 @@ async def fix(
         max_parallel=1,
     )
     return report, sandbox
+
+
+async def resume(tmp_path: Path, sandbox: Suite) -> FixReport:
+    return await fix_issue(
+        "add(1, 1) returns 0",
+        sandbox,
+        Spawner(FakeLLMClient(patched(GOOD))),
+        Blackboard.open(tmp_path, "r"),
+        hints=("minimal",),
+        max_parallel=1,
+    )
+
+
+async def test_a_reproduced_run_resumes_at_fixing(tmp_path: Path) -> None:
+    await fix(tmp_path, (), [])
+
+    report = await resume(tmp_path, Suite())  # only the fixer's replies are scripted
+
+    assert report.stage == "VERIFIED" and report.test_content == "def test_x(): ..."
 
 
 async def test_a_verified_fix_is_a_diff_and_the_repo_is_untouched(tmp_path: Path) -> None:
