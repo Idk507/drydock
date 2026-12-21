@@ -11,7 +11,6 @@ from drydock.agents.docs_researcher import DOCS_RESEARCHER, Citation, DocsBrief
 from drydock.core.messages import FrozenModel
 from drydock.core.subagent import Spawner
 from drydock.core.tools import Tool, ToolRegistry, tool
-from drydock.core.trace import redact
 from drydock.core.untrusted import fenced
 from drydock.integrations.tavily_client import TavilyClient
 
@@ -41,7 +40,7 @@ def research_tool(
 
         @tool("web.search", "Search the web.", timeout_s=60)
         async def search(query: SearchArgs) -> str:
-            hits = await web.search(redact(query.query))
+            hits = await web.search(spawner.tracer.redact(query.query))
             found.update(hit.url for hit in hits)
             return (
                 "\n\n".join(fenced("result", f"{h.url}\n{h.title}\n{h.content}") for h in hits)
@@ -50,7 +49,7 @@ def research_tool(
 
         result = await spawner.spawn(
             DOCS_RESEARCHER,
-            redact(args.question),
+            spawner.tracer.redact(args.question),
             tools=ToolRegistry([search]),
             output_type=DocsBrief,
         )

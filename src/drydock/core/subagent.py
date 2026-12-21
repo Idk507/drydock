@@ -133,6 +133,16 @@ class MeteredSpawner(Spawner):
         self.cut_short.append(spec.name)
         return _refused(spec, output_type, why)
 
+    def fresh(self) -> "MeteredSpawner":
+        """The same limits with nothing spent yet, for the next run."""
+        return MeteredSpawner(
+            self.client,
+            self.tracer,
+            max_usd=self.max_usd,
+            max_seconds=self.max_seconds,
+            max_tokens=self.max_tokens,
+        )
+
     @property
     def cost_usd(self) -> float:
         return sum(cost for cost, _ in self.spent)

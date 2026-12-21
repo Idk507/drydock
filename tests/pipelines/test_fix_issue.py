@@ -455,6 +455,22 @@ async def test_only_bugs_are_reproduced(tmp_path: Path, kind: str) -> None:
     assert report.stage == "NEEDS_INFO" and f"a {kind}, not a bug" in report.reason
 
 
+async def test_a_key_in_the_issue_never_reaches_the_model(tmp_path: Path) -> None:
+    key = "ghp_" + "a1B2" * 9
+    client = FakeLLMClient(script()[:1])
+
+    await fix_issue(
+        f"it breaks, token {key}",
+        MemorySandbox(),
+        Spawner(client),
+        Blackboard.open(tmp_path, "k"),
+        strategies=(),
+        hints=(),
+    )
+
+    assert key not in str(client.requests[0].messages)
+
+
 async def test_a_run_stopped_by_its_limit_while_fixing_can_be_resumed(tmp_path: Path) -> None:
     await fix(tmp_path, (), [])
     board = Blackboard.open(tmp_path, "r")

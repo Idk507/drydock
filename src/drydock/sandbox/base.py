@@ -91,7 +91,9 @@ def relative_parts(path: str) -> tuple[str, ...]:
     """The parts of a repo-relative path, or `SandboxError` if it is anything else."""
     normal = path.replace("\\", "/")
     parts = PurePosixPath(normal).parts
-    if not parts or normal.startswith("/") or ":" in path or "\0" in path or ".." in parts:
+    # Control characters too: a newline in a file name can forge lines in a patch.
+    control = any(ord(c) < 32 or ord(c) == 127 for c in path)
+    if not parts or normal.startswith("/") or ":" in path or control or ".." in parts:
         raise SandboxError(f"path must be relative to the repo root: {path!r}")
     return parts
 

@@ -56,17 +56,22 @@ def similar_issues(issue: Issue, others: Sequence[Issue]) -> list[tuple[Issue, f
     return [pair for pair in scored[:MAX_CANDIDATES] if pair[1] >= MIN_SIMILARITY]
 
 
+def _clean(spawner: Spawner, text: str) -> str:
+    """Without keys someone pasted, or comments a reader can't see."""
+    return without_hidden_comments(spawner.tracer.redact(text))
+
+
 async def triage_issue(
     issue: Issue, others: Sequence[Issue], labels: Sequence[str], spawner: Spawner
 ) -> TriageResult:
     candidates = similar_issues(issue, others)
     listed = "\n\n".join(
-        f"#{other.number} ({other.state}): {without_hidden_comments(other.title)}\n"
-        f"{without_hidden_comments(other.body)[:600]}"
+        f"#{other.number} ({other.state}): {_clean(spawner, other.title)}\n"
+        f"{_clean(spawner, other.body)[:600]}"
         for other, _ in candidates
     )
     # Apart, so an unclosed comment in the title can't swallow the body.
-    text = f"{without_hidden_comments(issue.title)}\n\n{without_hidden_comments(issue.body)}"
+    text = f"{_clean(spawner, issue.title)}\n\n{_clean(spawner, issue.body)}"
     task = (
         f"The issue:\n{fenced('issue', text)}\n\n"
         f"Labels:\n{fenced('labels', chr(10).join(labels[:MAX_LABELS_SHOWN]))}\n\n"

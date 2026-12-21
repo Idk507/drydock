@@ -20,6 +20,8 @@ from drydock.pipelines.fix_issue import fix_issue
 from drydock.pipelines.verify import run_suite
 from drydock.sandbox.base import ExecSandbox, SandboxError
 
+GRACE_S = 120.0  # past the time limit, before a case is cut off
+
 # A sandbox holding a copy of the given folder.
 SandboxFactory = Callable[[Path], Awaitable[ExecSandbox]]
 
@@ -40,7 +42,10 @@ async def evaluate_case(
     started = time.monotonic()
     repo = workdir / case.name
     case.write(repo)
-    metered = MeteredSpawner(spawner.client, spawner.tracer)
+    if isinstance(spawner, MeteredSpawner):
+        metered = spawner.fresh()  # each case is one run, with the run's limits
+    else:
+        metered = MeteredSpawner(spawner.client, spawner.tracer)
     try:
         sandbox = await create(repo)
         try:
@@ -96,11 +101,16 @@ async def evaluate(
     """One case at a time, so costs stay readable. A case that errors counts as unresolved."""
     results: list[CaseResult] = []
     for case in cases:
+        seconds = spawner.max_seconds if isinstance(spawner, MeteredSpawner) else None
         try:
-            results.append(await evaluate_case(case, create, spawner, runs_dir, workdir))
-        except (LLMError, SandboxError, OSError) as error:
+            # Agents stop themselves at the limit; this also ends the test runs between them.
+            async with asyncio.timeout(None if seconds is None else seconds + GRACE_S):
+                results.append(await evaluate_case(case, create, spawner, runs_dir, workdir))
+        except (LLMError, SandboxError, OSError, TimeoutError) as error:
             results.append(
-                CaseResult(name=case.name, stage="ERROR", resolved=False, reason=str(error))
+                CaseResult(
+                    name=case.name, stage="ERROR", resolved=False, reason=str(error) or "timed out"
+                )
             )
     return results
 
