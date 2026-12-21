@@ -64,6 +64,10 @@ class Blackboard:
         return board
 
     @property
+    def run_id(self) -> str:
+        return self._state.run_id
+
+    @property
     def stage(self) -> Stage:
         return self._state.stage
 
