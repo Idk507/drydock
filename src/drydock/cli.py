@@ -637,7 +637,7 @@ async def _eval_review(
         spawner,
         workdir,
         max_seconds=settings.run_max_minutes * 60,
-        max_tokens=1_000_000,
+        max_tokens=settings.run_max_tokens,
     )
 
 
