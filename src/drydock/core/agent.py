@@ -143,8 +143,16 @@ class _Run[T: FrozenModel]:
                 last = f"This is your last reply. Call {SUBMIT_TOOL} now with what you have."
                 if self.messages[-1].text != last:  # not again when a cut-off reply is retried
                     self.messages.append(Message(role="user", text=last))
+            offered = definitions
+            if (
+                self.turns == self.spec.max_turns - 1
+                and self.turns
+                and not self.agent._plain_answer
+            ):
+                # Being told isn't always enough: take the other tools away too.
+                offered = [d for d in definitions if d.name == SUBMIT_TOOL]
             try:
-                response = await self._ask(definitions)
+                response = await self._ask(offered)
             except LLMError as error:
                 # Some servers refuse a reply limit that doesn't fit the model's context next to
                 # the prompt. Meet halfway until it fits, or is no longer worth it.

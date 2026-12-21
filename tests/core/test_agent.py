@@ -294,3 +294,4 @@ async def test_the_model_is_told_when_its_last_reply_has_come() -> None:
     assert result.stop_reason == "final"
     assert "last reply" not in str(client.requests[0].messages)
     assert "last reply" in (client.requests[1].messages[-1].text or "")
+    assert [t.name for t in client.requests[1].tools] == ["submit_result"]
