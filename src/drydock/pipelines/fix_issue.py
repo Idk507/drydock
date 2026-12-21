@@ -20,11 +20,13 @@ from drydock.core.messages import AgentResult, FrozenModel
 from drydock.core.subagent import Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.core.untrusted import fenced, without_hidden_comments
+from drydock.integrations.tavily_client import TavilyClient
 from drydock.pipelines.fixers import run_fixers
 from drydock.pipelines.proof import is_proven, new_tag_file, proof_command
 from drydock.pipelines.verify import Attempt, best, measure_baseline
 from drydock.sandbox.base import ExecResult, ExecSandbox
 from drydock.tools.fs import fs_tools
+from drydock.tools.research import research_tool
 from drydock.tools.search import search_tools
 from drydock.tools.shell import format_result, shell_tools
 
@@ -55,6 +57,7 @@ async def fix_issue(
     strategies: tuple[str, ...] = tuple(STRATEGIES),
     hints: tuple[str, ...] = tuple(HINTS),
     max_parallel: int = 4,
+    web: TavilyClient | None = None,
 ) -> FixReport:
     """`sandbox` holds a copy of the repo at the base commit. Without `hints`, stop once the
     bug is reproduced."""
@@ -185,6 +188,7 @@ async def fix_issue(
                 hints=hints,
                 max_parallel=max_parallel,
                 spent=add,
+                extra_tools=[research_tool(web, spawner, add)] if web else (),
             )
             winner = best(list(attempts))
             if winner is None:

@@ -25,6 +25,7 @@ from drydock.core.trace import Tracer, new_run_id, redact
 from drydock.eval.run import CaseResult, evaluate, summary
 from drydock.eval.seeded_bugs import CASES, SeededBug
 from drydock.integrations.github_api import GitHub, GitHubError
+from drydock.integrations.tavily_client import TavilyClient
 from drydock.llm.client import LLMClient, LLMError
 from drydock.llm.factory import create_client
 from drydock.llm.pricing import cost_text
@@ -135,6 +136,13 @@ def fix(
     image: Annotated[
         str, typer.Option(help="Sandbox image, built from docker/sandbox.Dockerfile")
     ] = "drydock-sandbox",
+    web: Annotated[
+        bool,
+        typer.Option(
+            "--web",
+            help="Let fixers look up library docs (their questions are sent to Tavily)",
+        ),
+    ] = False,
 ) -> None:
     """Reproduce a bug with a failing test and propose a verified fix, inside a sandbox.
     Your repository is not changed: the fix is saved as a diff."""
@@ -161,6 +169,9 @@ def fix(
     except (ConfigError, ValidationError) as error:
         _fail(str(error))
 
+    if web and settings.tavily_api_key is None:
+        _fail("--web needs TAVILY_API_KEY")
+    search = TavilyClient(settings.tavily_api_key) if web and settings.tavily_api_key else None
     secrets = _secret_values(settings)
     if open_pr and settings.github_token is None:
         _fail("--open-pr needs GITHUB_TOKEN")  # before spending anything on the fix
@@ -184,6 +195,7 @@ def fix(
                     spawner,
                     board,
                     exclude=[settings.runs_dir],
+                    web=search,
                 ),
                 settings.run_max_minutes,
             )
@@ -259,10 +271,11 @@ async def _fix(
     board: Blackboard,
     *,
     exclude: list[Path],
+    web: TavilyClient | None = None,
 ) -> FixReport:
     sandbox = await DockerSandbox.create(repo, policy, exclude=exclude)
     try:
-        return await fix_issue(issue, sandbox, spawner, board)
+        return await fix_issue(issue, sandbox, spawner, board, web=web)
     finally:
         await sandbox.close()
 
