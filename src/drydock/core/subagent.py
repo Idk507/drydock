@@ -36,6 +36,9 @@ class Spawner:
         return await agent.run(task, ledger=ledger)
 
 
+MIN_SHARE_TOKENS = 50_000
+
+
 @dataclass(frozen=True)
 class MeteredSpawner(Spawner):
     """Adds up what the children cost, so a run that aborts can still say what it spent, and
@@ -84,7 +87,9 @@ class MeteredSpawner(Spawner):
             if left_tokens <= 0:
                 why = f"the run's {self.max_tokens} tokens are used up"
                 return self._refuse(spec, output_type, why)
-            capped = min(spec.max_total_tokens, left_tokens)
+            # Half of what is left, so agents side by side don't take it all from the last one.
+            share = max(left_tokens // 2, min(left_tokens, MIN_SHARE_TOKENS))
+            capped = min(spec.max_total_tokens, share)
             spec = spec.model_copy(update={"max_total_tokens": capped})
         ledger = ledger or CostLedger()
         if capped is not None:

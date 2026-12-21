@@ -114,7 +114,11 @@ async def review_pr(
     async def lines_of(path: str) -> list[str] | None:
         if path not in contents:
             try:
-                contents[path] = (await sandbox.read_text(path)).splitlines()
+                # On "\n" alone, as the diff is read: a form feed must not shift line numbers.
+                lines = (await sandbox.read_text(path)).split("\n")
+                if lines[-1] == "":
+                    lines.pop()
+                contents[path] = [line.removesuffix("\r") for line in lines]
             except (SandboxError, OSError, ValueError):
                 contents[path] = None
         return contents[path]
@@ -145,7 +149,10 @@ async def review_pr(
                 break
         else:
             # A file that is there but can't be read proves nothing about the finding.
-            (carried if source is None and path in present else resolved).append(old)
+            # Credential files are never listed, so only a deletion shows one is gone.
+            gone = any(f.path == path and f.status == "deleted" for f in files)
+            there = path in present or (is_secret_path(path) and not gone)
+            (carried if source is None and there else resolved).append(old)
 
     def said(mark: str, claim: str, earlier: list[ReviewFinding]) -> bool:
         # The same line is not enough: a second, different defect can sit on it.
@@ -163,7 +170,8 @@ async def review_pr(
         if source is None and not (unchanged or hidden):
             problems.append(f"reviewers could not read {diffed.path} (binary or too large?)")
         if source is not None and any(
-            number > len(source) or source[number - 1].rstrip("\r") != text.rstrip("\r")
+            number > len(source)
+            or _bare(source[number - 1], number) != _bare(text.rstrip("\r"), number)
             # Unchanged lines too: after a deletion, they are what shows it was applied.
             for number, text in (*diffed.added, *diffed.context)
         ):
@@ -172,6 +180,7 @@ async def review_pr(
             problems.append(f"the repository doesn't hold this change: {diffed.path} exists")
 
     found = await _secret_findings(files, fingerprint, secrets)
+    found = [f for f in found if not said(f.fingerprint, f.claim, carried)]
     rules, rules_notice = await _rules(files, sandbox)
     notices += rules_notice
 
@@ -371,6 +380,11 @@ def _protected_notices(files: tuple[FileDiff, ...]) -> list[str]:
     if not touched:
         return []
     return [f"Changes files that steer CI, dependencies or agents: {', '.join(touched)}"]
+
+
+def _bare(line: str, number: int) -> str:
+    """Without the byte-order mark a file's first line may carry, on either side."""
+    return line.removeprefix("\ufeff") if number == 1 else line
 
 
 def _place(source: list[str], line: int) -> str:
