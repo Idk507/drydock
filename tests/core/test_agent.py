@@ -250,3 +250,29 @@ async def test_configured_secrets_are_removed_from_tool_results() -> None:
     await agent.run("q")
 
     assert secret not in client.requests[1].model_dump_json()
+
+
+async def test_a_refused_larger_limit_is_lowered_until_it_fits() -> None:
+    cut = FakeLLMClient.reply("half", stop_reason="max_tokens")
+    full = LLMError("context too long", provider="fake", status_code=400)
+    agent, client = make([cut, full, FakeLLMClient.reply("done")])
+
+    result = await agent.run("go")
+
+    assert result.stop_reason == "final"
+    assert [request.max_tokens for request in client.requests] == [4096, 16_000, 10_048]
+
+
+async def test_lowering_the_limit_gives_up_and_never_loops() -> None:
+    cut = FakeLLMClient.reply("half", stop_reason="max_tokens")
+    full = LLMError("context too long", provider="fake", status_code=400)
+    agent, client = make([cut, *[full] * 10])
+
+    result = await agent.run("go")
+
+    assert result.stop_reason == "error" and "context too long" in result.summary
+    assert len(client.requests) < 8
+
+    agent, client = make([cut, full, cut, cut])
+    assert (await agent.run("go")).stop_reason == "error"
+    assert len(client.requests) == 3
