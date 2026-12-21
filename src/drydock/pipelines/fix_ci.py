@@ -17,6 +17,8 @@ from drydock.sandbox.base import ExecSandbox
 
 Outcome = Literal["VERIFIED", "NO_VALID_FIX", "NOTHING_FAILS", "CANNOT_JUDGE"]
 MAX_NAMED = 50
+# Each name is a command line argument, and Windows allows about 32,000 characters.
+MAX_ARGUMENT_CHARS = 25_000
 MAX_LOG = 8_000
 _PASSED_OR_EMPTY = (0, 5)  # pytest: all passed, or no tests collected
 
@@ -59,6 +61,10 @@ async def fix_ci(
                 )
         why = "only flaky tests failed" if flaky else "every test passes here"
         return CiReport(outcome="NOTHING_FAILS", reason=why, flaky=flaky)
+
+    if sum(len(name) + 3 for name in failing) > MAX_ARGUMENT_CHARS:
+        why = f"{len(failing)} tests fail, too many to check one by one: fix the shared cause first"
+        return CiReport(outcome="CANNOT_JUDGE", reason=why, flaky=flaky)
 
     task = f"These tests fail:\n{fenced('tests', chr(10).join(failing[:MAX_NAMED]))}"
     if log:
