@@ -174,14 +174,28 @@ uv run drydock triage --github owner/name --issue 42
 never one that looks as if it starts automation (`auto-merge`, `deploy`, ...). It posts no comment.
 
 This has been tested against a fake GitHub only.
-## Quick start (Windows, PowerShell) - available after Phase 2
+## Quick start (Windows, PowerShell)
+
+Needs Python 3.12, `uv` and Docker Desktop.
 
 ```powershell
 git clone https://github.com/Idk507/drydock; cd drydock
 uv sync
-copy .env.example .env   # set DRYDOCK_LLM_PROVIDER and that provider's key (e.g. NVIDIA_API_KEY or ANTHROPIC_API_KEY), TAVILY_API_KEY, GITHUB_TOKEN
-uv run drydock fix --repo https://github.com/<owner>/<repo> --issue 42 --sandbox docker
+docker build -t drydock-sandbox -f docker/sandbox.Dockerfile docker
+copy .env.example .env   # set DRYDOCK_LLM_PROVIDER, its key and the DRYDOCK_MODEL_* names
+uv run drydock fix --repo C:\path\to\checkout --issue-file bug.txt
 ```
+
+| Command | What it does |
+|---|---|
+| `fix --repo . --issue-file bug.txt` | Reproduce a bug and propose a verified fix, saved as a diff |
+| `fix --repo . --github owner/name --issue 42 --open-pr` | The same from a GitHub issue, then a draft PR (your CI will run it) |
+| `fix ... --web` | Let the fixers look up library docs through Tavily |
+| `fix ... --resume <run id>` | Continue a run that stopped after reproducing the bug |
+| `fix-ci --repo .` | Make failing tests pass |
+| `review --repo . --diff-file change.diff` | Review a change |
+| `triage --github owner/name --issue 42` | Suggest type, priority, labels and duplicates |
+| `eval`, `eval-review` | Measure fixing and reviewing on built-in cases |
 
 ## Docs
 

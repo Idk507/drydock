@@ -1,6 +1,8 @@
 import json
 from collections.abc import Sequence
 
+import pytest
+
 from drydock.agents.review_checker import Check
 from drydock.agents.reviewer import Finding, Findings, Severity
 from drydock.core.agent import AgentSpec
@@ -404,3 +406,17 @@ async def test_linter_leads_reach_the_reviewers_as_leads() -> None:
 
     task = spawner.asked[0][1]  # type: ignore[attr-defined]
     assert "calc.py:2 B015 x" in task and "check it against the code" in task
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["\ufeffdef div(a, b):\n    return a / b\n", "def div(a, b):\n    return a / b\n\x0c"],
+    ids=["bom", "form-feed"],
+)
+async def test_odd_characters_do_not_make_a_change_look_absent(source: str) -> None:
+    diff = DIFF.replace(" def div", " \ufeffdef div") if source.startswith("\ufeff") else DIFF
+
+    for held in (source, source.removeprefix("\ufeff")):  # kept or stripped by the reader
+        report = await review_pr(diff, Repo({"calc.py": held}), Scripted())
+
+        assert not any("doesn't hold" in problem for problem in report.problems)

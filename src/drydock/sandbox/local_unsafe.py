@@ -45,7 +45,8 @@ class LocalUnsafeSandbox:
         """The real file behind a repo-relative path, or a `SandboxError`."""
         windows = PureWindowsPath(path)
         parts = PurePosixPath(path.replace("\\", "/")).parts
-        if not path or windows.drive or windows.root or ":" in path or "\0" in path:
+        control = any(ord(c) < 32 or ord(c) == 127 for c in path)
+        if not path or windows.drive or windows.root or ":" in path or control:
             # ":" also covers NTFS streams such as ".env::$DATA".
             raise SandboxError(f"path must be relative to the repo root: {path!r}")
         if any(part != ".." and part != part.rstrip(". ") for part in parts):

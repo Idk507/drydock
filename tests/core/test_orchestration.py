@@ -195,3 +195,14 @@ async def test_children_running_side_by_side_share_the_token_limit() -> None:
 
     assert (first.stop_reason, second.stop_reason) == ("final", "budget")
     assert spawner.reserved == []
+
+
+async def test_one_agent_does_not_reserve_everything_that_is_left() -> None:
+    client = FakeLLMClient([FakeLLMClient.reply("a"), FakeLLMClient.reply("b")])
+    spawner = MeteredSpawner(client, max_tokens=400_000)
+
+    results = await asyncio.gather(
+        *(spawner.spawn(SPEC, "go", tools=ToolRegistry(), output_type=Answer) for _ in range(2))
+    )
+
+    assert [r.stop_reason for r in results] == ["final", "final"]

@@ -18,7 +18,7 @@ from drydock.agents.triage import TRIAGE, TriageReport
 from drydock.core.blackboard import Blackboard, Stage
 from drydock.core.fanout import fan_out
 from drydock.core.messages import AgentResult, FrozenModel
-from drydock.core.subagent import Spawner
+from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.core.untrusted import fenced, without_hidden_comments
 from drydock.integrations.tavily_client import TavilyClient
@@ -216,7 +216,7 @@ async def fix_issue(
             await base.close()
     return FixReport(
         stage=board.stage,
-        reason="no patch passed verification" if _stage(board) == "NO_VALID_FIX" else "",
+        reason=_no_patch(board) if hints and winner is None else "",
         triage=triage,
         localization=localization,
         repro=repro,
@@ -250,6 +250,8 @@ async def _fix_stage(
         f"{context}\n\nLocalization:\n{localization.model_dump_json()}\n\n"
         f"Reproduction test: {test_path}"
     )
+    stopped: list[str] = []
+    cut_before = len(spawner.cut_short) if isinstance(spawner, MeteredSpawner) else 0
     attempts = await run_fixers(
         base,
         spawner,
@@ -259,10 +261,17 @@ async def _fix_stage(
         hints=hints,
         max_parallel=max_parallel,
         spent=spent,
+        stopped=stopped,
         extra_tools=[research_tool(web, spawner, spent)] if web else (),
     )
     winner = best(list(attempts))
-    if winner is None:
+    # Fixers stopped by the run's limits, or all by a failing model, have not had their say.
+    cut = isinstance(spawner, MeteredSpawner) and any(
+        name.startswith("fixer") for name in spawner.cut_short[cut_before:]
+    )
+    if winner is None and (cut or (stopped and set(stopped) == {"error"})):
+        pass  # not a verdict: stay at FIXING, so the run can be resumed
+    elif winner is None:
         board.advance("NO_VALID_FIX")
     else:
         board.put("fix", winner)
@@ -298,6 +307,7 @@ async def _resume(
     attempts: tuple[Attempt, ...] = ()
     winner: Attempt | None = None
     reason = ""
+    fixing = False
     base = await sandbox.snapshot()
     try:
         await base.write_text(repro.test_path, saved.content)
@@ -318,6 +328,7 @@ async def _resume(
             why = judged.output.reason if judged.output else judged.summary
             raise _Stop(f"{repro.test_path} fails, but not shown to be for this bug: {why}")
         if hints:
+            fixing = True
             attempts, winner = await _fix_stage(
                 base,
                 spawner,
@@ -331,16 +342,17 @@ async def _resume(
                 web=web,
             )
             if winner is None:
-                reason = "no patch passed verification"
+                reason = _no_patch(board)
     except _Stop as stop:
-        if _stage(board) == "FIXING":
+        # A failed re-check says nothing about the fixes: leave the run resumable.
+        if fixing and _stage(board) == "FIXING":
             board.advance("NO_VALID_FIX")
         reason = str(stop)
     finally:
         await base.close()
     return FixReport(
         # A failed proof leaves the saved run resumable, but this attempt did not get there.
-        stage="NEEDS_INFO" if reason and board.stage in RESUMABLE else board.stage,
+        stage="NEEDS_INFO" if reason and board.stage == "REPRODUCED" else board.stage,
         reason=reason,
         triage=triage,
         localization=localization,
@@ -351,6 +363,15 @@ async def _resume(
         attempts=attempts,
         cost_usd=spent,
     )
+
+
+def _no_patch(board: Blackboard) -> str:
+    if board.stage == "FIXING":
+        return (
+            "the fixers were stopped before any patch passed (run limit or model error); "
+            f"continue with --resume {board.run_id}"
+        )
+    return "no patch passed verification"
 
 
 def _stage(board: Blackboard) -> Stage:

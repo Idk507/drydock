@@ -1,10 +1,15 @@
+import asyncio
 from pathlib import Path
 
 import pytest
 
 from drydock.core.diff import parse_diff
+from drydock.core.subagent import MeteredSpawner
+from drydock.eval import run
 from drydock.eval.review_cases import REVIEW_CASES, ReviewCase
 from drydock.eval.review_run import review_summary, score
+from drydock.eval.seeded_bugs import CASES
+from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines.review_pr import ReviewFinding, ReviewReport
 
 
@@ -65,3 +70,18 @@ def test_any_important_finding_on_a_sound_change_is_a_false_alarm() -> None:
     result = score(case, ReviewReport(findings=(finding("run.py", 5),)))
 
     assert (result.planted, result.caught, result.false_alarms) == (False, False, 1)
+
+
+async def test_a_fixing_case_is_cut_off_past_the_time_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    async def hang(*args: object) -> None:
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(run, "evaluate_case", hang)
+    monkeypatch.setattr(run, "GRACE_S", 0.0)
+    spawner = MeteredSpawner(FakeLLMClient([]), max_seconds=0.01)
+
+    (result,) = await run.evaluate(CASES[:1], hang, spawner, tmp_path, tmp_path)  # type: ignore[arg-type]
+
+    assert (result.stage, result.reason) == ("ERROR", "timed out")
