@@ -1,3 +1,4 @@
+import json
 from collections.abc import Sequence
 
 from drydock.agents.review_checker import Check
@@ -45,7 +46,7 @@ class Repo:
         self.files[path] = text
 
     async def exec(self, argv: Sequence[str]) -> ExecResult:
-        raise AssertionError("a review at this depth runs nothing")
+        return ExecResult(exit_code=127, stdout="", stderr="ruff: not found")
 
     async def snapshot(self) -> ExecSandbox:
         return Repo(dict(self.files))
@@ -388,3 +389,18 @@ async def test_a_rename_the_checkout_lacks_is_not_a_clean_review() -> None:
     report = await review_pr(rename, Repo({"calc.py": SOURCE}), Scripted(), depth="quick")
 
     assert any("math.py" in problem for problem in report.problems)
+
+
+class Linted(Repo):
+    async def exec(self, argv: Sequence[str]) -> ExecResult:
+        row = {"filename": "calc.py", "location": {"row": 2}, "code": "B015", "message": "x"}
+        return ExecResult(exit_code=1, stdout=json.dumps([row]), stderr="")
+
+
+async def test_linter_leads_reach_the_reviewers_as_leads() -> None:
+    spawner = Scripted()
+
+    await review_pr(DIFF, Linted({"calc.py": SOURCE}), spawner, depth="quick")
+
+    task = spawner.asked[0][1]  # type: ignore[attr-defined]
+    assert "calc.py:2 B015 x" in task and "check it against the code" in task
