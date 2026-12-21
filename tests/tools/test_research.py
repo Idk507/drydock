@@ -55,6 +55,15 @@ def test_made_up_citations_are_dropped() -> None:
     assert (result.citations, result.confidence) == ((), "low")
 
 
+def test_a_returned_link_written_in_the_answer_counts() -> None:
+    brief = DocsBrief(answer=f"yes, see {PAGE['url']}", confidence="medium")
+
+    result = checked(brief, {PAGE["url"]})
+
+    assert [c.url for c in result.citations] == [PAGE["url"]]
+    assert result.confidence == "medium"
+
+
 async def test_the_caller_gets_the_brief_and_not_the_page() -> None:
     brief = {
         "answer": "pass y=1",

@@ -7,7 +7,7 @@ from collections.abc import Callable
 
 from pydantic import Field
 
-from drydock.agents.docs_researcher import DOCS_RESEARCHER, DocsBrief
+from drydock.agents.docs_researcher import DOCS_RESEARCHER, Citation, DocsBrief
 from drydock.core.messages import FrozenModel
 from drydock.core.subagent import Spawner
 from drydock.core.tools import Tool, ToolRegistry, tool
@@ -65,5 +65,8 @@ def research_tool(
 def checked(brief: DocsBrief, found: set[str]) -> DocsBrief:
     """Drop citations no search returned; a brief left without any is low confidence."""
     cited = tuple(c for c in brief.citations if c.url in found)
+    if not brief.citations:  # some models write the links into the answer instead
+        named = sorted(url for url in found if url in brief.answer)
+        cited = tuple(Citation(url=url, snippet="") for url in named[:5])
     confidence = brief.confidence if cited else "low"
     return brief.model_copy(update={"citations": cited, "confidence": confidence})
