@@ -170,3 +170,16 @@ async def test_an_agent_still_running_at_the_deadline_is_cancelled() -> None:
 
     assert result.stop_reason == "budget"
     assert spawner.spent == [(0.0, False)]
+
+
+async def test_an_unpriced_model_is_still_bounded_by_tokens() -> None:
+    reply = FakeLLMClient.reply("ok", model="nobody-knows-this")
+    client = FakeLLMClient([reply, reply])
+    spawner = MeteredSpawner(client, max_tokens=10)  # one reply uses 15
+
+    first = await spawner.spawn(SPEC, "go", tools=ToolRegistry(), output_type=Answer)
+    second = await spawner.spawn(SPEC, "go", tools=ToolRegistry(), output_type=Answer)
+
+    assert (first.stop_reason, first.cost_usd) == ("final", 0.0)
+    assert second.stop_reason == "budget" and "tokens" in second.summary
+    assert len(client.requests) == 1
