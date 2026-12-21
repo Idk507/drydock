@@ -24,6 +24,7 @@ async def run_fixers(
     max_parallel: int,
     spent: Callable[[float], None],
     extra_tools: Sequence[Tool] = (),
+    stopped: list[str] | None = None,
 ) -> tuple[Attempt, ...]:
     """One attempt per hint, in order. `base` holds the unfixed code and the failing tests."""
 
@@ -42,6 +43,8 @@ async def run_fixers(
                 fixer_spec(hint), task, tools=ToolRegistry(tools), output_type=Patch
             )
             spent(result.cost_usd)  # counted even if checking the patch fails
+            if stopped is not None:
+                stopped.append(result.stop_reason)
         finally:
             await workspace.close()
         # A fixer that ran out of turns may still have a good patch.

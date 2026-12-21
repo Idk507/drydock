@@ -13,9 +13,9 @@ from drydock.agents.reproducer import write_test_tool
 from drydock.core.agent import SUBMIT_TOOL
 from drydock.core.blackboard import Blackboard
 from drydock.core.messages import ToolCall
-from drydock.core.subagent import Spawner
+from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.tools import ToolRegistry
-from drydock.llm.client import LLMResponse
+from drydock.llm.client import LLMError, LLMResponse
 from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines.fix_issue import FixReport, fix_issue
 from drydock.pipelines.proof import PROVEN
@@ -453,3 +453,35 @@ async def test_only_bugs_are_reproduced(tmp_path: Path, kind: str) -> None:
     report, _ = await run(tmp_path, MemorySandbox(), replies)
 
     assert report.stage == "NEEDS_INFO" and f"a {kind}, not a bug" in report.reason
+
+
+async def test_a_run_stopped_by_its_limit_while_fixing_can_be_resumed(tmp_path: Path) -> None:
+    await fix(tmp_path, (), [])
+    board = Blackboard.open(tmp_path, "r")
+    spent = MeteredSpawner(
+        FakeLLMClient([submit(matches_issue=True, reason="same")]), max_tokens=15
+    )
+
+    stopped = await fix_issue("add(1, 1) returns 0", Suite(), spent, board, hints=("minimal",))
+
+    assert (stopped.stage, Blackboard.open(tmp_path, "r").stage) == ("FIXING", "FIXING")
+    assert "--resume r" in stopped.reason
+    assert (await resume(tmp_path, Suite())).stage == "VERIFIED"
+
+
+async def test_a_failed_recheck_or_a_dead_model_does_not_end_the_run(tmp_path: Path) -> None:
+    await fix(tmp_path, (), [])
+
+    async def attempt(*replies: LLMResponse | LLMError) -> str:
+        await fix_issue(
+            "add(1, 1) returns 0",
+            Suite(),
+            Spawner(FakeLLMClient(list(replies))),
+            Blackboard.open(tmp_path, "r"),
+            hints=("minimal",),
+        )
+        return Blackboard.open(tmp_path, "r").stage
+
+    judge = submit(matches_issue=True, reason="same")
+    assert await attempt(judge, LLMError("down", provider="fake", status_code=401)) == "FIXING"
+    assert await attempt(submit(matches_issue=False, reason="other")) == "FIXING"

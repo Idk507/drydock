@@ -56,6 +56,7 @@ class MeteredSpawner(Spawner):
     max_seconds: float | None = None
     max_tokens: int | None = None
     used_tokens: list[int] = field(default_factory=list)
+    cut_short: list[str] = field(default_factory=list)  # agents the run's limits stopped
     reserved: list[int] = field(default_factory=list)  # the caps of children still running
     started: float = field(default_factory=monotonic)
 
@@ -68,23 +69,24 @@ class MeteredSpawner(Spawner):
         output_type: type[T],
         ledger: CostLedger | None = None,
     ) -> AgentResult[T]:
+        own = spec
         time_up = f"the run's {self.max_seconds or 0:.0f}s are used up"
         seconds_left = None
         if self.max_seconds is not None:
             seconds_left = self.max_seconds - (monotonic() - self.started)
             if seconds_left <= 0:
-                return _refused(spec, output_type, time_up)
+                return self._refuse(spec, output_type, time_up)
         if self.max_usd is not None:
             left = self.max_usd - self.cost_usd
             if left <= 0:
-                return _refused(spec, output_type, f"the run's ${self.max_usd:.2f} is spent")
+                return self._refuse(spec, output_type, f"the run's ${self.max_usd:.2f} is spent")
             spec = spec.model_copy(update={"max_usd": min(spec.max_usd, left)})
         capped = None
         if self.max_tokens is not None:
             left_tokens = self.max_tokens - sum(self.used_tokens) - sum(self.reserved)
             if left_tokens <= 0:
                 why = f"the run's {self.max_tokens} tokens are used up"
-                return _refused(spec, output_type, why)
+                return self._refuse(spec, output_type, why)
             # Half of what is left, so agents side by side don't take it all from the last one.
             share = max(left_tokens // 2, min(left_tokens, MIN_SHARE_TOKENS))
             capped = min(spec.max_total_tokens, share)
@@ -101,7 +103,7 @@ class MeteredSpawner(Spawner):
             if not deadline.expired():
                 raise
             self.tracer.event("agent_cancelled", agent=spec.name, reason=time_up)
-            result = _refused(spec, output_type, time_up).model_copy(
+            result = self._refuse(spec, output_type, time_up).model_copy(
                 update={
                     "usage": ledger.usage,
                     "cost_usd": ledger.total_usd,
@@ -120,7 +122,16 @@ class MeteredSpawner(Spawner):
                 + usage.cache_write_tokens
             )
         self.spent.append((result.cost_usd, result.unpriced))
+        lowered = spec.max_usd < own.max_usd or spec.max_total_tokens < own.max_total_tokens
+        if result.stop_reason == "budget" and lowered:
+            self.cut_short.append(spec.name)
         return result
+
+    def _refuse[T: FrozenModel](
+        self, spec: AgentSpec, output_type: type[T], why: str
+    ) -> AgentResult[T]:
+        self.cut_short.append(spec.name)
+        return _refused(spec, output_type, why)
 
     @property
     def cost_usd(self) -> float:
