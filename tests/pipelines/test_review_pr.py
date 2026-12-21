@@ -416,6 +416,7 @@ async def test_linter_leads_reach_the_reviewers_as_leads() -> None:
 async def test_odd_characters_do_not_make_a_change_look_absent(source: str) -> None:
     diff = DIFF.replace(" def div", " \ufeffdef div") if source.startswith("\ufeff") else DIFF
 
-    report = await review_pr(diff, Repo({"calc.py": source.removeprefix("\ufeff")}), Scripted())
+    for held in (source, source.removeprefix("\ufeff")):  # kept or stripped by the reader
+        report = await review_pr(diff, Repo({"calc.py": held}), Scripted())
 
-    assert not any("doesn't hold" in problem for problem in report.problems)
+        assert not any("doesn't hold" in problem for problem in report.problems)

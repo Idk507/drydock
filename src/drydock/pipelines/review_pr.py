@@ -171,7 +171,7 @@ async def review_pr(
             problems.append(f"reviewers could not read {diffed.path} (binary or too large?)")
         if source is not None and any(
             number > len(source)
-            or source[number - 1] != text.rstrip("\r").removeprefix("\ufeff" if number == 1 else "")
+            or _bare(source[number - 1], number) != _bare(text.rstrip("\r"), number)
             # Unchanged lines too: after a deletion, they are what shows it was applied.
             for number, text in (*diffed.added, *diffed.context)
         ):
@@ -380,6 +380,11 @@ def _protected_notices(files: tuple[FileDiff, ...]) -> list[str]:
     if not touched:
         return []
     return [f"Changes files that steer CI, dependencies or agents: {', '.join(touched)}"]
+
+
+def _bare(line: str, number: int) -> str:
+    """Without the byte-order mark a file's first line may carry, on either side."""
+    return line.removeprefix("\ufeff") if number == 1 else line
 
 
 def _place(source: list[str], line: int) -> str:
