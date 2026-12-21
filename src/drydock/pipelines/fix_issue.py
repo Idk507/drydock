@@ -249,6 +249,8 @@ async def _fix_stage(
         f"{context}\n\nLocalization:\n{localization.model_dump_json()}\n\n"
         f"Reproduction test: {test_path}"
     )
+    stopped: list[str] = []
+    cut_before = len(spawner.cut_short) if isinstance(spawner, MeteredSpawner) else 0
     attempts = await run_fixers(
         base,
         spawner,
@@ -258,10 +260,15 @@ async def _fix_stage(
         hints=hints,
         max_parallel=max_parallel,
         spent=spent,
+        stopped=stopped,
         extra_tools=[research_tool(web, spawner, spent)] if web else (),
     )
     winner = best(list(attempts))
-    if winner is None and isinstance(spawner, MeteredSpawner) and spawner.cut_short:
+    # Fixers stopped by the run's limits, or all by a failing model, have not had their say.
+    cut = isinstance(spawner, MeteredSpawner) and any(
+        name.startswith("fixer") for name in spawner.cut_short[cut_before:]
+    )
+    if winner is None and (cut or (stopped and set(stopped) == {"error"})):
         pass  # not a verdict: stay at FIXING, so the run can be resumed
     elif winner is None:
         board.advance("NO_VALID_FIX")
@@ -299,6 +306,7 @@ async def _resume(
     attempts: tuple[Attempt, ...] = ()
     winner: Attempt | None = None
     reason = ""
+    fixing = False
     base = await sandbox.snapshot()
     try:
         await base.write_text(repro.test_path, saved.content)
@@ -319,6 +327,7 @@ async def _resume(
             why = judged.output.reason if judged.output else judged.summary
             raise _Stop(f"{repro.test_path} fails, but not shown to be for this bug: {why}")
         if hints:
+            fixing = True
             attempts, winner = await _fix_stage(
                 base,
                 spawner,
@@ -334,7 +343,8 @@ async def _resume(
             if winner is None:
                 reason = _no_patch(board)
     except _Stop as stop:
-        if _stage(board) == "FIXING":
+        # A failed re-check says nothing about the fixes: leave the run resumable.
+        if fixing and _stage(board) == "FIXING":
             board.advance("NO_VALID_FIX")
         reason = str(stop)
     finally:
@@ -357,7 +367,7 @@ async def _resume(
 def _no_patch(board: Blackboard) -> str:
     if board.stage == "FIXING":
         return (
-            "the run's limit was reached before any patch passed; "
+            "the fixers were stopped before any patch passed (run limit or model error); "
             f"continue with --resume {board.run_id}"
         )
     return "no patch passed verification"
