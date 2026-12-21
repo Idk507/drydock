@@ -24,6 +24,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PositiveFloat,
+    PositiveInt,
     SecretStr,
     field_validator,
 )
@@ -201,6 +202,10 @@ class Settings(BaseSettings):
     # A ceiling for one whole run, on top of each agent's own budget.
     run_max_usd: PositiveFloat = Field(default=3.0, validation_alias="DRYDOCK_RUN_MAX_USD")
     run_max_minutes: PositiveFloat = Field(default=30.0, validation_alias="DRYDOCK_RUN_MAX_MINUTES")
+    # Bounds a run whose model has no listed price, where the dollar limit counts nothing.
+    run_max_tokens: PositiveInt = Field(
+        default=1_000_000, validation_alias="DRYDOCK_RUN_MAX_TOKENS"
+    )
 
     def __init__(self, **values: Any) -> None:
         # Let Python callers write `Settings(llm_provider="openai")`. This is done here, not with
