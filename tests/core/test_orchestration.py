@@ -183,3 +183,15 @@ async def test_an_unpriced_model_is_still_bounded_by_tokens() -> None:
     assert (first.stop_reason, first.cost_usd) == ("final", 0.0)
     assert second.stop_reason == "budget" and "tokens" in second.summary
     assert len(client.requests) == 1
+
+
+async def test_children_running_side_by_side_share_the_token_limit() -> None:
+    client = FakeLLMClient([FakeLLMClient.reply("ok")])
+    spawner = MeteredSpawner(client, max_tokens=10)
+
+    first, second = await asyncio.gather(
+        *(spawner.spawn(SPEC, "go", tools=ToolRegistry(), output_type=Answer) for _ in range(2))
+    )
+
+    assert (first.stop_reason, second.stop_reason) == ("final", "budget")
+    assert spawner.reserved == []
