@@ -33,6 +33,8 @@ from drydock.llm.client import LLMClient, LLMError, LLMResponse, ToolDefinition
 from drydock.llm.pricing import CostLedger
 
 SUBMIT_TOOL = "submit_result"
+MIN_EXTRA_TOKENS = 1000  # below this, a second try isn't worth a request
+RETRY_OUTPUT_TOKENS = 16_000  # for the second try at a reply that was cut off
 MAX_LLM_RETRIES = 2
 RETRY_DELAY_S = 2.0
 
@@ -107,6 +109,8 @@ class _Run[T: FrozenModel]:
         ]
         self.ledger = ledger
         self.turns = 0
+        self.output_limit = agent.spec.max_output_tokens
+        self.enlarged = False  # a cut-off reply raises the limit only once
 
     def _definitions(self) -> list[ToolDefinition]:
         definitions = self.agent._tools.definitions()
@@ -133,6 +137,12 @@ class _Run[T: FrozenModel]:
             try:
                 response = await self._ask(definitions)
             except LLMError as error:
+                # Some servers refuse a reply limit that doesn't fit the model's context next to
+                # the prompt. Meet halfway until it fits, or is no longer worth it.
+                room = self.output_limit - self.spec.max_output_tokens
+                if self.enlarged and error.status_code == 400 and room >= MIN_EXTRA_TOKENS:
+                    self.output_limit -= room // 2
+                    continue
                 return self._stop("error", str(error))
             except Exception as error:  # e.g. a reply a client couldn't parse
                 return self._stop("error", f"model call failed: {type(error).__name__}: {error}")
@@ -153,9 +163,15 @@ class _Run[T: FrozenModel]:
             if response.stop_reason == "refusal":
                 return self._stop("error", f"the model refused: {response.message.text or ''}")
             if response.stop_reason == "max_tokens":
-                # A cut-off reply can't be trusted, and its tool calls may be incomplete.
+                # A cut-off reply can't be trusted, and its tool calls may be incomplete. A model
+                # that thinks before it answers can need far more room, so drop it and ask once
+                # more with the larger limit.
+                if not self.enlarged and self.output_limit < RETRY_OUTPUT_TOKENS:
+                    self.enlarged, self.output_limit = True, RETRY_OUTPUT_TOKENS
+                    self.messages.pop()
+                    continue
                 return self._stop(
-                    "error", f"the reply hit the {self.spec.max_output_tokens}-token output limit"
+                    "error", f"the reply hit the {self.output_limit}-token output limit"
                 )
             if response.message.tool_calls:
                 finished = await self._run_tools(response.message.tool_calls)
@@ -181,7 +197,7 @@ class _Run[T: FrozenModel]:
                     self.messages,
                     tools=definitions,
                     model_tier=self.spec.model_tier,
-                    max_tokens=self.spec.max_output_tokens,
+                    max_tokens=self.output_limit,
                 )
             except LLMError as error:
                 attempt += 1
