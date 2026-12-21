@@ -295,3 +295,13 @@ async def test_the_model_is_told_when_its_last_reply_has_come() -> None:
     assert "last reply" not in str(client.requests[0].messages)
     assert "last reply" in (client.requests[1].messages[-1].text or "")
     assert [t.name for t in client.requests[1].tools] == ["submit_result"]
+
+
+async def test_a_plain_answer_agent_is_told_too() -> None:
+    spec = AgentSpec(name="t", system_prompt="s", max_turns=2)
+    agent, client = make(
+        [FakeLLMClient.tool_call("nothing"), FakeLLMClient.reply("done")], spec=spec
+    )
+
+    assert (await agent.run("go")).stop_reason == "final"
+    assert "last reply" in (client.requests[1].messages[-1].text or "")
