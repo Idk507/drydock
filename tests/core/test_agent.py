@@ -143,11 +143,23 @@ async def test_dollar_budget() -> None:
 
 @pytest.mark.parametrize("stop_reason", ["refusal", "max_tokens"])
 async def test_refusal_and_truncation_are_errors(stop_reason: str) -> None:
-    agent, _ = make([FakeLLMClient.reply("partial", stop_reason=stop_reason)])  # type: ignore[arg-type]
+    cut = FakeLLMClient.reply("partial", stop_reason=stop_reason)  # type: ignore[arg-type]
+    agent, _ = make([cut, cut])
 
     result = await agent.run("go")
 
     assert result.stop_reason == "error"
+
+
+async def test_a_cut_off_reply_is_dropped_and_asked_again_with_more_room() -> None:
+    cut = FakeLLMClient.reply("half an ans", stop_reason="max_tokens")
+    agent, client = make([cut, FakeLLMClient.reply("the answer")])
+
+    result = await agent.run("go")
+
+    assert result.stop_reason == "final"
+    assert [request.max_tokens for request in client.requests] == [4096, 16_000]
+    assert all("half an ans" not in (m.text or "") for m in client.requests[1].messages)
 
 
 async def test_retryable_errors_are_retried() -> None:
