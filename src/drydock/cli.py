@@ -1,5 +1,5 @@
 """The `drydock` command: `ask` (a question), `fix` (an issue), `fix-ci` (red tests),
-`review` (a diff), `triage` (sort an issue), `eval` and `mcp-serve`.
+`review` (a diff), `ship` (a branch), `triage` (sort an issue), `eval` and `mcp-serve`.
 
 uv run drydock ask --repo . --i-know-this-is-unsafe "Where is the agent loop implemented?"
 """
@@ -16,6 +16,7 @@ import typer
 from pydantic import SecretStr, ValidationError
 
 from drydock.agents.fixer import HINTS
+from drydock.cli_ship import register_ship
 from drydock.cli_steward import register_steward
 from drydock.config import ConfigError, ModelTier, Settings
 from drydock.core.agent import AgentSpec, Answer
@@ -67,6 +68,7 @@ ReportOption = Annotated[
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
 register_steward(app)
+register_ship(app)
 
 
 @app.callback()
