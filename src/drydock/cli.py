@@ -16,6 +16,7 @@ import typer
 from pydantic import SecretStr, ValidationError
 
 from drydock.agents.fixer import HINTS
+from drydock.cli_steward import register_steward
 from drydock.config import ConfigError, ModelTier, Settings
 from drydock.core.agent import AgentSpec, Answer
 from drydock.core.blackboard import Blackboard
@@ -65,6 +66,7 @@ ReportOption = Annotated[
 ]
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
+register_steward(app)
 
 
 @app.callback()

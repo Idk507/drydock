@@ -1,12 +1,13 @@
 """The GitHub REST calls Drydock makes, and no others.
 
 Agents never see this client or its token: they return typed results, and code decides what to
-send. There is deliberately no way to merge, approve, close, or move an existing branch.
+send. There is deliberately no way to merge, approve or close. The one way to move an existing
+branch is `push_to_pr`: a fast-forward of a same-repository PR branch, never the default branch.
 """
 
 import base64
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Self
 from urllib.parse import quote
 
@@ -20,6 +21,13 @@ API = "https://api.github.com"
 BRANCH_PREFIX = "drydock/"
 TRUSTED_AUTHORS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 MAX_PAGES = 10
+MAX_LISTED_ITEMS = MAX_PAGES * 100  # a list this long may have been cut short
+MAX_ARCHIVE_BYTES = 100_000_000
+_ARCHIVE_HOST = "codeload.github.com"
+_NEVER_PUSHED = frozenset({"main", "master"})
+# Underscores: Enterprise Managed User logins end in `_shortcode`.
+_USER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}")
+_SHA = re.compile(r"[0-9a-f]{40}")
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _BRANCH = re.compile(r"(?!.*(\.\.|//|@\{))[A-Za-z0-9_][A-Za-z0-9._/-]*")
 BOM = "﻿"
@@ -29,6 +37,10 @@ class GitHubError(Exception):
     def __init__(self, message: str, status: int | None = None) -> None:
         super().__init__(message)
         self.status = status  # the HTTP status, if GitHub answered
+
+
+class PushCancelled(GitHubError):
+    """The caller's veto stopped a push before the branch moved."""
 
 
 class Issue(FrozenModel):
@@ -43,6 +55,8 @@ class Issue(FrozenModel):
 class Comment(FrozenModel):
     body: str
     author_association: str = "NONE"
+    user: str = ""
+    bot: bool = False
 
 
 class PullRequest(FrozenModel):
@@ -50,6 +64,18 @@ class PullRequest(FrozenModel):
     url: str
     head_sha: str = ""
     base: str = ""
+
+
+class PullState(FrozenModel):
+    """What decides whether Drydock may touch a PR's branch."""
+
+    number: int
+    open: bool
+    head_ref: str
+    head_sha: str
+    head_repo: str  # empty if the fork was deleted
+    base_ref: str
+    default_branch: str
 
 
 class PullFacts(FrozenModel):
@@ -98,6 +124,7 @@ class GitHub:
             raise GitHubError(f"expected owner/name, not {repo!r}")
         self.repo = repo
         self._can_write = token is not None
+        self._transport = transport
         headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
@@ -135,9 +162,68 @@ class GitHub:
             Comment(
                 body=item.get("body") or "",
                 author_association=item.get("author_association", "NONE"),
+                user=(item.get("user") or {}).get("login") or "",
+                bot=(item.get("user") or {}).get("type") == "Bot",
             )
             for item in items
         )
+
+    async def permission(self, user: str) -> str:
+        """`admin`, `write`, `read` or `none` (GitHub reports maintain as write)."""
+        if not _USER.fullmatch(user):
+            return "none"
+        response = await self._request("GET", f"/collaborators/{user}/permission")
+        if response.status_code == 404:
+            return "none"
+        return str(self._checked(response).json().get("permission", "none"))
+
+    async def pull_state(self, number: int) -> PullState:
+        data = await self._json("GET", f"/pulls/{number}")
+        head, base = data["head"], data["base"]
+        return PullState(
+            number=data["number"],
+            open=data["state"] == "open",
+            head_ref=head["ref"],
+            head_sha=head["sha"],
+            head_repo=(head.get("repo") or {}).get("full_name") or "",
+            base_ref=base["ref"],
+            default_branch=base["repo"]["default_branch"],
+        )
+
+    async def annotations(self, check_run_id: int) -> tuple[str, ...]:
+        """A failed check's messages, as `path:line message`. Untrusted text."""
+        items = await self._pages(f"/check-runs/{check_run_id}/annotations", {})
+        return tuple(
+            f"{i.get('path', '')}:{i.get('start_line', 0)} {i.get('message', '')}" for i in items
+        )
+
+    async def archive(self, sha: str) -> bytes:
+        """The repository at `sha` as a gzipped tar."""
+        if not _SHA.fullmatch(sha):
+            raise GitHubError("not a commit id")
+        response = await self._request("GET", f"/tarball/{sha}")
+        if response.status_code != 302:
+            self._checked(response)
+            raise GitHubError("GitHub did not say where the archive is")
+        url = httpx.URL(response.headers.get("location", ""))
+        if url.scheme != "https" or url.host != _ARCHIVE_HOST:
+            raise GitHubError("refused: the archive is not on GitHub")
+        data = bytearray()
+        # A separate client, so the token is not sent to the download host.
+        try:
+            async with (
+                httpx.AsyncClient(transport=self._transport, timeout=60) as plain,
+                plain.stream("GET", url) as download,
+            ):
+                if not download.is_success:
+                    raise GitHubError(f"could not download the code: {download.status_code}")
+                async for chunk in download.aiter_bytes():
+                    data += chunk
+                    if len(data) > MAX_ARCHIVE_BYTES:
+                        raise GitHubError("the repository is too large to download")
+        except httpx.HTTPError as error:
+            raise GitHubError(f"could not download the code: {type(error).__name__}") from None
+        return bytes(data)
 
     async def labels(self) -> tuple[str, ...]:
         return tuple(item["name"] for item in await self._pages("/labels", {}))
@@ -227,6 +313,55 @@ class GitHub:
             },
         )
 
+    async def comment(self, number: int, body: str) -> None:
+        self._need_token()
+        await self._json("POST", f"/issues/{number}/comments", json={"body": body})
+
+    async def push_to_pr(
+        self,
+        number: int,
+        *,
+        expected_head: str,
+        message: str,
+        files: Sequence[FileUpdate],
+        veto: Callable[[], Awaitable[str]] | None = None,
+    ) -> str:
+        """Add one commit of `files` to the PR's branch and return its id.
+
+        Every condition is checked here, at the write itself: an open PR from this repository,
+        not on the default, base, `main`, `master` or a protected branch, whose head is still
+        `expected_head`. The ref update is not forced, so GitHub refuses anything but a
+        fast-forward. `veto` is asked last, just before the branch moves: a reason from it
+        cancels the push with `PushCancelled`.
+        """
+        self._need_token()
+        pull = await self.pull_state(number)
+        branch = pull.head_ref
+        if not pull.open:
+            raise GitHubError(f"#{number} is not open")
+        if pull.head_repo.casefold() != self.repo.casefold():
+            raise GitHubError(f"#{number} comes from a fork; Drydock does not push to forks")
+        if branch in _NEVER_PUSHED | {pull.default_branch, pull.base_ref}:
+            raise GitHubError(f"Drydock never pushes to {branch!r}")
+        if not _BRANCH.fullmatch(branch) or branch.endswith(("/", ".", ".lock")):
+            raise GitHubError(f"not a plain branch name: {branch!r}")
+        info = await self._json("GET", f"/branches/{quote(branch, safe='')}")
+        if info.get("protected", True):
+            raise GitHubError(f"{branch!r} is protected")
+        ref = await self._json("GET", f"/git/ref/heads/{quote(branch)}")
+        if ref["object"]["sha"] != expected_head:
+            raise GitHubError(f"{branch!r} moved while the fix was being made")
+        commit = await self._commit(expected_head, message, files, branch)
+        if not (await self.pull_state(number)).open:  # closed while the commit was being built
+            raise PushCancelled(f"#{number} is not open")
+        # Asked last: nothing is awaited between this answer and the ref update.
+        if veto is not None and (why := await veto()):
+            raise PushCancelled(why)
+        await self._json(
+            "PATCH", f"/git/refs/heads/{quote(branch)}", json={"sha": commit, "force": False}
+        )
+        return commit
+
     async def open_draft_pr(
         self,
         *,
@@ -248,12 +383,32 @@ class GitHub:
             raise GitHubError(f"branch must be a plain name under {BRANCH_PREFIX}: {branch!r}")
         if not _BRANCH.fullmatch(base):
             raise GitHubError(f"not a branch name: {base!r}")
+        head = (await self._json("GET", f"/git/ref/heads/{base}"))["object"]["sha"]
+        commit = await self._commit(head, message, files, base)
+        # Creating a ref fails if the branch exists: nothing is ever overwritten.
+        await self._json("POST", "/git/refs", json={"ref": f"refs/heads/{branch}", "sha": commit})
+        response = await self._request(
+            "POST",
+            "/pulls",
+            json={"title": title, "head": branch, "base": base, "body": body, "draft": True},
+        )
+        # Only a clear refusal: after a lost reply or a server error the request may exist,
+        # and deleting its branch would close it.
+        if 400 <= response.status_code < 500:
+            await self._send("DELETE", f"/git/refs/heads/{quote(branch)}")
+        data = self._checked(response).json()
+        return PullRequest(number=data["number"], url=data["html_url"], base=base)
+
+    # --- plumbing ---
+
+    async def _commit(
+        self, head: str, message: str, files: Sequence[FileUpdate], where: str
+    ) -> str:
+        """A commit of `files` on top of `head`, not yet on any branch."""
         if not files:
             raise GitHubError("there is nothing to commit")
         for update in files:
             _check_path(update.path)
-
-        head = (await self._json("GET", f"/git/ref/heads/{base}"))["object"]["sha"]
         tree = (await self._json("GET", f"/git/commits/{head}"))["tree"]["sha"]
         trees: dict[str, list[dict[str, Any]]] = {}
         entries: list[dict[str, str]] = []
@@ -261,7 +416,7 @@ class GitHub:
             current = await self._file(update.path, head)
             if _normal(current) != _normal(update.before):
                 raise GitHubError(
-                    f"{update.path} on {base} differs from the code the change was made on; "
+                    f"{update.path} on {where} differs from the code the change was made on; "
                     "update your checkout and run again"
                 )
             content = _with_endings(current, update.after)
@@ -280,23 +435,7 @@ class GitHub:
             "/git/commits",
             json={"message": message, "tree": new_tree["sha"], "parents": [head]},
         )
-        # Creating a ref fails if the branch exists: nothing is ever overwritten.
-        await self._json(
-            "POST", "/git/refs", json={"ref": f"refs/heads/{branch}", "sha": commit["sha"]}
-        )
-        response = await self._request(
-            "POST",
-            "/pulls",
-            json={"title": title, "head": branch, "base": base, "body": body, "draft": True},
-        )
-        # Only a clear refusal: after a lost reply or a server error the request may exist,
-        # and deleting its branch would close it.
-        if 400 <= response.status_code < 500:
-            await self._send("DELETE", f"/git/refs/heads/{quote(branch)}")
-        data = self._checked(response).json()
-        return PullRequest(number=data["number"], url=data["html_url"], base=base)
-
-    # --- plumbing ---
+        return str(commit["sha"])
 
     async def _mode(self, tree: str, path: str, seen: dict[str, list[dict[str, Any]]]) -> str:
         """The file's mode, so an executable stays one. Read folder by folder: the one-call

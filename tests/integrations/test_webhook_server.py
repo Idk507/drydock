@@ -1,0 +1,212 @@
+"""The webhook endpoint, called in process. No network, no server."""
+
+import asyncio
+import hashlib
+import hmac
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from structlog.testing import capture_logs
+from typer.testing import CliRunner
+
+from drydock import cli_steward
+from drydock.agents.steward import CiFailed
+from drydock.cli import app as cli
+from drydock.config import Settings
+from drydock.integrations.webhook_server import create_app, signature_matches
+from drydock.pipelines.steward_pr import StewardState
+
+SECRET = "test-secret-not-real"
+
+
+def sign(body: bytes, secret: str = SECRET) -> str:
+    return "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+
+
+class Server:
+    def __init__(self, tmp_path: Path) -> None:
+        self.jobs: list[CiFailed] = []
+        self.state = StewardState(tmp_path / "state.json")
+        self.app = create_app(
+            secret=SECRET,
+            repo="o/r",
+            state=self.state,
+            permission=self.permission,
+            run_job=self.job,
+        )
+
+    async def permission(self, user: str) -> str:
+        return "write" if user == "amy" else "read"
+
+    async def job(self, event: CiFailed) -> None:
+        self.jobs.append(event)
+
+    async def send(
+        self,
+        event: str,
+        payload: dict[str, Any],
+        *,
+        delivery: str = "d1",
+        signature: str | None = None,
+    ) -> httpx.Response:
+        body = json.dumps(payload).encode()
+        transport = httpx.ASGITransport(app=self.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post(
+                "/webhook",
+                content=body,
+                headers={
+                    "X-GitHub-Event": event,
+                    "X-GitHub-Delivery": delivery,
+                    "X-Hub-Signature-256": sign(body) if signature is None else signature,
+                },
+            )
+        await asyncio.gather(*self.app.state.jobs)
+        return response
+
+
+CHECK = {
+    "repository": {"full_name": "o/r"},
+    "action": "completed",
+    "check_run": {
+        "id": 1,
+        "conclusion": "failure",
+        "head_sha": "a" * 40,
+        "pull_requests": [{"number": 4}],
+    },
+}
+
+
+def stop(user: str) -> dict[str, Any]:
+    return {
+        "repository": {"full_name": "o/r"},
+        "action": "created",
+        "issue": {"number": 4, "pull_request": {}},
+        "comment": {"body": "@drydock stop", "user": {"login": user, "type": "User"}},
+    }
+
+
+def test_signatures() -> None:
+    assert signature_matches(SECRET, b"x", sign(b"x"))
+    assert not signature_matches(SECRET, b"y", sign(b"x"))
+    assert not signature_matches(SECRET, b"x", sign(b"x", "other"))
+    assert not signature_matches(SECRET, b"x", "sha256=é")
+    assert not signature_matches("", b"x", sign(b"x", ""))
+
+
+def test_no_secret_no_server(tmp_path: Path) -> None:
+    server = Server(tmp_path)
+    with pytest.raises(ValueError):
+        create_app(
+            secret="",
+            repo="o/r",
+            state=server.state,
+            permission=server.permission,
+            run_job=server.job,
+        )
+
+
+@pytest.mark.parametrize("signature", ["", "sha256=00", sign(b"other")])
+async def test_an_unsigned_delivery_does_nothing(tmp_path: Path, signature: str) -> None:
+    server = Server(tmp_path)
+
+    response = await server.send("check_run", CHECK, signature=signature)
+
+    assert response.status_code == 401 and server.jobs == []
+    assert not server.state.path.exists()
+
+
+async def test_a_failed_check_is_queued_once(tmp_path: Path) -> None:
+    server = Server(tmp_path)
+
+    first = await server.send("check_run", CHECK)
+    again = await server.send("check_run", CHECK)
+
+    assert first.status_code == 202 and again.json() == {"result": ["duplicate"]}
+    assert [j.number for j in server.jobs] == [4]
+
+
+async def test_only_a_writer_can_stop(tmp_path: Path) -> None:
+    server = Server(tmp_path)
+
+    await server.send("issue_comment", stop("mallory"))
+    assert not server.state.stopped("o/r#4")
+    await server.send("issue_comment", stop("amy"), delivery="d2")
+    assert server.state.stopped("o/r#4")
+
+
+async def test_many_failed_checks_on_one_commit_queue_one_job(tmp_path: Path) -> None:
+    server = Server(tmp_path)
+    release = asyncio.Event()
+    started: list[int] = []
+
+    async def slow(event: CiFailed) -> None:
+        started.append(event.number)
+        await release.wait()
+
+    app = create_app(
+        secret=SECRET, repo="o/r", state=server.state, permission=server.permission, run_job=slow
+    )
+    other = CHECK | {"check_run": CHECK["check_run"] | {"pull_requests": [{"number": 5}]}}
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+
+        async def send(payload: dict[str, Any], delivery: str) -> int:
+            body = json.dumps(payload).encode()
+            headers = {
+                "X-GitHub-Event": "check_run",
+                "X-GitHub-Delivery": delivery,
+                "X-Hub-Signature-256": sign(body),
+            }
+            return (await client.post("/webhook", content=body, headers=headers)).status_code
+
+        matrix = [await send(CHECK, f"m{i}") for i in range(30)]
+        another_pull = await send(other, "other")
+        release.set()
+        await asyncio.gather(*app.state.jobs)
+        rerun = await send(CHECK, "later")
+        await asyncio.gather(*app.state.jobs)
+
+    assert matrix == [202, *[200] * 29] and another_pull == 202 and rerun == 202
+    assert started == [4, 5, 4]  # once a job has ended, the pipeline decides about a rerun
+
+
+async def test_a_failed_job_does_not_log_secrets(tmp_path: Path) -> None:
+    server = Server(tmp_path)
+
+    async def fail(event: CiFailed) -> None:
+        raise RuntimeError("401 for key plain-api-key-value")
+
+    server.app = create_app(
+        secret=SECRET,
+        repo="o/r",
+        state=server.state,
+        permission=server.permission,
+        run_job=fail,
+        secrets=("plain-api-key-value",),
+    )
+    with capture_logs() as logs:
+        await server.send("check_run", CHECK)
+
+    (entry,) = logs
+    assert entry["event"] == "job_failed" and "plain-api-key-value" not in str(entry)
+
+
+def test_serve_refuses_to_start_without_a_webhook_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = Settings(
+        llm_provider="anthropic",
+        anthropic_api_key="test-not-real",
+        github_webhook_secret=None,
+        runs_dir=tmp_path,
+        _env_file=None,
+    )
+    monkeypatch.setattr(cli_steward, "Settings", lambda: settings)
+
+    result = CliRunner().invoke(cli, ["steward-serve", "--github", "o/r"])
+
+    assert result.exit_code == 2 and "GITHUB_WEBHOOK_SECRET" in result.output

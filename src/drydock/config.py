@@ -185,6 +185,7 @@ class Settings(BaseSettings):
     nvidia_api_key: SecretStr | None = None
     tavily_api_key: SecretStr | None = None
     github_token: SecretStr | None = None
+    github_webhook_secret: SecretStr | None = None
 
     # Drydock's own options use a DRYDOCK_ prefix, so a generic LOG_LEVEL can't leak in.
     llm_provider: LLMProvider = Field(default="anthropic", validation_alias="DRYDOCK_LLM_PROVIDER")
