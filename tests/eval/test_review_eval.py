@@ -4,8 +4,9 @@ from pathlib import Path
 import pytest
 
 from drydock.core.diff import parse_diff
-from drydock.core.subagent import MeteredSpawner
-from drydock.eval import run
+from drydock.core.hooks import Hooks
+from drydock.core.subagent import MeteredSpawner, Spawner
+from drydock.eval import review_run, run
 from drydock.eval.review_cases import REVIEW_CASES, ReviewCase
 from drydock.eval.review_run import ReviewResult, review_summary, score
 from drydock.eval.seeded_bugs import CASES
@@ -93,3 +94,28 @@ def test_the_summary_says_why_a_review_is_incomplete() -> None:
     )
 
     assert "tests review stopped (max_turns)" in review_summary([result])
+
+
+async def test_an_eval_keeps_the_callers_hooks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen: list[object] = []
+
+    class Box:
+        async def close(self) -> None:
+            pass
+
+    async def create(repo: Path) -> Box:
+        return Box()
+
+    async def review(diff: str, sandbox: object, spawner: Spawner) -> None:
+        seen.append(spawner.hooks)
+        raise OSError("enough")
+
+    monkeypatch.setattr(review_run, "review_pr", review)
+    hooks = Hooks()
+    spawner = Spawner(FakeLLMClient([]), hooks=hooks)
+
+    await review_run.evaluate_reviews(REVIEW_CASES[:1], create, spawner, tmp_path)  # type: ignore[arg-type]
+
+    assert seen == [hooks]
