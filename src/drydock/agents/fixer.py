@@ -4,7 +4,7 @@ A fixer's answer is what it wrote with `fs.write`. Changes made any other way ar
 and tests and test configuration are off limits, so a fix can't pass by weakening the tests.
 """
 
-from collections.abc import MutableMapping
+from collections.abc import Callable, MutableMapping
 
 from pydantic import Field
 
@@ -62,7 +62,13 @@ def is_protected(path: str) -> bool:
     )
 
 
-def write_file_tool(sandbox: ExecSandbox, changes: MutableMapping[str, str]) -> Tool:
+def write_file_tool(
+    sandbox: ExecSandbox,
+    changes: MutableMapping[str, str],
+    also_protected: Callable[[str], bool] = lambda path: False,
+) -> Tool:
+    """`also_protected` can only add to what is off limits, never take away."""
+
     @tool(
         "fs.write",
         "Replace a source file with new content. Only changes made with this tool count.",
@@ -70,7 +76,7 @@ def write_file_tool(sandbox: ExecSandbox, changes: MutableMapping[str, str]) -> 
     async def write_file(args: WriteFileArgs) -> str:
         if "/".join(relative_parts(args.path)) != args.path:
             raise ValueError("give a plain relative path, e.g. src/package/module.py")
-        if is_protected(args.path):
+        if is_protected(args.path) or also_protected(args.path):
             raise ValueError("tests and test configuration can't be changed; fix the source")
         await sandbox.write_text(args.path, args.content)
         changes[args.path] = args.content
@@ -79,17 +85,18 @@ def write_file_tool(sandbox: ExecSandbox, changes: MutableMapping[str, str]) -> 
     return write_file
 
 
-def fixer_spec(hint: str) -> AgentSpec:
+def fixer_spec(hint: str, approach: str | None = None, skills: tuple[str, ...] = ()) -> AgentSpec:
+    """A built-in hint, or a plugin's `approach`. Rules and budgets are the same for both."""
     return AgentSpec(
         name=f"fixer-{hint}",
         model_tier="strong",
         max_turns=30,
         max_output_tokens=16_000,
         max_usd=0.60,
-        skills=("minimal-diff", "read-stack-trace"),
+        skills=tuple(dict.fromkeys(("minimal-diff", "read-stack-trace", *skills))),
         system_prompt=f"""You fix one bug. A test that fails because of it is already in place.
 
-Your approach: {HINTS[hint]}
+Your approach: {HINTS[hint] if approach is None else approach}
 
 Read the code, change source files with fs.write (only those changes are kept), and run tests
 with tests.run until the reproduction test passes and nothing else breaks. Don't special-case

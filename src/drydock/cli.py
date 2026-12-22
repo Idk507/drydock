@@ -15,11 +15,13 @@ from typing import Annotated, Any, Never
 import typer
 from pydantic import SecretStr, ValidationError
 
+from drydock.agents.fixer import HINTS
 from drydock.config import ConfigError, ModelTier, Settings
 from drydock.core.agent import AgentSpec, Answer
 from drydock.core.blackboard import Blackboard
 from drydock.core.hooks import default_hooks
 from drydock.core.messages import AgentResult
+from drydock.core.plugins import NO_PLUGINS, Plugins, load_plugins
 from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.core.trace import Tracer, new_run_id, redact
@@ -147,6 +149,10 @@ def fix(
         str | None,
         typer.Option(help="Run id of a run stopped after reproducing: only do the fixing"),
     ] = None,
+    plugin: Annotated[
+        list[Path] | None,
+        typer.Option(help="A plugin folder you trust, outside --repo (repeatable)"),
+    ] = None,
 ) -> None:
     """Reproduce a bug with a failing test and propose a verified fix, inside a sandbox.
     Your repository is not changed: the fix is saved as a diff."""
@@ -165,6 +171,10 @@ def fix(
             _fail("the issue file is empty")
     if not repo.is_dir():
         _fail(f"not a directory: {repo}")
+    try:
+        plugins = load_plugins(plugin or (), repo=repo, reserved_hints=HINTS)
+    except ValueError as error:
+        _fail(str(error))
     try:
         settings = Settings()
         client = create_client(settings)
@@ -202,6 +212,7 @@ def fix(
                     board,
                     exclude=[settings.runs_dir],
                     web=search,
+                    plugins=plugins,
                 ),
                 settings.run_max_minutes,
             )
@@ -290,10 +301,11 @@ async def _fix(
     *,
     exclude: list[Path],
     web: TavilyClient | None = None,
+    plugins: Plugins = NO_PLUGINS,
 ) -> FixReport:
     sandbox = await DockerSandbox.create(repo, policy, exclude=exclude)
     try:
-        return await fix_issue(issue, sandbox, spawner, board, web=web)
+        return await fix_issue(issue, sandbox, spawner, board, web=web, plugins=plugins)
     finally:
         await sandbox.close()
 
