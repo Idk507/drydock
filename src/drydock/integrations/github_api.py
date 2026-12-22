@@ -354,6 +354,8 @@ class GitHub:
         commit = await self._commit(expected_head, message, files, branch)
         if veto is not None and (why := await veto()):
             raise PushCancelled(why)
+        if not (await self.pull_state(number)).open:  # closed while the commit was being built
+            raise PushCancelled(f"#{number} is not open")
         await self._json(
             "PATCH", f"/git/refs/heads/{quote(branch)}", json={"sha": commit, "force": False}
         )
