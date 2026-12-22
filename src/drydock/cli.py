@@ -655,7 +655,7 @@ def eval_review_command(
     image: Annotated[str, typer.Option(help="Sandbox image")] = "drydock-sandbox",
     report: ReportOption = None,
 ) -> None:
-    """Run `review` on ten small labelled changes: how many planted defects it catches and how
+    """Run `review` on a set of small labelled changes: how many planted defects it catches and how
     many false alarms it raises. This calls your model many times: start with one --case."""
     _tolerant_output()
     names = {c.name for c in REVIEW_CASES}
