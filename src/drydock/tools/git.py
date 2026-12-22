@@ -146,7 +146,9 @@ def git_tools(sandbox: ExecSandbox) -> list[Tool]:
         )  # fmt: skip
         if header.exit_code != 0 or header.timed_out:
             return format_result(header)
-        changes = await patch(["show"], [revision], _paths(args.paths))
+        changes = await patch(
+            ["show", "--diff-merges=first-parent"], [revision], _paths(args.paths)
+        )
         return f"{header.stdout.rstrip()}\n\n{changes}"
 
     return [status, diff, log, show]
