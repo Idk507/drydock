@@ -118,6 +118,7 @@ class _Run[T: FrozenModel]:
         self.turns = 0
         self.output_limit = agent.spec.max_output_tokens
         self.enlarged = False  # a cut-off reply raises the limit only once
+        self.lost_call = False  # a call failed: it may be billed, with no usage to show
         self.wrapping_up = False  # a typed agent may now only submit
         self.seen: dict[tuple[str, str], str] = {}  # call -> the result it last gave
 
@@ -166,8 +167,10 @@ class _Run[T: FrozenModel]:
                 if self.enlarged and error.status_code == 400 and room >= MIN_EXTRA_TOKENS:
                     self.output_limit -= room // 2
                     continue
+                self.lost_call = True
                 return self._stop("error", str(error))
             except Exception as error:  # e.g. a reply a client couldn't parse
+                self.lost_call = True
                 return self._stop("error", f"model call failed: {type(error).__name__}: {error}")
             self.turns += 1
             self.ledger.record_response(response)
@@ -311,7 +314,7 @@ class _Run[T: FrozenModel]:
             summary=summary,
             usage=self.ledger.usage,
             cost_usd=self.ledger.total_usd,
-            unpriced=bool(self.ledger.unpriced_models),
+            unpriced=bool(self.ledger.unpriced_models) or self.lost_call,
             turns=self.turns,
         )
 
