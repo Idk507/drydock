@@ -91,7 +91,8 @@ def _check_run(payload: Mapping[str, Any]) -> tuple[Action, ...]:
     found = tuple(
         CiFailed(
             number=pull["number"],
-            head_sha=run["head_sha"],
+            # An Actions check on `pull_request` carries the merge commit, not the branch head.
+            head_sha=(pull.get("head") or {}).get("sha") or run["head_sha"],
             check_run_id=run["id"],
             log=log[-MAX_LOG:],
         )

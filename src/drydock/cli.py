@@ -1,5 +1,5 @@
 """The `drydock` command: `ask` (a question), `fix` (an issue), `fix-ci` (red tests),
-`review` (a diff), `triage` (sort an issue) and `eval`.
+`review` (a diff), `triage` (sort an issue), `eval` and `mcp-serve`.
 
 uv run drydock ask --repo . --i-know-this-is-unsafe "Where is the agent loop implemented?"
 """
@@ -691,6 +691,27 @@ async def _eval_review(
         max_tokens=settings.run_max_tokens,
         max_usd=settings.run_max_usd,
     )
+
+
+@app.command(name="mcp-serve")
+def mcp_serve(
+    root: Annotated[
+        list[Path] | None,
+        typer.Option("--root", help="Folder whose repos may be fixed (repeatable; default: here)"),
+    ] = None,
+    image: Annotated[str, typer.Option(help="Sandbox image")] = "drydock-sandbox",
+) -> None:
+    """Serve `fix_issue` to an MCP host (such as Claude Code) over stdio."""
+    from drydock.integrations.mcp_server import serve  # only this command needs the server
+
+    here = Path.cwd()
+    # A host may start us anywhere; a whole home folder or drive must be asked for by name.
+    if not root and (here == Path(here.anchor) or Path.home().is_relative_to(here)):
+        _fail("say which folder with --root: the current one is too broad")
+    missing = [str(r) for r in root or [] if not r.is_dir()]
+    if missing:
+        _fail(f"not a directory: {', '.join(missing)}")
+    serve(root or [here], image=image)
 
 
 # --- approvals ---

@@ -296,7 +296,7 @@ requires-dist = [
     { name = "anthropic" },
     { name = "fastapi", marker = "extra == 'steward'", specifier = ">=0.168.4" },
     { name = "httpx" },
-    { name = "mcp" },
+    { name = "mcp", specifier = ">=2.3" },
     { name = "openai" },
     { name = "pydantic", specifier = ">=2" },
     { name = "pydantic-settings" },

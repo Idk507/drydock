@@ -129,3 +129,11 @@ def test_the_comment_says_how_to_undo_and_cannot_ping_anyone() -> None:
     assert text.startswith(MARKER) and f"git revert {'c' * 40}" in text
     assert "@admin" not in text and "<img" not in text
     assert not is_stop_command(text)  # its own instructions must not stop it
+
+
+def test_a_failed_check_names_the_branch_head_not_the_merge_commit() -> None:
+    pull = {"number": 4, "head": {"sha": "b" * 40}}
+
+    (action,) = actions("check_run", check(pull_requests=[pull]), "o/r")
+
+    assert isinstance(action, CiFailed) and action.head_sha == "b" * 40

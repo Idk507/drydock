@@ -9,7 +9,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "anthropic",
     "httpx",
-    "mcp",
+    "mcp>=2.3",
     "openai",
     "pydantic>=2",
     "pydantic-settings",
