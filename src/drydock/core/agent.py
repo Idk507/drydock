@@ -62,6 +62,7 @@ class AgentSpec(FrozenModel):
     max_usd: NonNegativeFloat = 0.5
     # A second budget, because models without a price cost "0.0".
     max_total_tokens: PositiveInt = 300_000
+    skills: tuple[str, ...] = ()  # guides it may load; the Spawner offers them
 
 
 class Agent[T: FrozenModel]:
