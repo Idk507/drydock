@@ -58,6 +58,7 @@ async def evaluate_reviews(
     metered = MeteredSpawner(
         spawner.client,
         spawner.tracer,
+        hooks=spawner.hooks,
         max_usd=max_usd,
         max_seconds=max_seconds,
         max_tokens=max_tokens,

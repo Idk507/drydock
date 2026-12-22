@@ -16,8 +16,9 @@ import typer
 from pydantic import SecretStr, ValidationError
 
 from drydock.config import ConfigError, ModelTier, Settings
-from drydock.core.agent import Agent, AgentSpec, Answer
+from drydock.core.agent import AgentSpec, Answer
 from drydock.core.blackboard import Blackboard
+from drydock.core.hooks import default_hooks
 from drydock.core.messages import AgentResult
 from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.tools import ToolRegistry
@@ -101,21 +102,17 @@ def ask(
         tracer = Tracer.for_run(settings.runs_dir, new_run_id(), secrets=secrets)
     except OSError as error:
         _fail(f"can't write runs to {settings.runs_dir}: {error}")
-    agent = Agent(
-        AgentSpec(
-            name="ask",
-            system_prompt=ASK_PROMPT,
-            model_tier=_as_tier(tier),
-            max_turns=max_turns,
-            max_usd=max_usd,
-        ),
-        client,
-        ToolRegistry([*fs_tools(sandbox), *search_tools(sandbox)]),
-        Answer,
-        tracer=tracer,
+    spec = AgentSpec(
+        name="ask",
+        system_prompt=ASK_PROMPT,
+        model_tier=_as_tier(tier),
+        max_turns=max_turns,
+        max_usd=max_usd,
     )
+    spawner = Spawner(client, tracer, hooks=default_hooks(tracer))
+    tools = ToolRegistry([*fs_tools(sandbox), *search_tools(sandbox)])
     try:
-        result = asyncio.run(agent.run(question))
+        result = asyncio.run(spawner.spawn(spec, question, tools=tools, output_type=Answer))
     except (LLMError, OSError) as error:
         _fail(redact(str(error), secrets))
     _report(result, tracer, secrets)
@@ -512,6 +509,7 @@ def _metered(client: LLMClient, tracer: Tracer, settings: Settings) -> MeteredSp
         max_usd=settings.run_max_usd,
         max_seconds=settings.run_max_minutes * 60,
         max_tokens=settings.run_max_tokens,
+        hooks=default_hooks(tracer),
     )
 
 

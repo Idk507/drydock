@@ -62,7 +62,7 @@ def test_answers_with_tools_and_writes_a_trace(
     grep_result = client.requests[1].messages[-1].tool_result
     assert grep_result is not None and "app.py:1: def answer():" in grep_result.content
     (trace,) = (tmp_path / "runs").glob("*/trace.jsonl")
-    assert [e["kind"] for e in read_trace(trace)][-1] == "agent_end"
+    assert [e["kind"] for e in read_trace(trace)][-2:] == ["agent_end", "cost"]
 
 
 def test_refuses_without_the_unsafe_flag(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
