@@ -17,7 +17,15 @@ from drydock.agents.steward import (
 from drydock.pipelines.verify import Attempt, FileChange
 
 
-@pytest.mark.parametrize("body", ["@drydock stop", "please\n@Drydock  STOP!\nthanks"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        "@drydock stop",
+        "please\n@Drydock  STOP!\nthanks",
+        "```pytest -q``` fails\n@drydock stop",  # inline code, not an opening fence
+        "~~~\n```\n~~~\n@drydock stop",
+    ],
+)
 def test_a_stop_on_its_own_line(body: str) -> None:
     assert is_stop_command(body)
 
@@ -31,6 +39,9 @@ def test_a_stop_on_its_own_line(body: str) -> None:
         "<!--\n@drydock stop\n-->",
         "comment `@drydock stop` to stop",
         "@drydock stopwatch",
+        "~~~\n```\n@drydock stop\n~~~",
+        "````\n```\n@drydock stop\n````",
+        "```\n``` not a closing fence\n@drydock stop\n```",
         "@drydock stop using tabs",
         "",
     ],

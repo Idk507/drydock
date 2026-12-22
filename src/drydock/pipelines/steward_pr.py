@@ -20,7 +20,13 @@ from drydock.agents.steward import is_stop_command, may_command, pushed_comment
 from drydock.core.messages import FrozenModel
 from drydock.core.subagent import Spawner
 from drydock.core.trace import key_like, redact
-from drydock.integrations.github_api import FileUpdate, GitHub, GitHubError, PullState
+from drydock.integrations.github_api import (
+    MAX_LISTED_ITEMS,
+    FileUpdate,
+    GitHub,
+    GitHubError,
+    PullState,
+)
 from drydock.pipelines.fix_ci import CiReport, fix_ci
 from drydock.sandbox.base import ExecSandbox, SandboxError, relative_parts
 from drydock.sandbox.docker_provider import DockerSandbox
@@ -34,6 +40,7 @@ MAX_UNPACKED_FILES = 20_000
 # A commit id in, a sandbox holding that commit out.
 Checkout = Callable[[str], AbstractAsyncContextManager[ExecSandbox]]
 Outcome = Literal["PUSHED", "DRY_RUN", "NOT_FIXED", "SKIPPED"]
+STOPPED = "stopped with @drydock stop"
 
 
 class StewardResult(FrozenModel):
@@ -120,15 +127,22 @@ def pull_key(repo: str, number: int) -> str:
     return f"{repo.casefold()}#{number}"
 
 
-async def stop_requested(github: GitHub, number: int) -> bool:
-    """A `@drydock stop` comment from someone who may push. Read from GitHub, so a stop sent
-    while no webhook server was listening still counts."""
-    for comment in await github.comments(number):
+async def stop_reason(github: GitHub, number: int) -> str:
+    """Why the PR's comments forbid a run, or "". A `@drydock stop` from someone who may push is
+    read from GitHub, so one sent while no webhook server was listening still counts."""
+    comments = await github.comments(number)
+    writers: dict[str, bool] = {}
+    for comment in comments:
         if comment.bot or not is_stop_command(comment.body):
             continue
-        if may_command(await github.permission(comment.user)):
-            return True
-    return False
+        if comment.user not in writers:
+            writers[comment.user] = may_command(await github.permission(comment.user))
+        if writers[comment.user]:
+            return STOPPED
+    # The oldest come first, so a recent stop could be among those not read.
+    if len(comments) >= MAX_LISTED_ITEMS:
+        return "too many comments to be sure nobody said stop"
+    return ""
 
 
 def refusal(pull: PullState, repo: str) -> str:
@@ -158,21 +172,21 @@ async def steward_pr(
     key = pull_key(github.repo, number)
     mode = "push" if push else "dry"
 
-    async def stopped() -> bool:
+    async def stopped() -> str:
         if state.stopped(key):
-            return True
-        if await stop_requested(github, number):
+            return STOPPED
+        why = await stop_reason(github, number)
+        if why == STOPPED:
             state.stop(key)
-            return True
-        return False
+        return why
 
     pull = await github.pull_state(number)
     if why := refusal(pull, github.repo):
         return StewardResult(outcome="SKIPPED", reason=why)
     if head_sha and head_sha != pull.head_sha:
         return StewardResult(outcome="SKIPPED", reason="the branch has moved past that commit")
-    if await stopped():
-        return StewardResult(outcome="SKIPPED", reason="stopped with @drydock stop")
+    if why := await stopped():
+        return StewardResult(outcome="SKIPPED", reason=why)
     if why := state.claim(key, pull.head_sha, mode):
         return StewardResult(outcome="SKIPPED", reason=why)
 
@@ -193,8 +207,8 @@ async def steward_pr(
     if not push:
         return StewardResult(outcome="DRY_RUN", reason="nothing was pushed", report=report)
     # Fixing takes minutes: ask again before writing.
-    if await stopped():
-        return StewardResult(outcome="SKIPPED", reason="stopped with @drydock stop", report=report)
+    if why := await stopped():
+        return StewardResult(outcome="SKIPPED", reason=why, report=report)
 
     commit = await github.push_to_pr(
         number,

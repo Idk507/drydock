@@ -19,7 +19,8 @@ MAX_LISTED = 20
 _WRITERS = frozenset({"admin", "write"})
 # A whole line, so a quoted, indented or mid-sentence mention is not a command.
 _STOP = re.compile(r"@drydock[ \t]+stop[ \t]*[.!]?[ \t]*", re.IGNORECASE)
-_FENCE = re.compile(r"[ ]{0,3}(```|~~~)")
+# A fence and what follows it. A backtick after backticks makes it inline code instead.
+_FENCE = re.compile(r"[ ]{0,3}(`{3,}(?=[^`]*$)|~{3,})(.*)")
 
 
 class CiFailed(FrozenModel):
@@ -46,11 +47,16 @@ Action = CiFailed | StopRequested | Ignored
 
 def is_stop_command(body: str) -> bool:
     """True if a line of the visible text, outside code blocks, is `@drydock stop`."""
-    fenced = False
+    opened = ""  # the fence of the code block we are inside
     for line in without_hidden_comments(body).splitlines():
-        if _FENCE.match(line):
-            fenced = not fenced
-        elif not fenced and _STOP.fullmatch(line.rstrip()):
+        fence = _FENCE.match(line)
+        if opened:
+            # Only the same character, at least as long and with nothing after it, closes.
+            if fence and fence[1].startswith(opened) and not fence[2].strip():
+                opened = ""
+        elif fence:
+            opened = fence[1]
+        elif _STOP.fullmatch(line.rstrip()):
             return True
     return False
 

@@ -64,13 +64,14 @@ class Fake:
             self.tokens_to_download.append(request.headers.get("authorization"))
             return httpx.Response(200, content=tarball(self.files))
         path = request.url.path.removeprefix("/repos/o/r")
+        page = int(request.url.params.get("page", "1"))
         if request.method in ("POST", "PATCH"):
             body = json.loads(request.content)
             self.writes.append((request.method, path, body))
             return httpx.Response(201, json={"sha": "c" * 40})
         answers: dict[str, Any] = {
             "/pulls/4": self.pull,
-            "/issues/4/comments": self.comments,
+            "/issues/4/comments": self.comments[(page - 1) * 100 : page * 100],
             "/branches/feature/x": {"protected": self.protected},
             "/git/ref/heads/feature/x": {"object": {"sha": self.ref}},
             f"/git/commits/{HEAD}": {"tree": {"sha": "tree"}},
@@ -203,6 +204,27 @@ async def test_a_stop_from_someone_without_write_access_is_ignored(tmp_path: Pat
     fake.comments = [STOP | {"user": {"login": "mallory", "type": "User"}}]
 
     assert (await run(fake, tmp_path, push=False)).outcome == "DRY_RUN"
+
+
+async def test_a_stop_past_the_readable_comments_is_not_missed(tmp_path: Path) -> None:
+    fake = Fake()
+    chatter = {"body": "hello", "user": {"login": "mallory", "type": "User"}}
+    fake.comments = [chatter] * 1_000 + [STOP]
+
+    result = await run(fake, tmp_path, FakeLLMClient([]))
+
+    assert result.outcome == "SKIPPED" and "too many comments" in result.reason
+    assert fake.writes == [] and fake.tokens_to_download == []
+
+
+async def test_a_stop_from_an_enterprise_login_counts(tmp_path: Path) -> None:
+    fake = Fake()
+    fake.permissions["amy_corp"] = "write"
+    fake.comments = [STOP | {"user": {"login": "amy_corp", "type": "User"}}]
+
+    result = await run(fake, tmp_path, FakeLLMClient([]))
+
+    assert result.outcome == "SKIPPED" and "stop" in result.reason
 
 
 async def test_a_stop_during_the_fix_prevents_the_push(tmp_path: Path) -> None:

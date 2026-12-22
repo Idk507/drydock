@@ -42,10 +42,14 @@ def create_app(
     state: StewardState,
     permission: Callable[[str], Awaitable[str]],
     run_job: Callable[[CiFailed], Awaitable[None]],
+    secrets: tuple[str, ...] = (),
 ) -> FastAPI:
+    """`secrets` are kept out of the log, along with the webhook secret."""
     if not secret:
         raise ValueError("a webhook secret is required")
     jobs: set[asyncio.Task[None]] = set()
+    # One commit's matrix of failed checks is one job, and must not fill the queue.
+    waiting: set[tuple[int, str]] = set()
     turn = asyncio.Lock()
 
     async def work(event: CiFailed) -> None:
@@ -57,8 +61,10 @@ def create_app(
                     "job_failed",
                     pull=event.number,
                     error=type(error).__name__,
-                    detail=redact(str(error), [secret])[:500],
+                    detail=redact(str(error), [secret, *secrets])[:500],
                 )
+            finally:
+                waiting.discard((event.number, event.head_sha))
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -103,11 +109,16 @@ def create_app(
                     state.stop(pull_key(repo, action.number))
                 results.append("stopped" if allowed else "ignored: no write access")
             elif isinstance(action, CiFailed):
+                commit = (action.number, action.head_sha)
+                if commit in waiting:
+                    results.append("already queued")
+                    continue
                 if len(jobs) >= MAX_QUEUED:
                     raise HTTPException(503, "too many jobs waiting")
                 job = asyncio.create_task(work(action))
                 jobs.add(job)
                 job.add_done_callback(jobs.discard)
+                waiting.add(commit)
                 results.append("queued")
             else:
                 results.append(f"ignored: {action.reason}")

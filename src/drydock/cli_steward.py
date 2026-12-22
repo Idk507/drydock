@@ -181,6 +181,7 @@ def steward_serve(
         state=run.state,
         permission=permission,
         run_job=job,
+        secrets=run.secrets,
     )
     uvicorn.run(server, host=host, port=port)
 

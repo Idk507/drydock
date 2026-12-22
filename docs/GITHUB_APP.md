@@ -89,6 +89,10 @@ entry in `runs/steward/state.json`.
 - The sandbox has only the packages in its image; a project with other dependencies can't be judged.
 - The code comes from GitHub's archive, which leaves out `export-ignore` paths and submodules.
 - Merge conflicts and review comments are not handled.
+- A pull request with 1,000 or more comments is skipped: a recent stop might not be among those read.
+- The fixer can't edit tests, pytest configuration or `.github/`, but other files CI runs
+  (`setup.py`, `noxfile.py`, a `Makefile`) are not protected: read the diff.
+- The saved `.patch` file is not redacted, so that it still applies.
 - One server per `runs` folder: two processes writing the state file at once can lose a change.
 - A push made between Drydock's last check and its ref update is refused by GitHub (not a
   fast-forward). A branch rewound to an older commit in that same instant would be moved forward

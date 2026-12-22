@@ -21,10 +21,12 @@ API = "https://api.github.com"
 BRANCH_PREFIX = "drydock/"
 TRUSTED_AUTHORS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 MAX_PAGES = 10
+MAX_LISTED_ITEMS = MAX_PAGES * 100  # a list this long may have been cut short
 MAX_ARCHIVE_BYTES = 100_000_000
 _ARCHIVE_HOST = "codeload.github.com"
 _NEVER_PUSHED = frozenset({"main", "master"})
-_USER = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
+# Underscores: Enterprise Managed User logins end in `_shortcode`.
+_USER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}")
 _SHA = re.compile(r"[0-9a-f]{40}")
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _BRANCH = re.compile(r"(?!.*(\.\.|//|@\{))[A-Za-z0-9_][A-Za-z0-9._/-]*")
