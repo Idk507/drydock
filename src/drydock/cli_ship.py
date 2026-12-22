@@ -6,6 +6,7 @@ GitHub or to a model.
 
 import asyncio
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated, Never
 
 import typer
@@ -23,6 +24,7 @@ from drydock.llm.pricing import cost_text
 from drydock.pipelines.publish import post_review
 from drydock.pipelines.review_pr import ReviewReport, render, review_pr, scrubbed
 from drydock.pipelines.ship import ShipError, Shipped, ShipPlan, plan_ship, publish, steward_hint
+from drydock.pipelines.steward_pr import unpack_archive
 from drydock.sandbox.base import SandboxError
 from drydock.sandbox.docker_provider import DockerSandbox
 from drydock.sandbox.policy import SandboxPolicy
@@ -102,7 +104,7 @@ def ship(
     run = settings.runs_dir / run_id
     try:
         report = asyncio.run(
-            _review(settings, client, tracer, policy, repo, plan, secrets),
+            _review(settings, client, tracer, policy, checkout, plan, secrets),
         )
         text = render(report)
         (run / "review.md").write_text(text, encoding="utf-8", errors="replace")
@@ -131,7 +133,7 @@ async def _review(
     client: LLMClient,
     tracer: Tracer,
     policy: SandboxPolicy,
-    repo: Path,
+    checkout: Checkout,
     plan: ShipPlan,
     secrets: tuple[str, ...],
 ) -> ReviewReport:
@@ -143,12 +145,15 @@ async def _review(
         max_tokens=settings.run_max_tokens,
         hooks=default_hooks(tracer),
     )
-    async with asyncio.timeout(settings.run_max_minutes * 60 + GRACE_S):
-        sandbox = await DockerSandbox.create(repo, policy, exclude=[settings.runs_dir])
-        try:
-            report = await review_pr(plan.diff, sandbox, spawner, secrets=secrets)
-        finally:
-            await sandbox.close()
+    with TemporaryDirectory() as folder:
+        # The reviewers see the commit being shipped, not whatever else is in the checkout.
+        unpack_archive(checkout.archive(plan.head), Path(folder))
+        async with asyncio.timeout(settings.run_max_minutes * 60 + GRACE_S):
+            sandbox = await DockerSandbox.create(Path(folder), policy)
+            try:
+                report = await review_pr(plan.diff, sandbox, spawner, secrets=secrets)
+            finally:
+                await sandbox.close()
     typer.echo(f"cost {cost_text(report.cost_usd, spawner.unpriced)}", err=True)
     return scrubbed(report, secrets)
 

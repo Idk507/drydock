@@ -14,6 +14,7 @@ from drydock.cli import app
 from drydock.integrations.github_api import GitHub, PullRequest
 from drydock.integrations.local_git import Checkout, GitError
 from drydock.pipelines.ship import ShipError, plan_ship, publish
+from drydock.pipelines.steward_pr import unpack_archive
 
 KEY = "nvapi-" + "a1B2" * 6
 
@@ -222,3 +223,22 @@ async def test_the_api_calls_always_ask_for_a_draft() -> None:
     assert seen[0].url.path == "/repos/o/r"
     assert seen[1].url.raw_path.endswith(b"/branches/feature%2Fx")
     assert json.loads(seen[2].content)["draft"] is True
+
+
+def test_the_archive_to_review_holds_only_committed_files(tmp_path: Path) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git("init", "-q")
+    (repo / ".gitignore").write_text("debug.log\n")
+    (repo / "a.py").write_text("x = 1\n")
+    git("add", "-A")
+    git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "one")
+    (repo / "debug.log").write_text("private\n")
+
+    checkout = Checkout(repo)
+    unpack_archive(checkout.archive(checkout.commit("HEAD")), tmp_path / "out")
+
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == [".gitignore", "a.py"]

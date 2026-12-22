@@ -57,6 +57,13 @@ class Checkout:
         """Whether the checkout has changes or untracked (not ignored) files: review sees them."""
         return bool(self._git("status", "--porcelain").strip())
 
+    def archive(self, sha: str) -> bytes:
+        """The committed files of `sha` as a tar.gz under one folder: nothing from the checkout."""
+        done = self._run(("archive", "--format=tar.gz", "--prefix=repo/", sha, "--"), 120)
+        if done.returncode != 0:
+            raise GitError("git archive failed")
+        return done.stdout
+
     def diff(self, base: str, head: str) -> str:
         """What `head` changes since it left `base`, as a pull request shows it."""
         return self._git("diff", *_PLAIN, f"{base}...{head}", "--")
