@@ -54,8 +54,8 @@ class Checkout:
         return match["slug"]
 
     def dirty(self) -> bool:
-        """Whether tracked files differ from HEAD."""
-        return bool(self._git("status", "--porcelain", "--untracked-files=no").strip())
+        """Whether the checkout has changes or untracked (not ignored) files: review sees them."""
+        return bool(self._git("status", "--porcelain").strip())
 
     def diff(self, base: str, head: str) -> str:
         """What `head` changes since it left `base`, as a pull request shows it."""
