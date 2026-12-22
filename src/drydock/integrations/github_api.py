@@ -11,7 +11,7 @@ from typing import Any, Self
 from urllib.parse import quote
 
 import httpx
-from pydantic import SecretStr
+from pydantic import Field, SecretStr, ValidationError
 
 from drydock.core.messages import FrozenModel
 from drydock.sandbox.base import is_secret_path, relative_parts
@@ -26,7 +26,9 @@ BOM = "﻿"
 
 
 class GitHubError(Exception):
-    pass
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status  # the HTTP status, if GitHub answered
 
 
 class Issue(FrozenModel):
@@ -48,6 +50,28 @@ class PullRequest(FrozenModel):
     url: str
     head_sha: str = ""
     base: str = ""
+
+
+class PullFacts(FrozenModel):
+    """What an approval decision rests on."""
+
+    head_sha: str = Field(min_length=1)
+    base_sha: str = Field(min_length=1)
+    base_ref: str
+    default_branch: str
+    title: str
+    draft: bool
+    author_association: str
+    changed_files: int
+
+
+class PullFile(FrozenModel):
+    filename: str = Field(min_length=1)
+    status: str
+    additions: int
+    deletions: int
+    patch: str | None = None  # absent for binary and very large files
+    previous_filename: str | None = None
 
 
 class ReviewComment(FrozenModel):
@@ -133,7 +157,52 @@ class GitHub:
         )
         return response.text
 
+    async def pull_facts(self, number: int) -> PullFacts:
+        data = await self._json("GET", f"/pulls/{number}")
+        try:
+            return PullFacts(
+                head_sha=data["head"]["sha"],
+                base_sha=data["base"]["sha"],
+                base_ref=data["base"]["ref"],
+                default_branch=data["base"]["repo"]["default_branch"],
+                title=data["title"],
+                draft=data["draft"],
+                author_association=data["author_association"],
+                changed_files=data["changed_files"],
+            )
+        except (KeyError, TypeError, ValidationError):
+            raise GitHubError(f"GitHub's answer for PR #{number} is incomplete") from None
+
+    async def pull_files(self, number: int) -> tuple[PullFile, ...]:
+        """At most `MAX_PAGES` hundred; compare with `PullFacts.changed_files`."""
+        items = await self._pages(f"/pulls/{number}/files", {})
+        keys = PullFile.model_fields
+        try:
+            return tuple(PullFile(**{k: item[k] for k in keys if k in item}) for item in items)
+        except (TypeError, ValidationError):
+            raise GitHubError(f"GitHub's file list for PR #{number} is incomplete") from None
+
+    async def file_at(self, path: str, ref: str) -> str | None:
+        """A file's text at a commit, or None if it isn't there."""
+        return await self._file(path, ref)
+
     # --- writing ---
+
+    async def create_check_run(self, *, name: str, head_sha: str, title: str, summary: str) -> None:
+        """A finished check run that is always `neutral`: it reports, and passes or fails
+        nothing. Only GitHub App tokens may create one."""
+        self._need_token()
+        await self._json(
+            "POST",
+            "/check-runs",
+            json={
+                "name": name,
+                "head_sha": head_sha,
+                "status": "completed",
+                "conclusion": "neutral",
+                "output": {"title": title, "summary": summary},
+            },
+        )
 
     async def add_labels(self, number: int, labels: Sequence[str]) -> None:
         self._need_token()
@@ -288,7 +357,8 @@ class GitHub:
             detail = ""
         raise GitHubError(
             f"GitHub {response.status_code} on {response.request.method} "
-            f"{response.request.url.path}: {detail}"
+            f"{response.request.url.path}: {detail}",
+            status=response.status_code,
         )
 
     def _need_token(self) -> None:

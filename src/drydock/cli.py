@@ -34,6 +34,7 @@ from drydock.integrations.tavily_client import TavilyClient
 from drydock.llm.client import LLMClient, LLMError
 from drydock.llm.factory import create_client
 from drydock.llm.pricing import cost_text
+from drydock.pipelines.approvals import Decision, assess_pull, report_check
 from drydock.pipelines.fix_ci import CiReport, fix_ci
 from drydock.pipelines.fix_issue import RESUMABLE, FixReport, fix_issue
 from drydock.pipelines.publish import issue_text, open_fix_pr, post_review
@@ -688,6 +689,52 @@ async def _eval_review(
         max_tokens=settings.run_max_tokens,
         max_usd=settings.run_max_usd,
     )
+
+
+# --- approvals ---
+
+
+@app.command()
+def approvals(
+    github: Annotated[str, typer.Option(help="owner/name")],
+    pr: Annotated[int, typer.Option("--pr", help="PR number")],
+    post: Annotated[
+        bool, typer.Option("--post", help="Report it as a check run (needs a GitHub App token)")
+    ] = False,
+) -> None:
+    """Say whether a PR would need a human under `.drydock/approvals.yml` on its base branch.
+    Observe mode: it never approves or merges. Exits 0 whatever the answer."""
+    _tolerant_output()
+    try:
+        settings = Settings()
+    except ValidationError as error:
+        _fail(str(error))
+    secrets = tuple(_secret_values(settings))
+    if post and settings.github_token is None:
+        _fail("--post needs GITHUB_TOKEN")
+
+    def spawner() -> Spawner:  # only built if the policy asks for a model
+        tracer = Tracer.for_run(settings.runs_dir, new_run_id(), secrets=secrets)
+        return _metered(create_client(settings), tracer, settings)
+
+    async def run() -> tuple[Decision, str | None]:
+        async with GitHub(github, settings.github_token) as hub:
+            decision = await assess_pull(hub, pr, spawner, secrets=secrets)
+            return decision, await report_check(hub, decision, secrets) if post else None
+
+    try:
+        decision, refused = asyncio.run(_within(run(), settings.run_max_minutes))
+    except (LLMError, GitHubError, SandboxError, OSError) as error:
+        _fail(redact(str(error), secrets))
+
+    typer.echo(f"Observe mode: {decision.title}")
+    for reason in decision.reasons:
+        line = " ".join(redact(reason, secrets).split())  # one reason can't forge another
+        typer.echo(_printable(f"- {line}"))
+    if refused:
+        typer.echo(_printable(f"Warning: {refused}"), err=True)
+    elif post:
+        typer.echo("Check run created.", err=True)
 
 
 def _report(result: AgentResult[Answer], tracer: Tracer, secrets: list[str]) -> None:
