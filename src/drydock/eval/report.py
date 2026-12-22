@@ -344,9 +344,13 @@ def check_report_path(path: Path) -> None:
     """Call before spending anything: raises if the report could not be written."""
     if path.suffix.lower() not in (".html", ".htm"):
         raise ValueError("the report path must end in .html")
-    if path.is_dir():
-        raise ValueError(f"the report path is a folder: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
+    for target in (path, path.with_suffix(".json"), path.with_suffix(".csv")):
+        if target.is_dir():
+            raise ValueError(f"the report path is a folder: {target}")
+        if target.exists():
+            with target.open("ab"):  # raises if it can't be written; changes nothing
+                pass
 
 
 def save_report(run: EvalRun, path: Path, secrets: Sequence[str] = ()) -> tuple[Path, ...]:

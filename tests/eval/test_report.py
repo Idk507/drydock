@@ -131,3 +131,11 @@ def test_compare_refuses_different_kinds_and_bad_files(
     bad.write_text("{}", encoding="utf-8")
 
     assert report.main([str(bad), "-o", str(tmp_path / "c.html")]) == 2
+
+
+@pytest.mark.parametrize("suffix", [".json", ".csv"])
+def test_a_blocked_sibling_file_is_refused_before_the_run(tmp_path: Path, suffix: str) -> None:
+    (tmp_path / f"r{suffix}").mkdir()
+
+    with pytest.raises(ValueError, match="folder"):
+        report.check_report_path(tmp_path / "r.html")
