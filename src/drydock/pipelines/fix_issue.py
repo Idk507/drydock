@@ -7,6 +7,7 @@ acceptable patch at NO_VALID_FIX. The user's repository is never changed; the fi
 """
 
 from collections.abc import Callable
+from dataclasses import replace
 from uuid import uuid4
 
 from drydock.agents.explorer import STRATEGIES, Candidates, explorer_spec
@@ -18,6 +19,7 @@ from drydock.agents.triage import TRIAGE, TriageReport
 from drydock.core.blackboard import Blackboard, Stage
 from drydock.core.fanout import fan_out
 from drydock.core.messages import AgentResult, FrozenModel
+from drydock.core.plugins import NO_PLUGINS, Plugins
 from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.core.untrusted import fenced, without_hidden_comments
@@ -67,15 +69,35 @@ async def fix_issue(
     hints: tuple[str, ...] = tuple(HINTS),
     max_parallel: int = 4,
     web: TavilyClient | None = None,
+    plugins: Plugins = NO_PLUGINS,
 ) -> FixReport:
     """`sandbox` holds a copy of the repo at the base commit. Without `hints`, stop once the
     bug is reproduced. A board that already reached `RESUMABLE` goes straight to fixing."""
     if board.stage != "INTAKE" and board.stage not in RESUMABLE:
         raise ValueError(f"run is at {board.stage}; only {' or '.join(RESUMABLE)} can be resumed")
     issue = spawner.tracer.redact(issue)  # a pasted key must not reach the model
+    if plugins.loaded:
+        for plugin in plugins.loaded:
+            spawner.tracer.event(
+                "plugin_loaded",
+                plugin=plugin.manifest.name,
+                version=plugin.manifest.version,
+                path=plugin.path,
+            )
+        # A copy that shares the original's tallies, so the caller still sees what was spent.
+        spawner = replace(spawner, skills=(*spawner.skills, *plugins.skills))
+        if hints:  # no hints means "stop once reproduced", plugins or not
+            hints = tuple(dict.fromkeys((*hints, *plugins.fixers)))
     if board.stage in RESUMABLE:
         return await _resume(
-            issue, sandbox, spawner, board, hints=hints, max_parallel=max_parallel, web=web
+            issue,
+            sandbox,
+            spawner,
+            board,
+            hints=hints,
+            max_parallel=max_parallel,
+            web=web,
+            plugins=plugins,
         )
     spent = 0.0
     triage: TriageReport | None = None
@@ -145,9 +167,10 @@ async def fix_issue(
         base = await sandbox.snapshot()
         written: dict[str, str] = {}
         writer = write_test_tool(sandbox, existing, written)
+        skills = tuple(dict.fromkeys((*REPRODUCER.skills, *plugins.reproducer_skills)))
         repro = take(
             await spawner.spawn(
-                REPRODUCER,
+                REPRODUCER.model_copy(update={"skills": skills}),
                 f"{context}\n\nLocalization:\n{localization.model_dump_json()}",
                 tools=ToolRegistry([*readers, writer, *shell_tools(sandbox)]),
                 output_type=Repro,
@@ -197,6 +220,7 @@ async def fix_issue(
                 max_parallel=max_parallel,
                 spent=add,
                 web=web,
+                plugins=plugins,
             )
     except _Stop as stop:
         # FIXING can only end in a verdict; anything earlier needs more information.
@@ -240,6 +264,7 @@ async def _fix_stage(
     max_parallel: int,
     spent: Callable[[float], None],
     web: TavilyClient | None,
+    plugins: Plugins,
 ) -> tuple[tuple[Attempt, ...], Attempt | None]:
     if board.stage != "FIXING":
         board.advance("FIXING")
@@ -263,6 +288,7 @@ async def _fix_stage(
         spent=spent,
         stopped=stopped,
         extra_tools=[research_tool(web, spawner, spent)] if web else (),
+        plugins=plugins,
     )
     winner = best(list(attempts))
     # Fixers stopped by the run's limits, or all by a failing model, have not had their say.
@@ -288,6 +314,7 @@ async def _resume(
     hints: tuple[str, ...],
     max_parallel: int,
     web: TavilyClient | None,
+    plugins: Plugins,
 ) -> FixReport:
     triage = board.get("triage", TriageReport)
     localization = board.get("localization", Localization)
@@ -340,6 +367,7 @@ async def _resume(
                 max_parallel=max_parallel,
                 spent=add,
                 web=web,
+                plugins=plugins,
             )
             if winner is None:
                 reason = _no_patch(board)
