@@ -41,7 +41,6 @@ from drydock.sandbox.docker_provider import DockerSandbox
 from drydock.sandbox.policy import SandboxPolicy
 
 GRACE_S = 120.0  # past the run limit, for test runs between agents to end
-CLEANUP_S = 60.0
 PROGRESS_EVERY_S = 10.0
 MAX_ISSUE_CHARS = 100_000
 MAX_FIELD_CHARS = 60_000
@@ -205,7 +204,7 @@ async def _watched(
         if not task.done():
             task.cancel()
             with anyio.CancelScope(shield=True):
-                await asyncio.wait([task], timeout=CLEANUP_S)
+                await asyncio.wait([task])  # no limit: the run slot stays taken until it ends
 
 
 def _result(
