@@ -12,6 +12,7 @@ import argparse
 import csv
 import io
 import sys
+import tempfile
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -345,6 +346,8 @@ def check_report_path(path: Path) -> None:
     if path.suffix.lower() not in (".html", ".htm"):
         raise ValueError("the report path must end in .html")
     path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryFile(dir=path.parent):  # raises if the files can't be created
+        pass
     for target in (path, path.with_suffix(".json"), path.with_suffix(".csv")):
         if target.is_dir():
             raise ValueError(f"the report path is a folder: {target}")

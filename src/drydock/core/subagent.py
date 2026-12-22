@@ -148,8 +148,7 @@ class MeteredSpawner(Spawner):
                 + usage.cache_read_tokens
                 + usage.cache_write_tokens
             )
-        # A call that failed may still be billed, so the run's cost is then only a floor.
-        self.spent.append((result.cost_usd, result.unpriced or result.stop_reason == "error"))
+        self.spent.append((result.cost_usd, result.unpriced))
         lowered = spec.max_usd < own.max_usd or spec.max_total_tokens < own.max_total_tokens
         if result.stop_reason == "budget" and lowered:
             self.cut_short.append(spec.name)
