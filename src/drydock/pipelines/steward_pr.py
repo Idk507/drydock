@@ -253,6 +253,8 @@ def unpack_archive(data: bytes, destination: Path) -> None:
                 assert source is not None  # ordinary files always have content
                 target = destination.joinpath(*parts)
                 target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists():  # e.g. `App.py` beside `app.py` on Windows
+                    raise SandboxError(f"two entries in the archive are the same file: {name!r}")
                 target.write_bytes(source.read())
                 if member.mode & 0o111:  # tests may run tracked scripts; no effect on Windows
                     target.chmod(target.stat().st_mode | 0o111)

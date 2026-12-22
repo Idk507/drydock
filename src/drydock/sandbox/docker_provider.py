@@ -195,9 +195,11 @@ class DockerSandbox:
         exclude: Sequence[Path] = (),
     ) -> "DockerSandbox":
         archive = await pack_repo(repo, exclude)
+        # Read before a container exists, so nothing can fail or be cancelled after the copy.
+        contents = await asyncio.to_thread(_contents, archive)
         sandbox = await cls._start(policy or SandboxPolicy(), runner)
         await sandbox._unpack(archive)
-        sandbox._cache = await asyncio.to_thread(_contents, archive)
+        sandbox._cache = contents
         return sandbox
 
     @classmethod
@@ -332,7 +334,15 @@ class DockerSandbox:
     async def close(self) -> None:
         if self._closed:
             return
-        result = await self._run(["rm", "--force", self.name], None, _CONTROL_TIMEOUT_S, 4_096)
+        removal = asyncio.ensure_future(
+            self._run(["rm", "--force", self.name], None, _CONTROL_TIMEOUT_S, 4_096)
+        )
+        try:
+            result = await asyncio.shield(removal)
+        except asyncio.CancelledError:
+            # The run's time limit can expire here; `docker rm` must still finish.
+            await asyncio.wait([removal])
+            raise
         # A failed removal can be tried again; `--rm` and the lifetime are the backstop.
         self._closed = result.exit_code == 0 and not result.timed_out
 
