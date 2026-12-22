@@ -352,10 +352,11 @@ class GitHub:
         if ref["object"]["sha"] != expected_head:
             raise GitHubError(f"{branch!r} moved while the fix was being made")
         commit = await self._commit(expected_head, message, files, branch)
-        if veto is not None and (why := await veto()):
-            raise PushCancelled(why)
         if not (await self.pull_state(number)).open:  # closed while the commit was being built
             raise PushCancelled(f"#{number} is not open")
+        # Asked last: nothing is awaited between this answer and the ref update.
+        if veto is not None and (why := await veto()):
+            raise PushCancelled(why)
         await self._json(
             "PATCH", f"/git/refs/heads/{quote(branch)}", json={"sha": commit, "force": False}
         )
