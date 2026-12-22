@@ -370,3 +370,17 @@ async def test_a_repeated_call_is_pointed_out() -> None:
     )
     assert (first, third) == ("x", "y")
     assert second.startswith("x\n") and "same call" in second
+
+
+async def test_only_the_last_reply_is_forced_to_submit() -> None:
+    client = FakeLLMClient(
+        [
+            FakeLLMClient.tool_call("util.echo", value="a"),
+            FakeLLMClient.tool_call(SUBMIT_TOOL, file="a.py", line=1),
+        ]
+    )
+    spec = AgentSpec(name="a", system_prompt="s", max_turns=2)
+
+    await Agent(spec, client, ToolRegistry([echo]), Verdict).run("task")
+
+    assert [r.require_tool for r in client.requests] == [None, SUBMIT_TOOL]

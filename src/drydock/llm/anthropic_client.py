@@ -298,7 +298,9 @@ class AnthropicClient:
         tools: Sequence[ToolDefinition] = (),
         model_tier: ModelTier,
         max_tokens: int,
+        require_tool: str | None = None,
     ) -> LLMResponse:
+        # `require_tool` is not sent: the API refuses a forced tool choice with thinking on.
         request = build_request(
             messages,
             tools,

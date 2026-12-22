@@ -167,8 +167,12 @@ class LLMClient(Protocol):
         tools: Sequence[ToolDefinition] = (),
         model_tier: ModelTier,
         max_tokens: int,
+        require_tool: str | None = None,
     ) -> LLMResponse:
         """Send the conversation and return the model's next message.
+
+        `require_tool` names the one tool the reply must call, where the provider can force it.
+        It is a request, not a promise: callers still check what came back.
 
         Raises `LLMError` for any provider failure.
         """

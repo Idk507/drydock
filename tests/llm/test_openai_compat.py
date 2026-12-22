@@ -227,3 +227,14 @@ def test_rejects_an_endpoint_for_another_protocol() -> None:
 
     with pytest.raises(ValueError, match="openai endpoint"):
         OpenAICompatClient(wrong)
+
+
+def test_a_required_tool_is_forced_by_its_wire_name() -> None:
+    message = [Message(role="user", text="Hi")]
+    definition = ToolDefinition(name="fs.read", description="d", input_schema={"type": "object"})
+
+    request = build_request(
+        message, [definition], provider="nvidia", model="m", max_tokens=9, require_tool="fs.read"
+    )
+
+    assert request["tool_choice"] == {"type": "function", "function": {"name": "fs__read"}}
