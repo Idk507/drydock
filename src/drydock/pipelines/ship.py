@@ -5,6 +5,7 @@ Review and the steward loop are the existing pipelines; the command wires them u
 """
 
 import asyncio
+import re
 from collections.abc import Sequence
 
 from drydock.core.messages import FrozenModel
@@ -13,6 +14,8 @@ from drydock.integrations.github_api import GitHub, GitHubError, PullRequest, is
 from drydock.integrations.local_git import Checkout
 from drydock.sandbox.base import is_secret_path
 
+# With no context lines, a changed pointer shows only its new "oid" line.
+_LFS_POINTER = re.compile(r"^\+oid sha256:[0-9a-f]{64}\r?$", re.MULTILINE)
 MAX_TITLE = 72
 MAX_LISTED_COMMITS = 50
 
@@ -69,6 +72,9 @@ def plan_ship(
     added = "\n".join(
         line for line in checkout.patches(since, head).split("\n") if not line.startswith("-")
     )
+    # The push would upload the real file, which these scans can't see.
+    if _LFS_POINTER.search(added):
+        raise ShipError("the commits add Git LFS files; push those yourself after checking them")
     if key_like(added, secrets) or key_like(checkout.messages(since, head), secrets):
         raise ShipError(
             "the commits add something that looks like a key; rewrite them without it, "

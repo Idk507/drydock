@@ -268,3 +268,11 @@ async def test_a_base_that_moved_on_github_pushes_nothing(work: Path) -> None:
         await publish(github, Checkout(work), plan_ship(Checkout(work)))  # type: ignore[arg-type]
 
     assert remote_head(work, "feature/x") == ""
+
+
+def test_a_git_lfs_file_is_refused(work: Path) -> None:
+    pointer = f"version https://git-lfs.github.com/spec/v1\noid sha256:{'a' * 64}\nsize 9\n"
+    commit(work, "big.bin", pointer)
+
+    with pytest.raises(ShipError, match="LFS"):
+        plan_ship(Checkout(work))
