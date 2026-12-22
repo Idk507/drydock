@@ -268,6 +268,7 @@ _SYSTEM_DIRS = {
     "/sys",
     "/usr",
     "/var",
+    "/workspace",  # the checkout inside the Docker sandbox
 }
 _HOMES = {"~", "$HOME", "${HOME}", "%USERPROFILE%", "$env:USERPROFILE", "%HOMEDRIVE%%HOMEPATH%"}
 _WINDOWS_ROOTS = re.compile(r"^[a-z]:(/(windows|users|program files( \(x86\))?)?)?/?$", re.I)
