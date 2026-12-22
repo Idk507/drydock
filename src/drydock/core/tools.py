@@ -102,6 +102,14 @@ class ToolRegistry:
         other._hooks = hooks if self._own_hooks is None else self._own_hooks.plus(hooks)
         return other
 
+    def with_tools(self, *items: Tool) -> "ToolRegistry":
+        """A copy with more tools; this registry is left as it is."""
+        other = copy.copy(self)
+        other._tools = dict(self._tools)
+        for item in items:
+            other.register(item)
+        return other
+
     def register(self, item: Tool) -> None:
         if item.name in self._tools:
             raise ValueError(f"tool {item.name!r} is already registered")

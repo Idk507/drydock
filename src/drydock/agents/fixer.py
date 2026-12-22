@@ -86,6 +86,7 @@ def fixer_spec(hint: str) -> AgentSpec:
         max_turns=30,
         max_output_tokens=16_000,
         max_usd=0.60,
+        skills=("minimal-diff", "read-stack-trace"),
         system_prompt=f"""You fix one bug. A test that fails because of it is already in place.
 
 Your approach: {HINTS[hint]}

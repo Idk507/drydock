@@ -59,6 +59,7 @@ async def evaluate_reviews(
         spawner.client,
         spawner.tracer,
         hooks=spawner.hooks,
+        skills=spawner.skills,
         max_usd=max_usd,
         max_seconds=max_seconds,
         max_tokens=max_tokens,

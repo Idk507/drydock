@@ -13,6 +13,7 @@ from time import monotonic
 from drydock.core.agent import Agent, AgentSpec
 from drydock.core.hooks import AgentStop, Hooks, default_hooks
 from drydock.core.messages import AgentResult, FrozenModel
+from drydock.core.skills import Skill, builtin_skills, catalog, select, skill_tool
 from drydock.core.tools import ToolRegistry
 from drydock.core.trace import Tracer
 from drydock.llm.client import LLMClient
@@ -24,6 +25,7 @@ class Spawner:
     client: LLMClient
     tracer: Tracer = field(default_factory=Tracer)
     hooks: Hooks | None = field(default=None, kw_only=True)  # None: the built-in ones
+    skills: tuple[Skill, ...] = field(default_factory=builtin_skills, kw_only=True)
 
     def __post_init__(self) -> None:
         if self.hooks is None:
@@ -41,6 +43,11 @@ class Spawner:
         """Run one child to completion with a new conversation."""
         assert self.hooks is not None  # set in __post_init__
         ledger = ledger or CostLedger()
+        if spec.skills:  # names and descriptions now, a body only if the child asks
+            offered = select(spec.skills, self.skills)
+            tools = tools.with_tools(skill_tool(offered, self.tracer, spec.name))
+            prompt = f"{spec.system_prompt}\n\n{catalog(offered)}"
+            spec = spec.model_copy(update={"system_prompt": prompt})
         tools = tools.with_hooks(self.hooks)
         agent = Agent(spec, self.client, tools, output_type, tracer=self.tracer)
         try:
@@ -160,6 +167,7 @@ class MeteredSpawner(Spawner):
             self.client,
             self.tracer,
             hooks=self.hooks,
+            skills=self.skills,
             max_usd=self.max_usd,
             max_seconds=self.max_seconds,
             max_tokens=self.max_tokens,
