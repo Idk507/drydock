@@ -50,7 +50,7 @@ class Spawner:
             spec = spec.model_copy(update={"system_prompt": prompt})
         tools = tools.with_hooks(self.hooks)
         agent = Agent(spec, self.client, tools, output_type, tracer=self.tracer)
-        lost = False
+        lost = True  # until a result says otherwise: a cancelled call may still be billed
         try:
             result = await agent.run(task, ledger=ledger)
             lost = result.unpriced  # also set when a call failed and its cost is unknown
@@ -137,7 +137,7 @@ class MeteredSpawner(Spawner):
                 update={
                     "usage": ledger.usage,
                     "cost_usd": ledger.total_usd,
-                    "unpriced": bool(ledger.unpriced_models),
+                    "unpriced": True,  # the call in flight may be billed, with no usage back
                 }
             )
         finally:

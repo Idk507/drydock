@@ -170,7 +170,7 @@ async def test_an_agent_still_running_at_the_deadline_is_cancelled() -> None:
     result = await spawner.spawn(SPEC, "task", tools=ToolRegistry(), output_type=Answer)
 
     assert result.stop_reason == "budget"
-    assert spawner.spent == [(0.0, False)]
+    assert spawner.spent == [(0.0, True)]  # the cancelled call may be billed
 
 
 async def test_an_unpriced_model_is_still_bounded_by_tokens() -> None:
