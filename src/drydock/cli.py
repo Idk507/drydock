@@ -15,6 +15,7 @@ from typing import Annotated, Any, Never
 import typer
 from pydantic import SecretStr, ValidationError
 
+from drydock.cli_steward import register_steward
 from drydock.config import ConfigError, ModelTier, Settings
 from drydock.core.agent import AgentSpec, Answer
 from drydock.core.blackboard import Blackboard
@@ -56,6 +57,7 @@ Stop as soon as you can answer, and keep the answer short."""
 GRACE_S = 120.0
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
+register_steward(app)
 
 
 @app.callback()

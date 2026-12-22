@@ -1,0 +1,127 @@
+"""The Steward's decisions: what an event asks for, who may ask, and what is written back.
+
+No model is involved here. Comments and CI output are untrusted, so code alone decides whether
+they are a command; the only models in a steward run are the fixers, inside a sandbox.
+"""
+
+import re
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal
+
+from drydock.core.messages import FrozenModel
+from drydock.core.untrusted import without_hidden_comments
+from drydock.integrations.safe_text import safe_markdown
+from drydock.pipelines.verify import Attempt
+
+MARKER = "<!-- drydock-steward -->"
+MAX_LOG = 8_000
+MAX_LISTED = 20
+_WRITERS = frozenset({"admin", "write"})
+# A whole line, so a quoted, indented or mid-sentence mention is not a command.
+_STOP = re.compile(r"@drydock[ \t]+stop[ \t]*[.!]?[ \t]*", re.IGNORECASE)
+_FENCE = re.compile(r"[ ]{0,3}(```|~~~)")
+
+
+class CiFailed(FrozenModel):
+    kind: Literal["ci_failed"] = "ci_failed"
+    number: int
+    head_sha: str
+    check_run_id: int
+    log: str = ""
+
+
+class StopRequested(FrozenModel):
+    kind: Literal["stop"] = "stop"
+    number: int
+    user: str
+
+
+class Ignored(FrozenModel):
+    kind: Literal["ignored"] = "ignored"
+    reason: str
+
+
+Action = CiFailed | StopRequested | Ignored
+
+
+def is_stop_command(body: str) -> bool:
+    """True if a line of the visible text, outside code blocks, is `@drydock stop`."""
+    fenced = False
+    for line in without_hidden_comments(body).splitlines():
+        if _FENCE.match(line):
+            fenced = not fenced
+        elif not fenced and _STOP.fullmatch(line.rstrip()):
+            return True
+    return False
+
+
+def may_command(permission: str) -> bool:
+    return permission in _WRITERS
+
+
+def actions(event: str, payload: Mapping[str, Any], repo: str) -> tuple[Action, ...]:
+    """What a verified webhook delivery asks for. Anything unexpected is ignored."""
+    try:
+        if str(payload["repository"]["full_name"]).casefold() != repo.casefold():
+            return (Ignored(reason="another repository"),)
+        if event == "check_run":
+            return _check_run(payload)
+        if event == "issue_comment":
+            return (_comment(payload),)
+        # `pull_request` needs no work: each run reads the PR's current state itself.
+        return (Ignored(reason="nothing to do"),)
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return (Ignored(reason="unexpected payload"),)
+
+
+def _check_run(payload: Mapping[str, Any]) -> tuple[Action, ...]:
+    run = payload["check_run"]
+    if payload["action"] != "completed" or run["conclusion"] != "failure":
+        return (Ignored(reason="not a failed check"),)
+    if str((run.get("app") or {}).get("slug", "")).startswith("drydock"):
+        return (Ignored(reason="Drydock's own check"),)
+    output = run.get("output") or {}
+    log = "\n".join(str(output[k]) for k in ("title", "summary", "text") if output.get(k))
+    found = tuple(
+        CiFailed(
+            number=pull["number"],
+            head_sha=run["head_sha"],
+            check_run_id=run["id"],
+            log=log[-MAX_LOG:],
+        )
+        for pull in run["pull_requests"]
+    )
+    # GitHub lists no pull requests for a check on a fork's commit.
+    return found or (Ignored(reason="no pull request from this repository"),)
+
+
+def _comment(payload: Mapping[str, Any]) -> Action:
+    if payload["action"] != "created" or "pull_request" not in payload["issue"]:
+        return Ignored(reason="not a new comment on a pull request")
+    comment = payload["comment"]
+    body = comment.get("body") or ""
+    # Bots, Drydock included, give no commands.
+    if comment["user"]["type"] == "Bot" or body.startswith(MARKER):
+        return Ignored(reason="from a bot or from Drydock")
+    if not is_stop_command(body):
+        return Ignored(reason="no command")
+    return StopRequested(number=payload["issue"]["number"], user=comment["user"]["login"])
+
+
+def pushed_comment(
+    commit: str, fix: Attempt, failing: Sequence[str], secrets: tuple[str, ...] = ()
+) -> str:
+    """What changed and how to undo it. Model and test text is defused; the rest is fixed."""
+    files = "\n".join(f"- {safe_markdown(c.path, secrets)}" for c in fix.changes)
+    tests = "\n".join(f"- {safe_markdown(t, secrets)}" for t in failing[:MAX_LISTED])
+    if len(failing) > MAX_LISTED:
+        tests += f"\n- and {len(failing) - MAX_LISTED} more"
+    return (
+        f"{MARKER}\n**Drydock Steward pushed `{commit[:12]}` to fix failing tests.**\n\n"
+        f"**What changed** ({fix.changed_lines} lines in {fix.changed_files} file(s))\n\n"
+        f"{files}\n\n{safe_markdown(fix.rationale, secrets)}\n\n"
+        f"**Tests that failed before and pass now** (in Drydock's sandbox)\n\n{tests}\n\n"
+        f"**How to undo**\n\n```\ngit pull\ngit revert {commit}\ngit push\n```\n\n"
+        "To stop Drydock on this pull request, someone with write access comments "
+        "`@drydock stop` on a line of its own.\n\n_Read the diff before merging._"
+    )

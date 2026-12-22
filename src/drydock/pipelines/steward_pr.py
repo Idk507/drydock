@@ -1,0 +1,256 @@
+"""CI is red on a pull request: fix it in a sandbox and push one commit to its branch.
+
+Pushing happens only when asked for (`push=True`); otherwise the run writes nothing to GitHub.
+Attempts are counted and saved before any work, so a crash or a repeated event can't loop.
+"""
+
+import asyncio
+import io
+import os
+import tarfile
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from drydock.agents.steward import is_stop_command, may_command, pushed_comment
+from drydock.core.messages import FrozenModel
+from drydock.core.subagent import Spawner
+from drydock.core.trace import key_like, redact
+from drydock.integrations.github_api import FileUpdate, GitHub, GitHubError, PullState
+from drydock.pipelines.fix_ci import CiReport, fix_ci
+from drydock.sandbox.base import ExecSandbox, SandboxError, relative_parts
+from drydock.sandbox.docker_provider import DockerSandbox
+from drydock.sandbox.policy import SandboxPolicy
+
+MAX_ATTEMPTS = 3  # per pull request; one per head commit
+MAX_REMEMBERED = 1_000
+MAX_UNPACKED_BYTES = 200_000_000
+MAX_UNPACKED_FILES = 20_000
+
+# A commit id in, a sandbox holding that commit out.
+Checkout = Callable[[str], AbstractAsyncContextManager[ExecSandbox]]
+Outcome = Literal["PUSHED", "DRY_RUN", "NOT_FIXED", "SKIPPED"]
+
+
+class StewardResult(FrozenModel):
+    outcome: Outcome
+    reason: str = ""
+    commit: str = ""
+    report: CiReport | None = None
+
+
+class _PullRecord(BaseModel):
+    stopped: bool = False
+    heads: list[str] = Field(default_factory=list)
+    attempts: dict[str, int] = Field(default_factory=dict)
+
+
+class _Record(BaseModel):
+    pulls: dict[str, _PullRecord] = Field(default_factory=dict)
+    deliveries: list[str] = Field(default_factory=list)
+
+
+class StewardState:
+    """What must survive a restart: stops, attempts and seen deliveries, in one JSON file.
+
+    Read again for every question, so a stop saved by another process is seen. Nothing here
+    awaits, so tasks in one process can't interleave; two processes writing at once can.
+    A damaged file raises instead of being replaced: forgetting a stop is the wrong way to fail.
+    """
+
+    def __init__(self, path: Path, *, max_attempts: int = MAX_ATTEMPTS) -> None:
+        self.path = path
+        self.max_attempts = max_attempts
+
+    def stopped(self, key: str) -> bool:
+        record = self._load().pulls.get(key)
+        return record is not None and record.stopped
+
+    def stop(self, key: str) -> None:
+        record = self._load()
+        record.pulls.setdefault(key, _PullRecord()).stopped = True
+        self._save(record)
+
+    def claim(self, key: str, head_sha: str, mode: str) -> str:
+        """Count one attempt, or say why there may not be one. Dry runs are counted apart."""
+        record = self._load()
+        pull = record.pulls.setdefault(key, _PullRecord())
+        tag = f"{mode}:{head_sha}"
+        if tag in pull.heads:
+            return "this commit was already tried"
+        if pull.attempts.get(mode, 0) >= self.max_attempts:
+            return f"{self.max_attempts} attempts on this pull request are used up"
+        pull.heads = [*pull.heads, tag][-MAX_REMEMBERED:]
+        pull.attempts[mode] = pull.attempts.get(mode, 0) + 1
+        self._save(record)
+        return ""
+
+    def refund(self, key: str, mode: str) -> None:
+        """Give an attempt back when there was nothing to fix. The commit stays tried."""
+        record = self._load()
+        pull = record.pulls[key]
+        pull.attempts[mode] = max(0, pull.attempts.get(mode, 0) - 1)
+        self._save(record)
+
+    def seen(self, delivery: str) -> bool:
+        return delivery in self._load().deliveries
+
+    def remember(self, delivery: str) -> None:
+        record = self._load()
+        record.deliveries = [*record.deliveries, delivery][-MAX_REMEMBERED:]
+        self._save(record)
+
+    def _load(self) -> _Record:
+        if not self.path.exists():
+            return _Record()
+        return _Record.model_validate_json(self.path.read_bytes())
+
+    def _save(self, record: _Record) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        partial = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
+        partial.write_text(record.model_dump_json(), encoding="utf-8")
+        partial.replace(self.path)
+
+
+def pull_key(repo: str, number: int) -> str:
+    return f"{repo.casefold()}#{number}"
+
+
+async def stop_requested(github: GitHub, number: int) -> bool:
+    """A `@drydock stop` comment from someone who may push. Read from GitHub, so a stop sent
+    while no webhook server was listening still counts."""
+    for comment in await github.comments(number):
+        if comment.bot or not is_stop_command(comment.body):
+            continue
+        if may_command(await github.permission(comment.user)):
+            return True
+    return False
+
+
+def refusal(pull: PullState, repo: str) -> str:
+    """Why Drydock must not work on this pull request, or "". Checked again at the push."""
+    if not pull.open:
+        return "the pull request is not open"
+    if pull.head_repo.casefold() != repo.casefold():
+        return "it comes from a fork"
+    if pull.head_ref in (pull.default_branch, pull.base_ref, "main", "master"):
+        return f"it would mean pushing to {pull.head_ref!r}"
+    return ""
+
+
+async def steward_pr(
+    github: GitHub,
+    number: int,
+    *,
+    checkout: Checkout,
+    spawner: Spawner,
+    state: StewardState,
+    push: bool = False,
+    head_sha: str = "",
+    log: str = "",
+    secrets: tuple[str, ...] = (),
+) -> StewardResult:
+    """`head_sha` is the commit whose CI failed; empty means the PR's current head."""
+    key = pull_key(github.repo, number)
+    mode = "push" if push else "dry"
+
+    async def stopped() -> bool:
+        if state.stopped(key):
+            return True
+        if await stop_requested(github, number):
+            state.stop(key)
+            return True
+        return False
+
+    pull = await github.pull_state(number)
+    if why := refusal(pull, github.repo):
+        return StewardResult(outcome="SKIPPED", reason=why)
+    if head_sha and head_sha != pull.head_sha:
+        return StewardResult(outcome="SKIPPED", reason="the branch has moved past that commit")
+    if await stopped():
+        return StewardResult(outcome="SKIPPED", reason="stopped with @drydock stop")
+    if why := state.claim(key, pull.head_sha, mode):
+        return StewardResult(outcome="SKIPPED", reason=why)
+
+    async with checkout(pull.head_sha) as sandbox:
+        report = await fix_ci(sandbox, spawner, log=redact(log, secrets))
+    if report.outcome == "NOTHING_FAILS":
+        state.refund(key, mode)
+        return StewardResult(outcome="SKIPPED", reason=report.reason, report=report)
+    if report.outcome != "VERIFIED" or report.fix is None:
+        return StewardResult(outcome="NOT_FIXED", reason=report.reason, report=report)
+
+    files = [FileUpdate(path=c.path, before=c.before, after=c.after) for c in report.fix.changes]
+    for update in files:
+        # Compared by value, so swapping one key for another is caught too.
+        if key_like(update.after, secrets) - key_like(update.before or "", secrets):
+            why = f"{update.path} would add something that looks like a key"
+            return StewardResult(outcome="NOT_FIXED", reason=why, report=report)
+    if not push:
+        return StewardResult(outcome="DRY_RUN", reason="nothing was pushed", report=report)
+    # Fixing takes minutes: ask again before writing.
+    if await stopped():
+        return StewardResult(outcome="SKIPPED", reason="stopped with @drydock stop", report=report)
+
+    commit = await github.push_to_pr(
+        number,
+        expected_head=pull.head_sha,
+        message="fix: make failing tests pass\n\nPushed by Drydock Steward.",
+        files=files,
+    )
+    body = pushed_comment(commit, report.fix, report.failing, secrets)
+    try:
+        await github.comment(number, body)
+    except GitHubError as error:
+        why = f"pushed, but the comment failed (undo with git revert {commit}): {error}"
+        return StewardResult(outcome="PUSHED", reason=why, commit=commit, report=report)
+    return StewardResult(outcome="PUSHED", commit=commit, report=report)
+
+
+def unpack_archive(data: bytes, destination: Path) -> None:
+    """GitHub's tarball into `destination`, without its top folder. Ordinary files only: links
+    are left out, and a name that could land elsewhere refuses the whole archive. Nothing in it
+    is run here."""
+    total = count = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+            for member in archive:
+                if not member.isfile():
+                    continue
+                name = "/".join(member.name.split("/")[1:])
+                parts = relative_parts(name)
+                # Windows drops trailing dots and spaces, which can turn a name into "..".
+                if "\\" in name or any(part != part.rstrip(". ") for part in parts):
+                    raise SandboxError(f"unsafe file name in the archive: {name!r}")
+                total += member.size
+                count += 1
+                if total > MAX_UNPACKED_BYTES or count > MAX_UNPACKED_FILES:
+                    raise SandboxError("the repository is too large to unpack")
+                source = archive.extractfile(member)
+                assert source is not None  # ordinary files always have content
+                target = destination.joinpath(*parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(source.read())
+    except (tarfile.TarError, EOFError) as error:
+        raise SandboxError(f"can't read the archive: {error}") from None
+
+
+def docker_checkout(github: GitHub, policy: SandboxPolicy) -> Checkout:
+    """The commit, downloaded from GitHub and copied into a locked-down container."""
+
+    @asynccontextmanager
+    async def checkout(sha: str) -> AsyncIterator[ExecSandbox]:
+        data = await github.archive(sha)
+        with TemporaryDirectory(prefix="drydock-steward-") as folder:
+            await asyncio.to_thread(unpack_archive, data, Path(folder))
+            sandbox = await DockerSandbox.create(Path(folder), policy)
+            try:
+                yield sandbox
+            finally:
+                await sandbox.close()
+
+    return checkout
