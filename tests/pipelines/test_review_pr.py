@@ -85,7 +85,7 @@ class Scripted(Spawner):
         else:
             claim = next(c for c in self.verdicts if c in task)  # type: ignore[attr-defined]
             verdict, severity = self.verdicts[claim].split()  # type: ignore[attr-defined]
-            output = Check(verdict=verdict, severity=severity, reason="read it")  # type: ignore[arg-type]
+            output = Check(verdict=verdict, severity=severity, basis="defect", reason="read it")  # type: ignore[arg-type]
         return AgentResult[output_type](  # type: ignore[valid-type]
             agent=spec.name, stop_reason="final", output=output, summary="ok", cost_usd=0.01
         )
@@ -420,3 +420,32 @@ async def test_odd_characters_do_not_make_a_change_look_absent(source: str) -> N
         report = await review_pr(diff, Repo({"calc.py": held}), Scripted())
 
         assert not any("doesn't hold" in problem for problem in report.problems)
+
+
+@pytest.mark.parametrize(
+    ("basis", "severities", "rejected"),
+    [("defect", ["important"], 0), ("missing_test", ["nit"], 0), ("speculative", [], 1)],
+)
+async def test_only_a_shown_defect_stays_important(
+    basis: str, severities: list[str], rejected: int
+) -> None:
+    # A live eval's false alarms: "no tests cover this" and "might break", both confirmed
+    # as important.
+    claim = finding("b may be zero").model_dump()
+    client = FakeLLMClient(
+        [
+            FakeLLMClient.tool_call("submit_result", findings=[claim]),
+            FakeLLMClient.tool_call(
+                "submit_result",
+                verdict="confirmed",
+                severity="important",
+                basis=basis,
+                reason="r",
+            ),
+        ]
+    )
+
+    report = await review_pr(DIFF, Repo({"calc.py": SOURCE}), Spawner(client), depth="quick")
+
+    assert [f.severity for f in report.findings] == severities
+    assert (report.rejected, report.complete) == (rejected, True)
