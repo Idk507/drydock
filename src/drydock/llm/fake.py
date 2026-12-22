@@ -32,6 +32,7 @@ class FakeRequest(FrozenModel):
     tools: tuple[ToolDefinition, ...]
     model_tier: ModelTier
     max_tokens: int
+    require_tool: str | None = None
 
 
 class FakeLLMClient:
@@ -53,6 +54,7 @@ class FakeLLMClient:
         tools: Sequence[ToolDefinition] = (),
         model_tier: ModelTier,
         max_tokens: int,
+        require_tool: str | None = None,
     ) -> LLMResponse:
         self.requests.append(
             FakeRequest(
@@ -60,6 +62,7 @@ class FakeLLMClient:
                 tools=tuple(tools),
                 model_tier=model_tier,
                 max_tokens=max_tokens,
+                require_tool=require_tool,
             )
         )
         if not self._script:

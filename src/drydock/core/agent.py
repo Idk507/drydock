@@ -215,11 +215,14 @@ class _Run[T: FrozenModel]:
         attempt = 0
         while True:
             try:
+                # Passed only when wanted, so a client need not know the argument otherwise.
+                force = {"require_tool": SUBMIT_TOOL} if self.wrapping_up else {}
                 return await self.agent._client.complete(
                     self.messages,
                     tools=definitions,
                     model_tier=self.spec.model_tier,
                     max_tokens=self.output_limit,
+                    **force,
                 )
             except LLMError as error:
                 attempt += 1

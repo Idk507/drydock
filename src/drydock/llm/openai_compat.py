@@ -45,6 +45,7 @@ def build_request(
     provider: str,
     model: str,
     max_tokens: int,
+    require_tool: str | None = None,
 ) -> dict[str, Any]:
     """Keyword arguments for `client.chat.completions.create(...)`."""
     request: dict[str, Any] = {
@@ -67,6 +68,9 @@ def build_request(
             }
             for tool in tools
         ]
+        if require_tool is not None:
+            forced = {"name": wire_name(require_tool)}
+            request["tool_choice"] = {"type": "function", "function": forced}
     return request
 
 
@@ -234,10 +238,16 @@ class OpenAICompatClient:
         tools: Sequence[ToolDefinition] = (),
         model_tier: ModelTier,
         max_tokens: int,
+        require_tool: str | None = None,
     ) -> LLMResponse:
         model = self._models[model_tier]
         request = build_request(
-            messages, tools, provider=self._provider, model=model, max_tokens=max_tokens
+            messages,
+            tools,
+            provider=self._provider,
+            model=model,
+            max_tokens=max_tokens,
+            require_tool=require_tool,
         )
         try:
             # Not streamed: support for streamed tool calls and usage varies between servers.
