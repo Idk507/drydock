@@ -139,13 +139,22 @@ repo, which is untrusted. Today a skill is one Markdown file (no bundled scripts
 
 ```
 drydock-plugin-js/
-  plugin.yaml        # name, version, provides: [agents, skills, hooks, mcp]
-  skills/jest-repro/SKILL.md
-  agents/js_fixer.yaml
-  hooks.yaml
+  plugin.toml             # name, version, reproducer_skills, protected_files, [[fixers]]
+  skills/jest-repro.md    # same format as the built-in skills
+  sandbox.Dockerfile      # optional; the user builds it and passes --image
 ```
 
-Loaded from `.drydock/plugins/` or installed Python packages exposing entry point group `drydock.plugins`.
+`drydock fix ... --plugin DIR` (repeatable). A plugin is data: Drydock imports no code from it.
+It can add skills, fixers (a hint name, approach text and skills) and files fixers may not write.
+It has no way to name hooks, tools, budgets, models, the sandbox policy or the image, and an
+unknown manifest key is an error. It cannot reuse a built-in skill or fixer name. It is loaded
+only from the folder the user names, never searched for, and refused if it is inside `--repo`
+(as is any file in it that links there). Skill and approach text steers the model, so only name
+plugins you trust.
+
+The proof and the verifier stay pytest only. The JS plugin therefore reproduces with a pytest
+file that runs node, and existing Jest tests are checked only if that file runs them too.
+Not built: MCP or hooks from plugins, entry-point discovery, plugins for `fix-ci` and `review`.
 
 ## 9. Web research (Tavily)
 
