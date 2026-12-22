@@ -256,9 +256,9 @@ def _file_reasons(changed: PullFile, policy: Policy | None) -> list[str]:
             reasons.append(f"{path}: not in allowed_paths")
 
     if changed.patch is None:
-        # Only a pure rename has nothing to show. Binary and oversized files land here too.
-        if changed.status != "renamed" or changed.additions or changed.deletions:
-            reasons.append(f"{name}: the change can't be read (binary or too large)")
+        # Binary and oversized files, and pure renames: a rename shows no file mode, so it may
+        # move a symlink, a submodule or an executable unseen.
+        reasons.append(f"{name}: the change can't be read (binary, too large or a bare rename)")
         return reasons
     lines = changed.patch.split("\n")
     added = [line[1:] for line in lines if line.startswith("+")]
