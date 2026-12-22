@@ -70,7 +70,6 @@ async def evaluate_reviews(
     for case in cases:
         started = time.monotonic()
         calls, counted = len(metered.spent), len(metered.used_tokens)
-        failed = False
         repo = workdir / case.name
         try:
             case.write(repo)
@@ -80,7 +79,6 @@ async def evaluate_reviews(
             finally:
                 await sandbox.close()
         except (LLMError, SandboxError, OSError) as error:
-            failed = True
             result = ReviewResult(
                 name=case.name,
                 planted=case.defect_line is not None,
@@ -94,8 +92,7 @@ async def evaluate_reviews(
                 update={
                     "seconds": time.monotonic() - started,
                     "cost_usd": sum(cost for cost, _ in spent),
-                    # A call that raised is in the tokens but not in the cost.
-                    "unpriced": any(unknown for _, unknown in spent) or (failed and tokens > 0),
+                    "unpriced": any(unknown for _, unknown in spent),
                     "tokens": tokens,
                 }
             )
