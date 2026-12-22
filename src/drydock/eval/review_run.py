@@ -91,6 +91,8 @@ def review_summary(results: Sequence[ReviewResult]) -> str:
         lines.append(
             f"{r.name:<16} {verdict:<7} false alarms {r.false_alarms}  {r.seconds:6.0f}s{note}"
         )
+        if not r.complete and r.reason:
+            lines.append(f"    {r.reason}")
     planted = [r for r in results if r.planted]
     alarms = sum(r.false_alarms for r in results)
     lines.append(

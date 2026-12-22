@@ -11,6 +11,7 @@ from drydock.core.fanout import fan_out, fan_out_reduce
 from drydock.core.messages import FrozenModel
 from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.tools import ToolRegistry
+from drydock.core.trace import Tracer, read_trace
 from drydock.llm.client import LLMResponse
 from drydock.llm.fake import FakeLLMClient
 
@@ -206,3 +207,26 @@ async def test_one_agent_does_not_reserve_everything_that_is_left() -> None:
     )
 
     assert [r.stop_reason for r in results] == ["final", "final"]
+
+
+async def test_a_child_that_is_refused_is_traced(tmp_path: Path) -> None:
+    tracer = Tracer(tmp_path / "trace.jsonl")
+    spawner = MeteredSpawner(FakeLLMClient([]), tracer, max_tokens=10, used_tokens=[10])
+
+    await spawner.spawn(SPEC, "go", tools=ToolRegistry(), output_type=Answer)
+
+    (event,) = read_trace(tmp_path / "trace.jsonl")
+    assert (event["kind"], event["agent"]) == ("agent_refused", "child")
+    assert "tokens" in event["reason"]
+
+
+async def test_four_children_all_start_late_in_a_long_run() -> None:
+    # The live eval's fourth reviewer was refused after 134k of 1M tokens.
+    client = FakeLLMClient([FakeLLMClient.reply("ok") for _ in range(4)])
+    spawner = MeteredSpawner(client, max_tokens=1_000_000, used_tokens=[350_000])
+
+    results = await asyncio.gather(
+        *(spawner.spawn(SPEC, "go", tools=ToolRegistry(), output_type=Answer) for _ in range(4))
+    )
+
+    assert [r.stop_reason for r in results] == ["final"] * 4

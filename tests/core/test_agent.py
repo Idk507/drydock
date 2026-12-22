@@ -317,3 +317,56 @@ async def test_a_single_turn_agent_gets_the_last_reply_handling() -> None:
 
     assert (await agent.run("go")).stop_reason == "final"
     assert [t.name for t in client.requests[0].tools] == ["submit_result"]
+
+
+async def test_a_tool_call_on_the_last_reply_gets_one_more_chance_to_submit() -> None:
+    # Seen in a live eval: told to submit, the model searched again, and everything was lost.
+    spec = AgentSpec(name="t", system_prompt="s", max_turns=1)
+    agent, client = make(
+        [
+            FakeLLMClient.tool_call("util__echo", value="x"),
+            FakeLLMClient.tool_call(SUBMIT_TOOL, file="a", line=1),
+        ],
+        Verdict,
+        spec,
+    )
+
+    result = await agent.run("go")
+
+    assert (result.stop_reason, result.turns) == ("final", 2)
+    refused = client.requests[1].messages[-2].tool_result
+    assert refused is not None and refused.is_error
+    assert SUBMIT_TOOL in refused.content and "Available tools" not in refused.content
+    assert [t.name for t in client.requests[1].tools] == [SUBMIT_TOOL]
+
+
+async def test_the_extra_chance_is_given_only_once() -> None:
+    spec = AgentSpec(name="t", system_prompt="s", max_turns=1)
+    again = [FakeLLMClient.tool_call("util.echo", call_id=f"c{i}", value="x") for i in range(2)]
+    agent, client = make(list(again), Verdict, spec)
+
+    result = await agent.run("go")
+
+    assert (result.stop_reason, result.turns) == ("max_turns", 2)
+    # A tool that is no longer offered is not run either.
+    refused = client.requests[1].messages[-2].tool_result
+    assert refused is not None and refused.is_error
+
+
+async def test_a_repeated_call_is_pointed_out() -> None:
+    agent, client = make(
+        [
+            FakeLLMClient.tool_call("util.echo", call_id="a", value="x"),
+            FakeLLMClient.tool_call("util.echo", call_id="b", value="x"),
+            FakeLLMClient.tool_call("util.echo", call_id="c", value="y"),
+            FakeLLMClient.reply("done"),
+        ]
+    )
+
+    await agent.run("go")
+
+    first, second, third = (
+        m.tool_result.content for m in client.requests[3].messages if m.tool_result
+    )
+    assert (first, third) == ("x", "y")
+    assert second.startswith("x\n") and "same call" in second

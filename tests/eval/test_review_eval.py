@@ -9,7 +9,7 @@ from drydock.core.diff import parse_diff
 from drydock.core.subagent import MeteredSpawner
 from drydock.eval import run
 from drydock.eval.review_cases import REVIEW_CASES, ReviewCase
-from drydock.eval.review_run import review_summary, score
+from drydock.eval.review_run import ReviewResult, review_summary, score
 from drydock.eval.seeded_bugs import CASES
 from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines.review_pr import ReviewFinding, ReviewReport
@@ -127,3 +127,11 @@ async def test_a_fixing_case_is_cut_off_past_the_time_limit(
     (result,) = await run.evaluate(CASES[:1], hang, spawner, tmp_path, tmp_path)  # type: ignore[arg-type]
 
     assert (result.stage, result.reason) == ("ERROR", "timed out")
+
+
+def test_the_summary_says_why_a_review_is_incomplete() -> None:
+    result = ReviewResult(
+        name="x", planted=False, complete=False, reason="tests review stopped (max_turns)"
+    )
+
+    assert "tests review stopped (max_turns)" in review_summary([result])
