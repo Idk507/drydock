@@ -23,6 +23,9 @@ class ReviewResult(FrozenModel):
     complete: bool = True
     seconds: float = 0.0
     reason: str = ""
+    cost_usd: float = 0.0
+    unpriced: bool = False
+    tokens: int | None = None
 
 
 def score(case: ReviewCase, report: ReviewReport) -> ReviewResult:
@@ -65,6 +68,8 @@ async def evaluate_reviews(
     )
     for case in cases:
         started = time.monotonic()
+        calls, counted = len(metered.spent), len(metered.used_tokens)
+        failed = False
         repo = workdir / case.name
         try:
             case.write(repo)
@@ -74,13 +79,26 @@ async def evaluate_reviews(
             finally:
                 await sandbox.close()
         except (LLMError, SandboxError, OSError) as error:
+            failed = True
             result = ReviewResult(
                 name=case.name,
                 planted=case.defect_line is not None,
                 complete=False,
                 reason=str(error),
             )
-        results.append(result.model_copy(update={"seconds": time.monotonic() - started}))
+        spent = metered.spent[calls:]
+        tokens = sum(metered.used_tokens[counted:])
+        results.append(
+            result.model_copy(
+                update={
+                    "seconds": time.monotonic() - started,
+                    "cost_usd": sum(cost for cost, _ in spent),
+                    # A call that raised is in the tokens but not in the cost.
+                    "unpriced": any(unknown for _, unknown in spent) or (failed and tokens > 0),
+                    "tokens": tokens,
+                }
+            )
+        )
     return results
 
 

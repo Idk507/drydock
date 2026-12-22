@@ -109,6 +109,8 @@ To measure it, run the ten planted bugs (start with one; every case calls your m
 
 ```powershell
 uv run drydock eval --case pagination
+uv run drydock eval --report out\eval.html    # also writes eval.json and eval.csv
+uv run python -m drydock.eval.report one.json two.json -o compare.html
 ```
 
 The pipeline is tested end to end with real pytest and `git apply` and a scripted model, and the

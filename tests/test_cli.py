@@ -179,6 +179,32 @@ def test_eval_runs_the_chosen_case(repo: Path, monkeypatch: pytest.MonkeyPatch) 
     assert "resolved 1/1" in result.output
 
 
+def test_eval_writes_a_report(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_evaluate(cases: list[SeededBug], *args: object) -> list[CaseResult]:
+        return [CaseResult(name=cases[0].name, stage="VERIFIED", resolved=True)]
+
+    use(monkeypatch, FakeLLMClient([]))
+    monkeypatch.setattr(cli, "evaluate", fake_evaluate)
+    out = repo.parent / "report.html"
+
+    result = runner.invoke(cli.app, ["eval", "--case", "median", "--report", str(out)])
+
+    assert result.exit_code == 0
+    assert out.is_file() and out.with_suffix(".json").is_file()
+    assert out.with_suffix(".csv").is_file()
+
+
+def test_eval_refuses_a_bad_report_path_before_running(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use(monkeypatch, FakeLLMClient([]))
+    monkeypatch.setattr(cli, "evaluate", None)  # would fail if reached
+
+    result = runner.invoke(cli.app, ["eval", "--report", "out.txt"])
+
+    assert result.exit_code == 2 and ".html" in result.output
+
+
 def test_eval_refuses_an_unknown_case(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     use(monkeypatch, FakeLLMClient([]))
 

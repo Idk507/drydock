@@ -9,7 +9,7 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 
-from drydock.core.blackboard import Blackboard
+from drydock.core.blackboard import Blackboard, RunState, Stage
 from drydock.core.messages import FrozenModel
 from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.trace import new_run_id
@@ -34,6 +34,20 @@ class CaseResult(FrozenModel):
     cost_usd: float = 0.0
     unpriced: bool = False
     seconds: float = 0.0
+    tokens: int | None = None  # None: not known
+    reached: tuple[str, ...] | None = None  # the stages the run got through
+
+
+class _History(Blackboard):
+    """Remembers the way: the last stage alone does not say where a run stopped."""
+
+    def __init__(self, state: RunState, path: Path | None = None) -> None:
+        super().__init__(state, path)
+        self.passed: list[Stage] = []
+
+    def advance(self, to: Stage) -> None:
+        super().advance(to)
+        self.passed.append(to)
 
 
 async def evaluate_case(
@@ -46,12 +60,12 @@ async def evaluate_case(
         metered = spawner.fresh()  # each case is one run, with the run's limits
     else:
         metered = MeteredSpawner(spawner.client, spawner.tracer, hooks=spawner.hooks)
+    board = _History.open(runs_dir, new_run_id())
+    assert isinstance(board, _History)
     try:
         sandbox = await create(repo)
         try:
-            report = await fix_issue(
-                case.issue, sandbox, metered, Blackboard.open(runs_dir, new_run_id())
-            )
+            report = await fix_issue(case.issue, sandbox, metered, board)
         finally:
             await sandbox.close()
     except (LLMError, SandboxError, OSError) as error:
@@ -61,8 +75,11 @@ async def evaluate_case(
             resolved=False,
             reason=str(error),
             cost_usd=metered.cost_usd,
-            unpriced=metered.unpriced,
+            # A call that raised is in the tokens but not in the cost.
+            unpriced=metered.unpriced or bool(metered.used_tokens),
             seconds=time.monotonic() - started,
+            tokens=sum(metered.used_tokens),
+            reached=tuple(board.passed),
         )
 
     reason = report.reason
@@ -88,6 +105,8 @@ async def evaluate_case(
         cost_usd=report.cost_usd,
         unpriced=metered.unpriced,
         seconds=time.monotonic() - started,
+        tokens=sum(metered.used_tokens),
+        reached=tuple(board.passed),
     )
 
 
@@ -102,6 +121,7 @@ async def evaluate(
     results: list[CaseResult] = []
     for case in cases:
         seconds = spawner.max_seconds if isinstance(spawner, MeteredSpawner) else None
+        started = time.monotonic()
         try:
             # Agents stop themselves at the limit; this also ends the test runs between them.
             async with asyncio.timeout(None if seconds is None else seconds + GRACE_S):
@@ -109,7 +129,12 @@ async def evaluate(
         except (LLMError, SandboxError, OSError, TimeoutError) as error:
             results.append(
                 CaseResult(
-                    name=case.name, stage="ERROR", resolved=False, reason=str(error) or "timed out"
+                    name=case.name,
+                    stage="ERROR",
+                    resolved=False,
+                    reason=str(error) or "timed out",
+                    unpriced=True,  # what it spent before this is lost: never show it as free
+                    seconds=time.monotonic() - started,
                 )
             )
     return results
