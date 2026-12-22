@@ -337,3 +337,39 @@ async def test_waiting_for_a_turn_does_not_use_up_a_tools_time() -> None:
     results = await asyncio.gather(*(registry.run(call) for call in calls))
 
     assert [r.content for r in results] == ["0", "0"]
+
+
+async def test_a_cancelled_close_still_removes_the_container() -> None:
+    # The run's time limit can expire while sandboxes are being closed.
+    removed = asyncio.Event()
+
+    async def slow(args: Sequence[str], stdin: bytes | None, t: float, limit: int) -> RawResult:
+        await asyncio.sleep(0.05)
+        removed.set()
+        return RawResult(0, b"", b"")
+
+    sandbox = DockerSandbox("c1", SandboxPolicy(), slow)
+    closing = asyncio.create_task(sandbox.close())
+    await asyncio.sleep(0.01)
+    closing.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    assert removed.is_set()
+
+
+async def test_a_failure_after_copying_leaves_no_container(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(archive: bytes) -> dict[str, bytes]:
+        raise MemoryError
+
+    monkeypatch.setattr(docker_provider, "_contents", broken)
+    fake = FakeDocker()
+
+    with pytest.raises(MemoryError):
+        await DockerSandbox.create(repo, runner=fake)
+
+    started = [args for args, _ in fake.calls if args[0] == "run"]
+    removed = [args for args, _ in fake.calls if args[0] == "rm"]
+    assert len(removed) == len(started)

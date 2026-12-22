@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import os
+import sys
 import tarfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -338,3 +339,10 @@ def test_an_executable_file_stays_executable(tmp_path: Path) -> None:
     assert (tmp_path / "run.sh").is_file()
     if os.name != "nt":  # Windows has no executable bit
         assert (tmp_path / "run.sh").stat().st_mode & 0o100
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="needs a case-insensitive file system")
+def test_names_that_differ_only_in_case_are_refused(tmp_path: Path) -> None:
+    # One would silently overwrite the other, and the fix would be made against the wrong code.
+    with pytest.raises(SandboxError, match="same file"):
+        unpack_archive(tarball({"app.py": BROKEN, "App.py": FIXED}), tmp_path)
