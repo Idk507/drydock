@@ -99,11 +99,15 @@ BLOCKED = [
     ("powershell", "-EncodedCommand", encoded("Remove-Item -Recurse C:\\")),
     ("powershell", "-enc", "not base64!"),
     ("format", "C:"),
+    ("rm", "-rf", "/workspace"),
+    ("rm", "-rf", "/workspace/*"),
+    ("find", "//workspace/.", "-delete"),
 ]
 
 ALLOWED = [
     ("rm", "-rf", "build"),
     ("rm", "-rf", "./dist"),
+    ("rm", "-rf", "/workspace/build"),
     ("rm", "-rf", "/tmp/drydock-x"),
     ("rm", "/"),  # not recursive: rm refuses a directory
     ("rm", "-f", "notes.txt"),
