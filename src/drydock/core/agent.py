@@ -7,11 +7,16 @@ Finishing: with `output_type=Answer` the model's plain reply is the answer. With
 output model the loop offers a `submit_result` tool whose schema is that model, and the run
 ends when the model calls it with valid arguments.
 
+Some models keep reading until the turns run out, and everything read is lost. So the last
+reply offers only `submit_result`, and a model that calls something else anyway gets one call
+beyond `max_turns` to submit.
+
 Every way out is a result, not an exception: `final`, `max_turns`, `budget` or `error`.
 Only cancellation propagates.
 """
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -37,6 +42,7 @@ MIN_EXTRA_TOKENS = 1000  # below this, a second try isn't worth a request
 RETRY_OUTPUT_TOKENS = 16_000  # for the second try at a reply that was cut off
 MAX_LLM_RETRIES = 2
 RETRY_DELAY_S = 2.0
+REPEATED = "[same call, same result as before: repeating it will not show anything new]"
 
 
 class Answer(FrozenModel):
@@ -111,6 +117,8 @@ class _Run[T: FrozenModel]:
         self.turns = 0
         self.output_limit = agent.spec.max_output_tokens
         self.enlarged = False  # a cut-off reply raises the limit only once
+        self.wrapping_up = False  # a typed agent may now only submit
+        self.seen: dict[tuple[str, str], str] = {}  # call -> the result it last gave
 
     def _definitions(self) -> list[ToolDefinition]:
         definitions = self.agent._tools.definitions()
@@ -128,21 +136,25 @@ class _Run[T: FrozenModel]:
 
     async def loop(self) -> AgentResult[T]:
         definitions = self._definitions()
+        # One call more for a typed agent, in case it ignores being told to submit.
+        limit = self.spec.max_turns + (not self.agent._plain_answer)
         while True:
             over = self._over_budget()
             if over:
                 return self._stop("budget", over)
-            if self.turns >= self.spec.max_turns:
+            if self.turns >= limit:
                 return self._stop("max_turns", f"no answer after {self.turns} model calls")
-            # Some models keep reading until the turns run out, and everything read is lost.
             offered = definitions
-            if self.turns == self.spec.max_turns - 1:
+            if self.turns >= self.spec.max_turns - 1:
                 how = "Answer" if self.agent._plain_answer else f"Call {SUBMIT_TOOL}"
                 last = f"This is your last reply. {how} now with what you have."
+                if self.turns >= self.spec.max_turns:
+                    last = f"Nothing else is available. {how} now, with what you have."
                 if self.messages[-1].text != last:  # not again when a cut-off reply is retried
                     self.messages.append(Message(role="user", text=last))
                 # Being told isn't always enough: take the other tools away too.
                 if not self.agent._plain_answer:
+                    self.wrapping_up = True
                     offered = [d for d in definitions if d.name == SUBMIT_TOOL]
             try:
                 response = await self._ask(offered)
@@ -230,6 +242,10 @@ class _Run[T: FrozenModel]:
                     return ToolResult(call_id=call.id, content=_problems(error), is_error=True)
                 submitted.append(output)
                 return ToolResult(call_id=call.id, content="received")
+            if self.wrapping_up:
+                # Not "unknown tool, available: ...": that invites another search.
+                refusal = f"{call.name} is no longer available. Call {SUBMIT_TOOL} now."
+                return ToolResult(call_id=call.id, content=refusal, is_error=True)
             result = await self.agent._tools.run(call)
             # A configured key can sit in a repo file in a shape no pattern knows.
             return result.model_copy(update={"content": self.agent._tracer.redact(result.content)})
@@ -237,7 +253,7 @@ class _Run[T: FrozenModel]:
         async with asyncio.TaskGroup() as group:
             tasks = [group.create_task(run_one(call)) for call in calls]
         for call, task in zip(calls, tasks, strict=True):
-            result = task.result()
+            result = self._note_repeat(call, task.result())
             self.messages.append(Message(role="tool", tool_result=result))
             self.agent._tracer.event(
                 "tool_result",
@@ -248,6 +264,17 @@ class _Run[T: FrozenModel]:
                 content=result.content,
             )
         return submitted[0] if submitted else None
+
+    def _note_repeat(self, call: ToolCall, result: ToolResult) -> ToolResult:
+        """Say so when a call gave exactly what it gave before: small models loop on one."""
+        if call.name == SUBMIT_TOOL or self.wrapping_up:
+            return result
+        key = (call.name, json.dumps(thaw_json(call.arguments), sort_keys=True))
+        repeated = self.seen.get(key) == result.content
+        self.seen[key] = result.content
+        if not repeated:
+            return result
+        return result.model_copy(update={"content": f"{result.content}\n{REPEATED}"})
 
     def _over_budget(self) -> str | None:
         if self.turns == 0:

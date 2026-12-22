@@ -15,7 +15,8 @@ ANGLES = {
     "security": "Look for injection, path traversal, unsafe deserialisation, missing "
     "authorisation, secrets and unsafe defaults. Trace where the data comes from.",
     "tests": "Look for changed behaviour no test covers, edge cases the change mishandles, and "
-    "tests that pass without checking anything.",
+    "tests that pass without checking anything. A missing test is a nit; only code that "
+    "misbehaves is important.",
     "maintainability": "Look for duplicated logic, misleading names or comments, and code that "
     "breaks this repository's own conventions.",
 }

@@ -131,6 +131,7 @@ class MeteredSpawner(Spawner):
         self, spec: AgentSpec, output_type: type[T], why: str
     ) -> AgentResult[T]:
         self.cut_short.append(spec.name)
+        self.tracer.event("agent_refused", agent=spec.name, reason=why)
         return _refused(spec, output_type, why)
 
     def fresh(self) -> "MeteredSpawner":
