@@ -97,4 +97,14 @@ def review_summary(results: Sequence[ReviewResult]) -> str:
         f"caught {sum(r.caught for r in planted)}/{len(planted)}, "
         f"false alarms {alarms}, incomplete {sum(not r.complete for r in results)}"
     )
+    lines.append(_rates(sum(r.caught for r in planted), alarms, len(planted)))
     return "\n".join(lines)
+
+
+def _rates(caught: int, alarms: int, planted: int) -> str:
+    """Precision counts a defect once, however many findings point at it."""
+
+    def percent(part: int, whole: int) -> str:
+        return f"{part / whole:.0%}" if whole else "n/a"
+
+    return f"precision {percent(caught, caught + alarms)}, recall {percent(caught, planted)}"
