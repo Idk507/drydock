@@ -26,6 +26,7 @@ from drydock.integrations.github_api import (
     GitHub,
     GitHubError,
     PullState,
+    PushCancelled,
 )
 from drydock.pipelines.fix_ci import CiReport, fix_ci
 from drydock.sandbox.base import ExecSandbox, SandboxError, relative_parts
@@ -210,12 +211,16 @@ async def steward_pr(
     if why := await stopped():
         return StewardResult(outcome="SKIPPED", reason=why, report=report)
 
-    commit = await github.push_to_pr(
-        number,
-        expected_head=pull.head_sha,
-        message="fix: make failing tests pass\n\nPushed by Drydock Steward.",
-        files=files,
-    )
+    try:
+        commit = await github.push_to_pr(
+            number,
+            expected_head=pull.head_sha,
+            message="fix: make failing tests pass\n\nPushed by Drydock Steward.",
+            files=files,
+            veto=stopped,  # a stop may arrive while the commit is being built
+        )
+    except PushCancelled as error:
+        return StewardResult(outcome="SKIPPED", reason=str(error), report=report)
     body = pushed_comment(commit, report.fix, report.failing, secrets)
     try:
         await github.comment(number, body)
@@ -249,6 +254,8 @@ def unpack_archive(data: bytes, destination: Path) -> None:
                 target = destination.joinpath(*parts)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(source.read())
+                if member.mode & 0o111:  # tests may run tracked scripts; no effect on Windows
+                    target.chmod(target.stat().st_mode | 0o111)
     except (tarfile.TarError, EOFError) as error:
         raise SandboxError(f"can't read the archive: {error}") from None
 

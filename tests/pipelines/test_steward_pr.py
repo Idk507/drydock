@@ -3,6 +3,7 @@
 import base64
 import io
 import json
+import os
 import tarfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -323,3 +324,17 @@ def test_links_in_an_archive_are_left_out(tmp_path: Path) -> None:
     unpack_archive(buffer.getvalue(), tmp_path)
 
     assert list(tmp_path.iterdir()) == []
+
+
+def test_an_executable_file_stays_executable(tmp_path: Path) -> None:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        member = tarfile.TarInfo("top/run.sh")
+        member.mode, member.size = 0o755, 0
+        archive.addfile(member, io.BytesIO(b""))
+
+    unpack_archive(buffer.getvalue(), tmp_path)
+
+    assert (tmp_path / "run.sh").is_file()
+    if os.name != "nt":  # Windows has no executable bit
+        assert (tmp_path / "run.sh").stat().st_mode & 0o100

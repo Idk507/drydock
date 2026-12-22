@@ -7,7 +7,7 @@ branch is `push_to_pr`: a fast-forward of a same-repository PR branch, never the
 
 import base64
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Self
 from urllib.parse import quote
 
@@ -37,6 +37,10 @@ class GitHubError(Exception):
     def __init__(self, message: str, status: int | None = None) -> None:
         super().__init__(message)
         self.status = status  # the HTTP status, if GitHub answered
+
+
+class PushCancelled(GitHubError):
+    """The caller's veto stopped a push before the branch moved."""
 
 
 class Issue(FrozenModel):
@@ -314,14 +318,21 @@ class GitHub:
         await self._json("POST", f"/issues/{number}/comments", json={"body": body})
 
     async def push_to_pr(
-        self, number: int, *, expected_head: str, message: str, files: Sequence[FileUpdate]
+        self,
+        number: int,
+        *,
+        expected_head: str,
+        message: str,
+        files: Sequence[FileUpdate],
+        veto: Callable[[], Awaitable[str]] | None = None,
     ) -> str:
         """Add one commit of `files` to the PR's branch and return its id.
 
         Every condition is checked here, at the write itself: an open PR from this repository,
         not on the default, base, `main`, `master` or a protected branch, whose head is still
         `expected_head`. The ref update is not forced, so GitHub refuses anything but a
-        fast-forward.
+        fast-forward. `veto` is asked last, just before the branch moves: a reason from it
+        cancels the push with `PushCancelled`.
         """
         self._need_token()
         pull = await self.pull_state(number)
@@ -341,6 +352,8 @@ class GitHub:
         if ref["object"]["sha"] != expected_head:
             raise GitHubError(f"{branch!r} moved while the fix was being made")
         commit = await self._commit(expected_head, message, files, branch)
+        if veto is not None and (why := await veto()):
+            raise PushCancelled(why)
         await self._json(
             "PATCH", f"/git/refs/heads/{quote(branch)}", json={"sha": commit, "force": False}
         )
