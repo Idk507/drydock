@@ -2,7 +2,8 @@
 
 The parent hands over a task string and gets back the result. It never sees the child's
 messages; those are only in the trace. `Spawner` holds what every child in a run shares (the
-model client and the tracer), so callers name only what differs: spec, tools and output type.
+model client, the tracer and the hooks), so callers name only what differs: spec, tools and
+output type.
 """
 
 import asyncio
@@ -10,6 +11,7 @@ from dataclasses import dataclass, field
 from time import monotonic
 
 from drydock.core.agent import Agent, AgentSpec
+from drydock.core.hooks import AgentStop, Hooks, default_hooks
 from drydock.core.messages import AgentResult, FrozenModel
 from drydock.core.tools import ToolRegistry
 from drydock.core.trace import Tracer
@@ -21,6 +23,11 @@ from drydock.llm.pricing import CostLedger
 class Spawner:
     client: LLMClient
     tracer: Tracer = field(default_factory=Tracer)
+    hooks: Hooks | None = field(default=None, kw_only=True)  # None: the built-in ones
+
+    def __post_init__(self) -> None:
+        if self.hooks is None:
+            object.__setattr__(self, "hooks", default_hooks(self.tracer))
 
     async def spawn[T: FrozenModel](
         self,
@@ -32,8 +39,21 @@ class Spawner:
         ledger: CostLedger | None = None,
     ) -> AgentResult[T]:
         """Run one child to completion with a new conversation."""
+        assert self.hooks is not None  # set in __post_init__
+        ledger = ledger or CostLedger()
+        tools = tools.with_hooks(self.hooks)
         agent = Agent(spec, self.client, tools, output_type, tracer=self.tracer)
-        return await agent.run(task, ledger=ledger)
+        try:
+            return await agent.run(task, ledger=ledger)
+        finally:  # what a failed or cancelled child spent is recorded too
+            await self.hooks.agent_stop(
+                AgentStop(
+                    agent=spec.name,
+                    usage=ledger.usage,
+                    cost_usd=ledger.total_usd,
+                    unpriced=bool(ledger.unpriced_models),
+                )
+            )
 
 
 MIN_SHARE_TOKENS = 50_000
@@ -138,6 +158,7 @@ class MeteredSpawner(Spawner):
         return MeteredSpawner(
             self.client,
             self.tracer,
+            hooks=self.hooks,
             max_usd=self.max_usd,
             max_seconds=self.max_seconds,
             max_tokens=self.max_tokens,

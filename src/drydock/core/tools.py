@@ -7,9 +7,12 @@ malformed input.
 
 Nothing a tool does can crash the agent loop: unknown tools, bad arguments, exceptions and
 timeouts all come back as a `ToolResult` with `is_error=True`, which the model can read and
-correct. Long output is cut at `max_output_chars`, so one `fs.read` can't fill the context.
+correct. Every call passes through the hooks (`core/hooks.py`): a hook can refuse it before it
+runs, and every result goes through them before anyone sees it. Long output is cut at
+`max_output_chars`, so one `fs.read` can't fill the context.
 """
 
+import copy
 import inspect
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
@@ -18,6 +21,7 @@ from typing import Any, get_type_hints
 from pydantic import ValidationError
 
 from drydock.core.deadline import deadline
+from drydock.core.hooks import Hooks, PostToolUse, PreToolUse, default_hooks
 from drydock.core.messages import FrozenModel, ToolCall, ToolResult, thaw_json
 from drydock.core.trace import redact
 from drydock.llm.client import ToolDefinition, wire_name_map
@@ -82,11 +86,21 @@ class ToolRegistry:
         tools: Iterable[Tool] = (),
         *,
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+        hooks: Hooks | None = None,
     ) -> None:
+        # Without `hooks`, the built-in guards still apply: a registry is never unguarded.
+        self._own_hooks = hooks
+        self._hooks = hooks or default_hooks()
         self._tools: dict[str, Tool] = {}
         self._max_output_chars = max_output_chars
         for item in tools:
             self.register(item)
+
+    def with_hooks(self, hooks: Hooks) -> "ToolRegistry":
+        """The same tools under a run's hooks, after any this registry was given itself."""
+        other = copy.copy(self)
+        other._hooks = hooks if self._own_hooks is None else self._own_hooks.plus(hooks)
+        return other
 
     def register(self, item: Tool) -> None:
         if item.name in self._tools:
@@ -104,6 +118,13 @@ class ToolRegistry:
 
     async def run(self, call: ToolCall) -> ToolResult:
         """Run one call. Never raises: every failure is an error `ToolResult`."""
+        result = await self._hooks.post_tool_use(
+            PostToolUse(call=call, result=await self._execute(call))
+        )
+        # Cut after the hooks, so a secret across the cut is still seen whole.
+        return result.model_copy(update={"content": self._clip(result.content)})
+
+    async def _execute(self, call: ToolCall) -> ToolResult:
         item = self._tools.get(call.name)
         if item is None:
             known = ", ".join(self._tools) or "none"
@@ -112,6 +133,10 @@ class ToolRegistry:
             args = item.args_model.model_validate(thaw_json(call.arguments))
         except ValidationError as error:
             return self._error(call, f"invalid arguments for {call.name}: {_summarise(error)}")
+        checked = ToolCall(id=call.id, name=call.name, arguments=args.model_dump(mode="json"))
+        denied = await self._hooks.pre_tool_use(PreToolUse(call=checked))
+        if denied is not None:
+            return self._error(call, f"{call.name} blocked: {denied.reason}")
         try:
             async with deadline(item.timeout_s):
                 output = await item.function(args)
@@ -120,10 +145,10 @@ class ToolRegistry:
         except Exception as error:  # a tool bug must not end the run
             return self._error(call, f"{call.name} failed: {type(error).__name__}: {error}")
         # A key sitting in a source file must not reach the LLM provider through a tool result.
-        return ToolResult(call_id=call.id, content=self._clip(redact(output)))
+        return ToolResult(call_id=call.id, content=redact(output))
 
     def _error(self, call: ToolCall, message: str) -> ToolResult:
-        return ToolResult(call_id=call.id, content=self._clip(message), is_error=True)
+        return ToolResult(call_id=call.id, content=message, is_error=True)
 
     def _clip(self, text: str) -> str:
         if len(text) <= self._max_output_chars:
