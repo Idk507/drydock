@@ -77,8 +77,7 @@ async def evaluate_case(
             resolved=False,
             reason=str(error),
             cost_usd=metered.cost_usd,
-            # A call that raised is in the tokens but not in the cost.
-            unpriced=metered.unpriced or bool(metered.used_tokens),
+            unpriced=metered.unpriced,
             seconds=time.monotonic() - started,
             tokens=sum(metered.used_tokens),
             reached=tuple(board.passed),
