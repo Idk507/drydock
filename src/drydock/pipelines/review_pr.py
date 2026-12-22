@@ -269,15 +269,18 @@ async def review_pr(
         cost += spent
         if verdict is None:
             problems.append(f"could not check {finding.path}:{finding.line} ({why})")
-        elif verdict.verdict == "rejected":
+        elif verdict.verdict == "rejected" or verdict.basis == "speculative":
             rejected += 1
         else:
             inline = any(f.path == finding.path and finding.line in f.commentable for f in files)
+            severity = verdict.severity
+            if verdict.basis == "missing_test" and severity == "important":
+                severity = "nit"  # nothing misbehaves
             found.append(
                 ReviewFinding(
                     path=finding.path,
                     line=finding.line,
-                    severity=verdict.severity,
+                    severity=severity,
                     claim=finding.claim,
                     evidence=finding.evidence,
                     angle=candidate.angle,
