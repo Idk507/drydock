@@ -105,6 +105,9 @@ def build_server(
             except ValidationError as error:
                 problems = "; ".join(e["msg"] for e in error.errors(include_input=False))
                 raise ToolError(f"Drydock is not configured: {problems}") from None
+            if settings.runs_dir.resolve().is_relative_to(path):
+                # The run's trace and patch would be written into the checkout.
+                raise ToolError("DRYDOCK_RUNS_DIR is inside this repo; point it elsewhere")
             return await _run(
                 path,
                 issue.strip(),

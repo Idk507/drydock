@@ -200,3 +200,17 @@ def test_the_cli_refuses_a_missing_root(tmp_path: Path) -> None:
     result = CliRunner().invoke(app, ["mcp-serve", "--root", str(tmp_path / "nope")])
 
     assert result.exit_code == 2
+
+
+async def test_a_run_is_refused_if_it_would_write_into_the_repo(tmp_path: Path) -> None:
+    server = mcp_server.build_server(
+        [tmp_path],
+        settings_factory=lambda: Settings(_env_file=None, runs_dir=tmp_path / "runs"),
+        client_factory=lambda _: FakeLLMClient([]),
+    )
+
+    async with Client(server) as client:
+        result = await client.call_tool("fix_issue", {"repo": str(tmp_path), "issue": "bug"})
+
+    assert result.is_error and "inside this repo" in str(result.content)
+    assert not (tmp_path / "runs").exists()
