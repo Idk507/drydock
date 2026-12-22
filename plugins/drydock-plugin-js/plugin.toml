@@ -1,0 +1,22 @@
+# Drydock plugin for plain JavaScript bugs. Use with:  drydock fix ... --plugin <this folder>
+name = "drydock-plugin-js"
+version = "0.1.0"
+description = "A Jest-style reproduction skill and a JavaScript fixer."
+reproducer_skills = ["jest-repro"]
+
+# On top of Drydock's own list: the JavaScript tests and what decides how they run.
+protected_files = [
+    "*.test.js", "*.test.jsx", "*.test.ts", "*.test.tsx", "*.test.cjs", "*.test.mjs",
+    "*.spec.js", "*.spec.jsx", "*.spec.ts", "*.spec.tsx", "*.spec.cjs", "*.spec.mjs",
+    "*__tests__/*", "*__mocks__/*",
+    "package.json", "jest.config.*", "jest.setup.*", "babel.config.*", ".babelrc*",
+]
+
+[[fixers]]
+hint = "javascript"
+approach = """
+Treat this as a JavaScript bug. Read the module the failing test loads and its callers. Check
+the usual causes: == against ===, a missing await, shared mutable objects, default sort order,
+off-by-one in slice, and `||` where `??` is meant. Keep the module format (CommonJS or ES
+modules) and the exports as they are. Do not add dependencies: there is no network."""
+skills = ["jest-repro"]
