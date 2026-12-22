@@ -272,7 +272,46 @@ class GitHub:
         """A file's text at a commit, or None if it isn't there."""
         return await self._file(path, ref)
 
+    async def default_branch(self) -> str:
+        # A full URL: the client's base URL would gain a trailing slash, which GitHub rejects.
+        return str((await self._json("GET", f"{API}/repos/{self.repo}"))["default_branch"])
+
+    async def protected(self, branch: str) -> bool | None:
+        """Whether the branch is protected, or None if it isn't on GitHub."""
+        response = await self._request("GET", f"/branches/{quote(branch, safe='')}")
+        if response.status_code == 404:
+            return None
+        return bool(self._checked(response).json().get("protected", True))
+
+    async def open_pr_for(self, branch: str) -> PullRequest | None:
+        """The open PR from this repository's `branch`, if there is one."""
+        owner = self.repo.split("/")[0]
+        found = await self._json(
+            "GET", "/pulls", params={"head": f"{owner}:{branch}", "state": "open"}
+        )
+        if not found:
+            return None
+        data = found[0]
+        return PullRequest(
+            number=data["number"],
+            url=data["html_url"],
+            head_sha=data["head"]["sha"],
+            base=data["base"]["ref"],
+        )
+
     # --- writing ---
+
+    async def create_draft_pr(
+        self, *, branch: str, base: str, title: str, body: str
+    ) -> PullRequest:
+        """A draft PR for a branch that is already on GitHub. Always a draft."""
+        self._need_token()
+        data = await self._json(
+            "POST",
+            "/pulls",
+            json={"title": title, "head": branch, "base": base, "body": body, "draft": True},
+        )
+        return PullRequest(number=data["number"], url=data["html_url"], base=base)
 
     async def create_check_run(self, *, name: str, head_sha: str, title: str, summary: str) -> None:
         """A finished check run that is always `neutral`: it reports, and passes or fails
@@ -503,6 +542,10 @@ class GitHub:
     def _need_token(self) -> None:
         if not self._can_write:
             raise GitHubError("writing to GitHub needs GITHUB_TOKEN")
+
+
+def is_plain_branch(name: str) -> bool:
+    return bool(_BRANCH.fullmatch(name)) and not name.endswith(("/", ".", ".lock"))
 
 
 def _issue(data: Mapping[str, Any]) -> Issue:
