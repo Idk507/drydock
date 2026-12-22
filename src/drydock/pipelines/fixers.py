@@ -4,6 +4,7 @@ from collections.abc import Callable, Sequence
 
 from drydock.agents.fixer import Patch, fixer_spec, write_file_tool
 from drydock.core.fanout import fan_out
+from drydock.core.plugins import NO_PLUGINS, Plugins
 from drydock.core.subagent import Spawner
 from drydock.core.tools import Tool, ToolRegistry
 from drydock.pipelines.verify import Attempt, Baseline, verify
@@ -25,6 +26,7 @@ async def run_fixers(
     spent: Callable[[float], None],
     extra_tools: Sequence[Tool] = (),
     stopped: list[str] | None = None,
+    plugins: Plugins = NO_PLUGINS,
 ) -> tuple[Attempt, ...]:
     """One attempt per hint, in order. `base` holds the unfixed code and the failing tests."""
 
@@ -35,13 +37,13 @@ async def run_fixers(
             tools = [
                 *fs_tools(workspace),
                 *search_tools(workspace),
-                write_file_tool(workspace, changes),
+                write_file_tool(workspace, changes, plugins.protects),
                 *shell_tools(workspace),
                 *extra_tools,
             ]
-            result = await spawner.spawn(
-                fixer_spec(hint), task, tools=ToolRegistry(tools), output_type=Patch
-            )
+            added = plugins.fixers.get(hint)
+            spec = fixer_spec(hint, added.approach, added.skills) if added else fixer_spec(hint)
+            result = await spawner.spawn(spec, task, tools=ToolRegistry(tools), output_type=Patch)
             spent(result.cost_usd)  # counted even if checking the patch fails
             if stopped is not None:
                 stopped.append(result.stop_reason)
