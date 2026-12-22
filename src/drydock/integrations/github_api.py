@@ -283,6 +283,13 @@ class GitHub:
             return None
         return bool(self._checked(response).json().get("protected", True))
 
+    async def branch_tip(self, branch: str) -> str | None:
+        """The commit at the branch's head on GitHub, or None if it isn't there."""
+        response = await self._request("GET", f"/branches/{quote(branch, safe='')}")
+        if response.status_code == 404:
+            return None
+        return str(self._checked(response).json()["commit"]["sha"])
+
     async def open_pr_for(self, branch: str) -> PullRequest | None:
         """The open PR from this repository's `branch`, if there is one."""
         owner = self.repo.split("/")[0]

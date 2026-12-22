@@ -51,6 +51,10 @@ def remote_head(work: Path, branch: str) -> str:
     return git(work, "ls-remote", "origin", f"refs/heads/{branch}").partition("\t")[0]
 
 
+def git_tip(work: Path, branch: str) -> str:
+    return Checkout(work).commit(f"refs/remotes/origin/{branch}")
+
+
 class FakeGitHub:
     repo = "o/r"
 
@@ -59,12 +63,17 @@ class FakeGitHub:
     ) -> None:
         self.default, self.locked, self.existing = default, protected, existing
         self.opened: list[dict[str, Any]] = []
+        self.tip: str | None = None
+        self.work = Path()
 
     async def default_branch(self) -> str:
         return self.default
 
     async def protected(self, branch: str) -> bool | None:
         return self.locked and branch != "main"
+
+    async def branch_tip(self, branch: str) -> str | None:
+        return self.tip or git_tip(self.work, branch)
 
     async def open_pr_for(self, branch: str) -> PullRequest | None:
         return PullRequest(number=3, url="u", base=self.existing) if self.existing else None
@@ -81,6 +90,7 @@ async def test_pushes_the_scanned_commit_and_opens_a_draft(work: Path) -> None:
     assert plan.base == "main" and "+x = 2" in plan.diff
 
     github = FakeGitHub()
+    github.work = work
     shipped = await publish(github, Checkout(work), plan)  # type: ignore[arg-type]
 
     assert shipped.created and remote_head(work, "feature/x") == head
@@ -90,6 +100,7 @@ async def test_pushes_the_scanned_commit_and_opens_a_draft(work: Path) -> None:
 async def test_an_open_pr_is_reused(work: Path) -> None:
     commit(work, "a.py", "x = 2\n")
     github = FakeGitHub(existing="main")
+    github.work = work
 
     shipped = await publish(github, Checkout(work), plan_ship(Checkout(work)))  # type: ignore[arg-type]
 
@@ -102,6 +113,7 @@ async def test_an_open_pr_is_reused(work: Path) -> None:
 )
 async def test_a_refusal_from_github_pushes_nothing(work: Path, github: FakeGitHub) -> None:
     commit(work, "a.py", "x = 2\n")
+    github.work = work
 
     with pytest.raises(ShipError):
         await publish(github, Checkout(work), plan_ship(Checkout(work)))  # type: ignore[arg-type]
@@ -116,8 +128,11 @@ async def test_never_forces(work: Path) -> None:
     git(work, "reset", "--hard", "HEAD~1")
     commit(work, "a.py", "x = 3\n")
 
+    github = FakeGitHub()
+    github.work = work
+
     with pytest.raises(GitError):
-        await publish(FakeGitHub(), Checkout(work), plan_ship(Checkout(work)))  # type: ignore[arg-type]
+        await publish(github, Checkout(work), plan_ship(Checkout(work)))  # type: ignore[arg-type]
 
     assert remote_head(work, "feature/x") == theirs
 
@@ -242,3 +257,14 @@ def test_the_archive_to_review_holds_only_committed_files(tmp_path: Path) -> Non
     unpack_archive(checkout.archive(checkout.commit("HEAD")), tmp_path / "out")
 
     assert sorted(p.name for p in (tmp_path / "out").iterdir()) == [".gitignore", "a.py"]
+
+
+async def test_a_base_that_moved_on_github_pushes_nothing(work: Path) -> None:
+    commit(work, "a.py", "x = 2\n")
+    github = FakeGitHub()
+    github.tip = "f" * 40  # not what the scans started from
+
+    with pytest.raises(ShipError, match="moved"):
+        await publish(github, Checkout(work), plan_ship(Checkout(work)))  # type: ignore[arg-type]
+
+    assert remote_head(work, "feature/x") == ""

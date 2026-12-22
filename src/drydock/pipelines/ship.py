@@ -28,6 +28,7 @@ class ShipPlan(FrozenModel):
     head: str
     subjects: tuple[str, ...]
     diff: str
+    since: str  # the base commit the scans started from
 
 
 class Shipped(FrozenModel):
@@ -80,6 +81,7 @@ def plan_ship(
         head=head,
         subjects=subjects,
         diff=checkout.diff(since, head),
+        since=since,
     )
 
 
@@ -95,8 +97,11 @@ async def publish(
     GitHub can refuse us for is asked first, so a refusal leaves nothing pushed."""
     default = await github.default_branch()
     _refuse_branch(plan.branch, default, plan.base)
-    if await github.protected(plan.base) is None:
+    tip = await github.branch_tip(plan.base)
+    if tip is None:
         raise ShipError(f"{github.repo} has no branch {plan.base!r}")
+    if tip != plan.since:  # commits the scans skipped might no longer be on the base
+        raise ShipError(f"{plan.base} has moved on GitHub; run `git fetch {plan.remote}` first")
     if await github.protected(plan.branch):
         raise ShipError(f"{plan.branch!r} is protected")
     existing = await github.open_pr_for(plan.branch)
