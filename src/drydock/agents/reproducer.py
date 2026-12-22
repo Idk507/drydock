@@ -49,6 +49,7 @@ REPRODUCER = AgentSpec(
     model_tier="standard",
     max_turns=25,
     max_usd=0.40,
+    skills=("python-pytest-repro", "read-stack-trace"),
     system_prompt=f"""You write one pytest test that fails because of a reported bug.
 
 Write it with tests.write and run it with tests.run until it fails for the reported reason: an

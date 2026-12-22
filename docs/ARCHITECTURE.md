@@ -116,7 +116,7 @@ Hook result: `allow | block(reason) | modify(new_input)`. Hooks run **outside** 
 ## 6. Skills (progressive disclosure)
 
 ```
-.drydock/skills/python-pytest-repro/SKILL.md
+src/drydock/skills/python-pytest-repro.md
 ---
 name: python-pytest-repro
 description: How to write a minimal failing pytest that reproduces a reported bug.
@@ -124,8 +124,10 @@ description: How to write a minimal failing pytest that reproduces a reported bu
 <body: steps, templates, pitfalls>
 ```
 
-At agent start only `name + description` of every skill goes into the system prompt. The agent calls
-`skills.load(name)` to pull the body (and optional `scripts/`, `templates/`) when it decides it needs it.
+At agent start only `name + description` of the skills listed in its `AgentSpec.skills` go into the
+system prompt. The agent calls `skills.load(skill)` to pull the body when it decides it needs it; each
+load is traced as `skill_loaded`. Skills come only from Drydock's own package, never from the target
+repo, which is untrusted. Today a skill is one Markdown file (no bundled scripts or templates).
 
 ## 7. MCP
 

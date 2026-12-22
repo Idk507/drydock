@@ -151,13 +151,13 @@ async def test_an_eval_keeps_the_callers_hooks(
         return Box()
 
     async def review(diff: str, sandbox: object, spawner: Spawner) -> None:
-        seen.append(spawner.hooks)
+        seen.append((spawner.hooks, spawner.skills))
         raise OSError("enough")
 
     monkeypatch.setattr(review_run, "review_pr", review)
     hooks = Hooks()
-    spawner = Spawner(FakeLLMClient([]), hooks=hooks)
+    spawner = Spawner(FakeLLMClient([]), hooks=hooks, skills=())
 
     await review_run.evaluate_reviews(REVIEW_CASES[:1], create, spawner, tmp_path)  # type: ignore[arg-type]
 
-    assert seen == [hooks]
+    assert seen == [(hooks, ())]
