@@ -174,6 +174,23 @@ uv run drydock triage --github owner/name --issue 42
 never one that looks as if it starts automation (`auto-merge`, `deploy`, ...). It posts no comment.
 
 This has been tested against a fake GitHub only.
+## From an MCP host (`drydock mcp-serve`)
+
+An MCP host such as Claude Code can ask Drydock to fix a bug in a local repository:
+
+```powershell
+claude mcp add drydock -- uv --directory C:\path\to\drydock run drydock mcp-serve --root C:\path\to\repos
+```
+
+One tool, `fix_issue(repo, issue)`: it returns the failing test and the patch, and changes nothing
+in the repository. It runs only in the Docker sandbox, has no GitHub access, accepts only repos
+under `--root`, runs one fix at a time and stops at `DRYDOCK_RUN_MAX_USD` / `_TOKENS` / `_MINUTES`.
+A run takes minutes, so raise your host's MCP tool timeout (`MCP_TOOL_TIMEOUT` in Claude Code).
+
+In the other direction, `drydock.integrations.mcp_client` wraps the tools of MCP servers you list
+in your own config file into the tool registry. No command uses it yet. Tested in process with a
+scripted model; not yet tried from a real host.
+
 ## Quick start (Windows, PowerShell)
 
 Needs Python 3.12, `uv` and Docker Desktop.
