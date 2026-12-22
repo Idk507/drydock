@@ -230,3 +230,16 @@ async def test_four_children_all_start_late_in_a_long_run() -> None:
     )
 
     assert [r.stop_reason for r in results] == ["final"] * 4
+
+
+async def test_a_failed_model_call_leaves_the_cost_marked_unknown() -> None:
+    class Broken:
+        async def complete(self, *args: object, **kwargs: object) -> LLMResponse:
+            raise RuntimeError("billed, then lost")
+
+    spawner = MeteredSpawner(Broken())
+    spec = AgentSpec(name="a", system_prompt="s")
+
+    result = await spawner.spawn(spec, "t", tools=ToolRegistry(), output_type=Answer)
+
+    assert result.stop_reason == "error" and spawner.unpriced
