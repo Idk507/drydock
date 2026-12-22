@@ -30,6 +30,7 @@ dev = [
     "mypy",
     "pytest",
     "pytest-asyncio",
+    "pytest-timeout>=2.4.0",
     "ruff",
     "types-regex>=2026.12.8.20261209",
 ]
@@ -60,6 +61,7 @@ select = [
 ]
 
 [tool.pytest.ini_options]
+timeout = 300  # seconds per test: a hang fails with a stack dump instead of waiting for ever
 testpaths = ["tests"]
 # importlib mode lets mirrored test folders reuse file names.
 addopts = ["--import-mode=importlib", "--strict-markers", "--strict-config"]
