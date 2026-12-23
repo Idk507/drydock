@@ -36,6 +36,9 @@ async def tidy(
             for path in paths
             for check, _ in _STEPS
         }
+        # Ruff exits 2 when it can't load its config. That counts against a change only if it
+        # could load it before.
+        loaded = (await copy.exec((*_STEPS[0][0], *_FLAGS, "."))).exit_code != 2
         for path, content in changes.items():
             await copy.write_text(path, content)
         tidied = dict(changes)
@@ -44,11 +47,13 @@ async def tidy(
             for check, fix in _STEPS:
                 if clean[path, check]:
                     await _runs(copy, (*fix, *_FLAGS, path))
-            # Asked again after formatting. Exit 1 means findings; any other failure means
-            # ruff couldn't run, which says nothing about the file.
+            # Asked again after formatting. Exit 1 means findings; 2, a config the change
+            # broke. Anything else means ruff couldn't run, which says nothing about the file.
             check = _STEPS[0][0]
-            if clean[path, check] and (await copy.exec((*check, *_FLAGS, path))).exit_code == 1:
-                failing.append(path)
+            if clean[path, check]:
+                code = (await copy.exec((*check, *_FLAGS, path))).exit_code
+                if code == 1 or (code == 2 and loaded):
+                    failing.append(path)
             tidied[path] = (await copy.read_bytes(path)).decode("utf-8")
         return tidied, tuple(failing)
     except (SandboxError, UnicodeDecodeError):

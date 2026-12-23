@@ -1,6 +1,8 @@
 from collections.abc import Sequence
 from typing import cast
 
+import pytest
+
 from drydock.pipelines.tidy import tidy
 from drydock.sandbox.base import ExecResult, ExecSandbox
 
@@ -29,6 +31,10 @@ class FakeRuff:
     async def exec(self, argv: Sequence[str]) -> ExecResult:
         self.ran.append(tuple(argv))
         path = argv[-1]
+        if "invalid" in self.files.get("ruff.toml", ""):
+            return ExecResult(exit_code=2, stdout="", stderr="")
+        if path == ".":
+            return ExecResult(exit_code=0, stdout="", stderr="")
         # `stubborn` is a finding with no safe fix.
         unclean = "messy" in self.files[path] or "stubborn" in self.files[path]
         if "--check" in argv or (argv[1] == "check" and "--fix" not in argv):
@@ -93,3 +99,14 @@ async def test_findings_without_a_safe_fix_are_reported_only_for_clean_or_new_fi
     _, failing, _ = await run(files, changes)
 
     assert failing == ("app.py", "new.py")
+
+
+@pytest.mark.parametrize(("before", "failing"), [("", ("app.py",)), ("invalid", ())])
+async def test_a_config_the_change_breaks_is_reported(
+    before: str, failing: tuple[str, ...]
+) -> None:
+    files = {"ruff.toml": before, "app.py": "good\n"}
+
+    _, reported, _ = await run(files, {"app.py": "better\n", "ruff.toml": "invalid"})
+
+    assert reported == failing
