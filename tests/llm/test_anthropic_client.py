@@ -25,7 +25,7 @@ ENDPOINT = LLMEndpoint(
     provider="anthropic",
     protocol="anthropic",
     base_url=None,
-    api_key=SecretStr("test-not-a-real-key"),
+    api_key=SecretStr("test-not-a-real-key"),  # secret-scan: allow
     models=ANTHROPIC_MODELS,
 )
 READ_FILE = ToolDefinition(
@@ -369,7 +369,7 @@ def text_stream(text: str, model: str = OPUS) -> bytes:
 
 def client_with(handler: Any) -> AnthropicClient:
     sdk = anthropic.AsyncAnthropic(
-        api_key="test-not-a-real-key",
+        api_key="test-not-a-real-key",  # secret-scan: allow
         max_retries=0,
         http_client=anthropic.DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
     )

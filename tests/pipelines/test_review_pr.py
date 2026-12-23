@@ -325,14 +325,15 @@ def test_scrubbing_one_field_leaves_the_rest_of_the_report() -> None:
 
 async def test_a_credential_file_and_a_configured_secret_never_reach_the_model() -> None:
     diff = (
-        DIFF.replace("return a / b", 'token = "s3cr3t-configured-value"')
+        DIFF.replace("return a / b", 'token = "s3cr3t-configured-value"')  # secret-scan: allow
         + "diff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n@@ -0,0 +1 @@\n+PASSWORD=hunter2\n"
     )
+    source = 'def div(a, b):\n    token = "s3cr3t-configured-value"\n'  # secret-scan: allow
     spawner = Scripted()
 
     report = await review_pr(
         diff,
-        Repo({"calc.py": 'def div(a, b):\n    token = "s3cr3t-configured-value"\n'}),
+        Repo({"calc.py": source}),
         spawner,
         secrets=("s3cr3t-configured-value",),
     )
