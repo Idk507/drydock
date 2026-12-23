@@ -61,8 +61,9 @@ they are not benchmarks.
 | `fix`, `eval` | Run with a live model on the planted bugs | 10/10 VERIFIED (before the 2026-12-22 audit fixes) |
 | `review`, `eval-review` | Run with a live model on the original 10 cases | 6/6 caught, 3 false alarms, 8/10 incomplete; 3 incomplete after a later fix. No numbers for the 26-case set |
 | `fix --web`, `fix --resume` | Not run live end to end | None |
-| GitHub draft PRs and review comments | Fake GitHub only | None |
-| `steward`, `steward-serve` | Fakes only; not run against real GitHub or Docker | None |
+| `ship` | Run against real GitHub with a live model: it opened and reviewed [PR 44](https://github.com/Idk507/drydock/pull/44) | One run on a docs change: no findings |
+| `fix --open-pr` draft PRs | Fake GitHub only | None |
+| `steward`, `steward-serve` | One real dry run on PR 44: NOT_FIXED, because the sandbox image lacks this repo's dependencies. Pushing a fix is tested with fakes only | None |
 | `approvals` | Fakes only; observe mode | None |
 | `mcp-serve` | In-process fakes and a stdio tool listing; no real MCP host | None |
 | Plugins (JavaScript example) | Scripted model; its sandbox image was never built | None |
@@ -160,6 +161,17 @@ uv run drydock review --repo C:\path\to\checkout --github owner/name --pr 7 --po
 - `--depth quick` runs one reviewer; `deep` lets the checker run code in the sandbox.
 - `--previous runs\<id>\review.json` reports only what is new.
 - `--post` only comments. It exits 1 if something is important or the review is incomplete.
+
+### Ship a branch
+
+```powershell
+uv run drydock ship --repo C:\path\to\checkout           # dry run: shows what would be sent
+uv run drydock ship --repo C:\path\to\checkout --push    # push, open a draft PR, review it
+```
+
+It refuses the base branch, uncommitted changes, and commits that carry keys or credential files.
+It never force-pushes or merges. `--push` needs `GITHUB_TOKEN`; `--post` also puts the review on
+the PR as a comment. The review runs in Docker on the pushed commit.
 
 ### Triage and approvals
 
