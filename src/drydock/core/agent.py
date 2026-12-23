@@ -42,6 +42,10 @@ MIN_EXTRA_TOKENS = 1000  # below this, a second try isn't worth a request
 RETRY_OUTPUT_TOKENS = 16_000  # for the second try at a reply that was cut off
 MAX_LLM_RETRIES = 2
 RETRY_DELAY_S = 2.0
+CUT_OFF = (
+    "Your last reply was cut off by the length limit before it was usable. Think briefly and "
+    "act now: make one tool call, or finish with what you have."
+)
 REPEATED = "[same call, same result as before: repeating it will not show anything new]"
 
 
@@ -118,6 +122,7 @@ class _Run[T: FrozenModel]:
         self.turns = 0
         self.output_limit = agent.spec.max_output_tokens
         self.enlarged = False  # a cut-off reply raises the limit only once
+        self.hurried = False  # and after that is asked only once to be brief
         self.lost_call = False  # a call failed: it may be billed, with no usage to show
         self.wrapping_up = False  # a typed agent may now only submit
         self.seen: dict[tuple[str, str], str] = {}  # call -> the result it last gave
@@ -195,6 +200,12 @@ class _Run[T: FrozenModel]:
                 if not self.enlarged and self.output_limit < RETRY_OUTPUT_TOKENS:
                     self.enlarged, self.output_limit = True, RETRY_OUTPUT_TOKENS
                     self.messages.pop()
+                    continue
+                # A model that reasons can use up any limit. Asking for less thought helps
+                # where more room did not.
+                if not self.hurried:
+                    self.hurried = True
+                    self.messages[-1] = Message(role="user", text=CUT_OFF)
                     continue
                 return self._stop(
                     "error", f"the reply hit the {self.output_limit}-token output limit"

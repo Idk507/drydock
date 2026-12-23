@@ -144,7 +144,7 @@ async def test_dollar_budget() -> None:
 @pytest.mark.parametrize("stop_reason", ["refusal", "max_tokens"])
 async def test_refusal_and_truncation_are_errors(stop_reason: str) -> None:
     cut = FakeLLMClient.reply("partial", stop_reason=stop_reason)  # type: ignore[arg-type]
-    agent, _ = make([cut, cut])
+    agent, _ = make([cut, cut, cut])
 
     result = await agent.run("go")
 
@@ -160,6 +160,20 @@ async def test_a_cut_off_reply_is_dropped_and_asked_again_with_more_room() -> No
     assert result.stop_reason == "final"
     assert [request.max_tokens for request in client.requests] == [4096, 16_000]
     assert all("half an ans" not in (m.text or "") for m in client.requests[1].messages)
+
+
+async def test_a_reply_cut_off_at_the_larger_limit_is_asked_once_to_be_brief() -> None:
+    # A model that reasons can spend all 16000 tokens and say nothing.
+    cut = FakeLLMClient.reply("thinking", stop_reason="max_tokens")
+    agent, client = make([cut, cut, FakeLLMClient.reply("the answer")])
+
+    result = await agent.run("go")
+
+    assert result.stop_reason == "final"
+    assert [request.max_tokens for request in client.requests] == [4096, 16_000, 16_000]
+    assert "cut off" in (client.requests[2].messages[-1].text or "")
+    assert client.requests[2].tools == client.requests[0].tools  # it may still read
+    assert all(m.role != "assistant" for m in client.requests[2].messages)
 
 
 async def test_retryable_errors_are_retried() -> None:
@@ -275,7 +289,7 @@ async def test_lowering_the_limit_gives_up_and_never_loops() -> None:
 
     agent, client = make([cut, full, cut, cut])
     assert (await agent.run("go")).stop_reason == "error"
-    assert len(client.requests) == 3
+    assert len(client.requests) == 4
 
 
 async def test_the_model_is_told_when_its_last_reply_has_come() -> None:
