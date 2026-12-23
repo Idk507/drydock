@@ -22,11 +22,12 @@ _FLAGS = ("--no-cache", "--force-exclude", "--")  # "--": file names are not opt
 
 async def tidy(
     base: ExecSandbox, changes: Mapping[str, str], originals: Mapping[str, str]
-) -> dict[str, str]:
-    """`changes` as ruff leaves them. `originals` holds the old text of the files that existed."""
+) -> tuple[dict[str, str], tuple[str, ...]]:
+    """`changes` as ruff leaves them, and the files that were clean before (or are new) but
+    still fail `ruff check`. `originals` holds the old text of the files that existed."""
     paths = sorted(path for path in changes if path.endswith(".py"))
     if not paths or not await _uses_ruff(base, paths):
-        return dict(changes)
+        return dict(changes), ()
     copy = await base.snapshot()
     try:
         # Judged before anything is written over the old text.
@@ -38,14 +39,20 @@ async def tidy(
         for path, content in changes.items():
             await copy.write_text(path, content)
         tidied = dict(changes)
+        failing: list[str] = []
         for path in paths:
             for check, fix in _STEPS:
                 if clean[path, check]:
                     await _runs(copy, (*fix, *_FLAGS, path))
+            # Asked again after formatting. Exit 1 means findings; any other failure means
+            # ruff couldn't run, which says nothing about the file.
+            check = _STEPS[0][0]
+            if clean[path, check] and (await copy.exec((*check, *_FLAGS, path))).exit_code == 1:
+                failing.append(path)
             tidied[path] = (await copy.read_bytes(path)).decode("utf-8")
-        return tidied
+        return tidied, tuple(failing)
     except (SandboxError, UnicodeDecodeError):
-        return dict(changes)
+        return dict(changes), ()
     finally:
         await copy.close()
 

@@ -181,9 +181,8 @@ async def fix_issue(
         # Only the text given to tests.write counts, never what a command left on disk.
         if repro.test_path not in written:
             raise _Stop(f"{repro.test_path!r} was not written with tests.write")
-        content = (await tidy(base, {repro.test_path: written[repro.test_path]}, {}))[
-            repro.test_path
-        ]
+        tidied, _ = await tidy(base, {repro.test_path: written[repro.test_path]}, {})
+        content = tidied[repro.test_path]
         await base.write_text(repro.test_path, content)
         proof, proven = await _prove(base, repro.test_path)
         if not proven:

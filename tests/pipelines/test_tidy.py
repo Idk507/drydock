@@ -29,11 +29,12 @@ class FakeRuff:
     async def exec(self, argv: Sequence[str]) -> ExecResult:
         self.ran.append(tuple(argv))
         path = argv[-1]
-        unclean = "messy" in self.files[path]
+        # `stubborn` is a finding with no safe fix.
+        unclean = "messy" in self.files[path] or "stubborn" in self.files[path]
         if "--check" in argv or (argv[1] == "check" and "--fix" not in argv):
             return ExecResult(exit_code=int(unclean), stdout="", stderr="")
         self.files[path] = self.files[path].replace("messy", "tidy")
-        return ExecResult(exit_code=0, stdout="", stderr="")
+        return ExecResult(exit_code=int("stubborn" in self.files[path]), stdout="", stderr="")
 
     async def snapshot(self) -> "FakeRuff":
         copy = FakeRuff(self.files)
@@ -44,16 +45,19 @@ class FakeRuff:
         pass
 
 
-async def run(files: dict[str, str], changes: dict[str, str]) -> tuple[dict[str, str], FakeRuff]:
+async def run(
+    files: dict[str, str], changes: dict[str, str]
+) -> tuple[dict[str, str], tuple[str, ...], FakeRuff]:
     base = FakeRuff(files)
     originals = {path: text for path, text in files.items() if path in changes}
-    return await tidy(cast(ExecSandbox, base), changes, originals), base
+    tidied, failing = await tidy(cast(ExecSandbox, base), changes, originals)
+    return tidied, failing, base
 
 
 async def test_a_clean_file_and_a_new_one_are_left_clean() -> None:
     files = {"pyproject.toml": CONFIG, "app.py": "good\n"}
 
-    tidied, base = await run(files, {"app.py": "messy\n", "tests/test_new.py": "messy\n"})
+    tidied, _, base = await run(files, {"app.py": "messy\n", "tests/test_new.py": "messy\n"})
 
     assert tidied == {"app.py": "tidy\n", "tests/test_new.py": "tidy\n"}
     assert base.files == files  # only a copy was written to
@@ -62,13 +66,13 @@ async def test_a_clean_file_and_a_new_one_are_left_clean() -> None:
 async def test_a_file_that_was_already_unclean_is_not_restyled() -> None:
     files = {"ruff.toml": "", "app.py": "messy\n"}
 
-    tidied, _ = await run(files, {"app.py": "messy, changed\n"})
+    tidied, _, _ = await run(files, {"app.py": "messy, changed\n"})
 
     assert tidied == {"app.py": "messy, changed\n"}
 
 
 async def test_nothing_runs_in_a_repository_without_ruff() -> None:
-    tidied, base = await run({"pyproject.toml": "[project]\n"}, {"app.py": "messy\n"})
+    tidied, _, base = await run({"pyproject.toml": "[project]\n"}, {"app.py": "messy\n"})
 
     assert tidied == {"app.py": "messy\n"}
     assert not base.ran
@@ -77,6 +81,15 @@ async def test_nothing_runs_in_a_repository_without_ruff() -> None:
 async def test_a_config_in_a_folder_above_the_file_counts() -> None:
     files = {"pyproject.toml": "[project]\n", "pkg/ruff.toml": ""}
 
-    tidied, _ = await run(files, {"pkg/src/app.py": "messy\n"})
+    tidied, _, _ = await run(files, {"pkg/src/app.py": "messy\n"})
 
     assert tidied == {"pkg/src/app.py": "tidy\n"}
+
+
+async def test_findings_without_a_safe_fix_are_reported_only_for_clean_or_new_files() -> None:
+    files = {"ruff.toml": "", "app.py": "good\n", "old.py": "stubborn\n"}
+    changes = {"app.py": "stubborn\n", "old.py": "stubborn, changed\n", "new.py": "stubborn\n"}
+
+    _, failing, _ = await run(files, changes)
+
+    assert failing == ("app.py", "new.py")
