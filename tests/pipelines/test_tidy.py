@@ -120,3 +120,9 @@ async def test_the_config_is_found_however_the_toml_spells_it(config: str) -> No
     tidied, _, _ = await run({"pyproject.toml": config}, {"app.py": "messy\n"})
 
     assert tidied == {"app.py": "tidy\n"}
+
+
+async def test_stubs_are_tidied_too() -> None:
+    tidied, _, _ = await run({"ruff.toml": ""}, {"app.pyi": "messy\n"})
+
+    assert tidied == {"app.pyi": "tidy\n"}

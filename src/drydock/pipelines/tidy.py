@@ -26,7 +26,7 @@ async def tidy(
 ) -> tuple[dict[str, str], tuple[str, ...]]:
     """`changes` as ruff leaves them, and the files that were clean before (or are new) but
     still fail `ruff check`. `originals` holds the old text of the files that existed."""
-    paths = sorted(path for path in changes if path.endswith(".py"))
+    paths = sorted(path for path in changes if path.endswith((".py", ".pyi")))
     if not paths or not await _uses_ruff(base, paths):
         return dict(changes), ()
     copy = await base.snapshot()
