@@ -15,7 +15,10 @@ _TEST_PATH = re.compile(r"tests/(?:[A-Za-z0-9_]+/)*test_[A-Za-z0-9_]+\.py")
 
 
 class Repro(FrozenModel):
-    test_path: str
+    # Checked on submit, so a model that names the source file is told and can correct it.
+    test_path: str = Field(
+        pattern=f"^{_TEST_PATH.pattern}$", description="The test file you wrote with tests.write"
+    )
     explanation: str = Field(description="Why this test fails because of the reported bug")
 
 

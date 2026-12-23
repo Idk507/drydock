@@ -167,7 +167,8 @@ async def fix_issue(
         base = await sandbox.snapshot()
         written: dict[str, str] = {}
         writer = write_test_tool(sandbox, existing, written)
-        skills = tuple(dict.fromkeys((*REPRODUCER.skills, *plugins.reproducer_skills)))
+        # A plugin's guides first: models tend to load the first one that looks close.
+        skills = tuple(dict.fromkeys((*plugins.reproducer_skills, *REPRODUCER.skills)))
         repro = take(
             await spawner.spawn(
                 REPRODUCER.model_copy(update={"skills": skills}),

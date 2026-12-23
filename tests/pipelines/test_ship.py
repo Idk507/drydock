@@ -155,7 +155,7 @@ def test_refuses_main_detached_and_empty(work: Path) -> None:
         ("k.py", f'KEY = "{KEY}"\n', "add"),
         ("k.py", "ok\n", f"add\n\n- {KEY}"),
         (".env", "PASSWORD=hunter2\n", "add"),
-        ("k.py", "password = 'configured-secret'\n", "add"),
+        ("k.py", "password = 'configured-secret'\n", "add"),  # secret-scan: allow
     ],
 )
 def test_refuses_secrets(work: Path, name: str, text: str, message: str) -> None:
@@ -199,7 +199,13 @@ def test_reads_the_repository_from_the_remote(work: Path, url: str) -> None:
 
 
 def test_an_unknown_host_is_refused_without_showing_the_url(work: Path) -> None:
-    git(work, "remote", "set-url", "origin", "https://u:hunter2@example.invalid/o/r.git")
+    git(
+        work,
+        "remote",
+        "set-url",
+        "origin",
+        "https://u:hunter2@example.invalid/o/r.git",  # secret-scan: allow
+    )
 
     with pytest.raises(GitError) as refused:
         Checkout(work).github_slug("origin")

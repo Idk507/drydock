@@ -7,11 +7,13 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from pydantic import ValidationError
 from tests.eval.test_end_to_end import HostSandbox
 from typer.testing import CliRunner
 
 from drydock import cli
 from drydock.agents.fixer import HINTS, fixer_spec, write_file_tool
+from drydock.agents.reproducer import Repro
 from drydock.core.agent import SUBMIT_TOOL
 from drydock.core.blackboard import Blackboard
 from drydock.core.messages import ToolCall
@@ -185,13 +187,20 @@ async def fix_js_bug(tmp_path: Path, patch: str) -> tuple[FixReport, FakeLLMClie
     return report, client
 
 
+def test_a_repro_must_name_a_test_file_not_the_source() -> None:
+    with pytest.raises(ValidationError, match="test_path"):
+        Repro(test_path="src/math.js", explanation="e")
+
+
 needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
 
 
 @needs_node
 async def test_the_js_plugin_fixes_a_seeded_js_bug(tmp_path: Path) -> None:
-    report, _ = await fix_js_bug(tmp_path, FIXED)
+    report, client = await fix_js_bug(tmp_path, FIXED)
 
+    system = client.requests[3].messages[0].text or ""  # the reproducer's first request
+    assert system.index("- jest-repro:") < system.index("- python-pytest-repro:")
     assert report.stage == "VERIFIED", report.reason
     assert report.fix is not None and "+exports.add = (a, b) => a + b;" in report.fix.diff
     events = read_trace(tmp_path / "trace.jsonl")

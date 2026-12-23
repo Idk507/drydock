@@ -19,7 +19,11 @@ from drydock.integrations.mcp_client import (
 )
 
 KEY = "sk-" + "a" * 30
-CONFIG = McpServerConfig(name="docs", command=sys.executable, env={"TOKEN": "hunter2-hunter2"})
+CONFIG = McpServerConfig(
+    name="docs",
+    command=sys.executable,
+    env={"TOKEN": "hunter2-hunter2"},  # secret-scan: allow
+)
 
 
 def server() -> MCPServer:

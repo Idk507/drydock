@@ -250,7 +250,7 @@ async def test_configured_secrets_are_removed_from_tool_results() -> None:
     class Args(FrozenModel):
         pass
 
-    secret = "plain-looking-configured-value"
+    secret = "plain-looking-configured-value"  # secret-scan: allow
 
     @tool("leak", "returns a configured value")
     async def leak(args: Args) -> str:

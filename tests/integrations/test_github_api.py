@@ -11,7 +11,7 @@ from pydantic import SecretStr
 from drydock.core.trace import key_like
 from drydock.integrations.github_api import FileUpdate, GitHub, GitHubError, ReviewComment
 
-TOKEN = SecretStr("test-token-not-real")
+TOKEN = SecretStr("test-token-not-real")  # secret-scan: allow
 
 
 class Fake:
