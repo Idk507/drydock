@@ -67,7 +67,11 @@ PLACEHOLDER = re.compile(
     r"none|null|nil|true|false|todo|tbd|str|string|required|optional|<.*>|\[.*\]|your[-_ ].*|"
     r".*[-_ ]here|.*\.\.\.|%\w+%|\$[A-Za-z_(].*)$|\$\{|\{\w*\}|\{\{"
 )
-ENV_NAME = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$")
+# An upper-case value is a variable's name only if it says what it holds: `DB_PASSWORD` does,
+# `FZP3_TYR7_QP0F` doesn't.
+ENV_NAME = re.compile(
+    r"^(?=.*(?:^|_)(?:PASSWORD|PASSWD|PWD|SECRET|TOKEN|KEY)(?:_|$))[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$"
+)
 # In source code only quoted values are literals; anything bare is an expression.
 CODE_SUFFIXES = frozenset(
     {

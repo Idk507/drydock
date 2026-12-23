@@ -207,3 +207,10 @@ def test_a_prefixed_string_is_still_a_literal(prefix: str, tmp_path: Path) -> No
 
     assert done.returncode == 1 and "a.py" in done.stderr and "b.py" not in done.stderr
     assert value not in done.stdout + done.stderr
+
+
+def test_only_a_name_that_says_what_it_holds_is_a_reference() -> None:
+    script = load_script()
+
+    assert script.is_placeholder("NVIDIA_API_KEY")
+    assert not script.is_placeholder("FZP3_TYR7_QP0F")
