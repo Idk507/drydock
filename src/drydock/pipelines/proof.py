@@ -72,7 +72,7 @@ def is_proven(exit_code: int, stdout: str, nonce: str) -> bool:
 _MARK = "DRYDOCK-RESULTS"
 
 _SUITE = f"""
-import contextlib, io, json, os, sys
+import contextlib, io, json, os, re, sys
 import pytest  # before the repo is on sys.path, as above
 
 # A function, so the tag is no global that a test could read from __main__.
@@ -87,15 +87,18 @@ def run():
     class Results:
         def __init__(self):
             self.passed, self.failed, self.broken = set(), set(), set()
+            self.errors = []
 
         def pytest_collectreport(self, report):
             # A file that can't be imported runs no test, so it never shows up below.
             if report.failed:
                 self.broken.add(report.nodeid)
+                self.errors.append(str(report.longrepr))
 
         def pytest_runtest_logreport(self, report):
             if report.failed:
                 self.failed.add(report.nodeid)
+                self.errors.append(str(report.longrepr))  # an import may only happen here
             elif report.when == "call" and report.passed:
                 self.passed.add(report.nodeid)
 
@@ -107,11 +110,17 @@ def run():
     options = ["-q", "-p", "no:cacheprovider", "--continue-on-collection-errors"]
     with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
         code = pytest.main(options + paths, plugins=[results])
+    if code == 4:  # a conftest that can't be imported stops pytest before it collects anything
+        results.errors.append(sink.getvalue())
+    # Only pytest's own exception lines: a traceback also quotes the test's source.
+    pattern = r"(?m)^E\\s+ModuleNotFoundError: No module named '([A-Za-z_]\\w*)"
+    missing = set(re.findall(pattern, chr(10).join(results.errors)))
     found = dict(
         code=int(code),
         passed=sorted(results.passed - results.failed),
         failed=sorted(results.failed),
         broken=sorted(results.broken),
+        missing=sorted(missing),
     )
     out = sys.__stdout__
     out.write(chr(10) + "{_MARK} " + nonce + " " + json.dumps(found) + chr(10))
@@ -127,6 +136,7 @@ class SuiteResult(FrozenModel):
     passed: tuple[str, ...] = ()
     failed: tuple[str, ...] = ()
     broken: tuple[str, ...] = ()  # test files that could not be collected
+    missing: tuple[str, ...] = ()  # top-level modules that could not be imported
 
 
 def suite_command(tag_file: str, *paths: str, python: str = "python") -> list[str]:

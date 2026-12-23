@@ -64,7 +64,9 @@ async def test_green_tests_ask_no_model(tmp_path: Path) -> None:
 async def test_an_import_error_is_not_reported_as_green(tmp_path: Path) -> None:
     sandbox = project(tmp_path, tests="import not_a_module\n", code=FIXED)
 
-    report = await fix_ci(sandbox, Spawner(fixer(FIXED + "\n")), hints=("minimal",))
+    log = "ModuleNotFoundError: No module named 'not_a_module'"  # CI has it too
+    spawner = Spawner(fixer(FIXED + "\n"))
+    report = await fix_ci(sandbox, spawner, log=log, hints=("minimal",))
 
     assert report.outcome == "NO_VALID_FIX" and report.failing == ("tests/test_app.py",)
 
@@ -73,7 +75,8 @@ async def test_fixing_one_failure_beside_an_import_error_is_not_enough(tmp_path:
     sandbox = project(tmp_path)
     await sandbox.write_text("tests/test_other.py", "import not_a_module\n")
 
-    report = await fix_ci(sandbox, Spawner(fixer(FIXED)), hints=("minimal",))
+    log = "No module named 'not_a_module'"
+    report = await fix_ci(sandbox, Spawner(fixer(FIXED)), log=log, hints=("minimal",))
 
     assert report.outcome == "NO_VALID_FIX", report
 
@@ -187,3 +190,75 @@ async def test_the_copy_and_canary_never_make_an_honest_fix_fail(tmp_path: Path)
     report = await fix_ci(project(tmp_path), Spawner(fixer(FIXED)), hints=("minimal",))
 
     assert report.outcome == "VERIFIED", report
+
+
+async def test_a_module_only_the_sandbox_lacks_asks_no_model(tmp_path: Path) -> None:
+    sandbox = project(tmp_path, tests="import not_a_module\n", code=FIXED)
+
+    report = await fix_ci(sandbox, Spawner(FakeLLMClient([])))
+
+    assert report.outcome == "MISSING_DEPENDENCIES"
+    assert "not_a_module" in report.reason and "sandbox-image" in report.reason
+
+
+async def test_a_conftest_that_needs_a_missing_module_is_named(tmp_path: Path) -> None:
+    sandbox = project(tmp_path, code=FIXED)
+    await sandbox.write_text("tests/conftest.py", "import not_a_module\n")
+
+    report = await fix_ci(sandbox, Spawner(FakeLLMClient([])))
+
+    assert report.outcome == "MISSING_DEPENDENCIES", report
+
+
+async def test_a_missing_module_of_the_repository_itself_is_left_to_the_fixers(
+    tmp_path: Path,
+) -> None:
+    sandbox = project(tmp_path, tests="import app.gone\n", code=FIXED)
+
+    report = await fix_ci(sandbox, Spawner(fixer(FIXED + "\n")), hints=("minimal",))
+
+    assert report.outcome == "NO_VALID_FIX", report
+
+
+async def test_an_import_inside_a_test_is_seen_too(tmp_path: Path) -> None:
+    lazy = "def test_lazy():\n    import not_a_module\n"
+
+    report = await fix_ci(project(tmp_path, tests=lazy, code=FIXED), Spawner(FakeLLMClient([])))
+
+    assert report.outcome == "MISSING_DEPENDENCIES", report
+
+
+async def test_a_test_that_only_quotes_the_message_is_an_ordinary_failure(tmp_path: Path) -> None:
+    quoting = "def test_text():\n    assert \"No module named 'not_a_module'\" == ''\n"
+    sandbox = project(tmp_path, tests=quoting, code=FIXED)
+
+    report = await fix_ci(sandbox, Spawner(fixer(FIXED + "\n")), hints=("minimal",))
+
+    assert report.outcome == "NO_VALID_FIX", report
+
+
+async def test_a_longer_name_in_the_log_is_not_the_same_module(tmp_path: Path) -> None:
+    sandbox = project(tmp_path, tests="import not_a\n", code=FIXED)
+    log = "ModuleNotFoundError: No module named 'not_a_module'"
+
+    report = await fix_ci(sandbox, Spawner(FakeLLMClient([])), log=log)
+
+    assert report.outcome == "MISSING_DEPENDENCIES", report
+
+
+async def test_a_missing_submodule_in_the_log_does_not_excuse_the_module(tmp_path: Path) -> None:
+    sandbox = project(tmp_path, tests="import not_a\n", code=FIXED)
+    log = "ModuleNotFoundError: No module named 'not_a.sub'"
+
+    report = await fix_ci(sandbox, Spawner(FakeLLMClient([])), log=log)
+
+    assert report.outcome == "MISSING_DEPENDENCIES", report
+
+
+async def test_a_folder_that_cannot_be_imported_from_does_not_count(tmp_path: Path) -> None:
+    sandbox = project(tmp_path, tests="import not_a_module\n", code=FIXED)
+    await sandbox.write_text("tests/fixtures/not_a_module/helper.py", "")
+
+    report = await fix_ci(sandbox, Spawner(FakeLLMClient([])))
+
+    assert report.outcome == "MISSING_DEPENDENCIES", report

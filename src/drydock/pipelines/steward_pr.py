@@ -193,7 +193,7 @@ async def steward_pr(
 
     async with checkout(pull.head_sha) as sandbox:
         report = await fix_ci(sandbox, spawner, log=redact(log, secrets))
-    if report.outcome == "NOTHING_FAILS":
+    if report.outcome in ("NOTHING_FAILS", "MISSING_DEPENDENCIES"):  # no model was called
         state.refund(key, mode)
         return StewardResult(outcome="SKIPPED", reason=report.reason, report=report)
     if report.outcome != "VERIFIED" or report.fix is None:

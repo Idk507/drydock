@@ -45,6 +45,7 @@ from drydock.pipelines.review_pr import Depth, ReviewReport, render, review_pr, 
 from drydock.pipelines.triage_issue import TriageResult, triage_issue
 from drydock.sandbox.base import SandboxError
 from drydock.sandbox.docker_provider import DockerSandbox
+from drydock.sandbox.image import BASE_IMAGE, build_image
 from drydock.sandbox.local_unsafe import LocalUnsafeSandbox
 from drydock.sandbox.policy import SandboxPolicy
 from drydock.tools.fs import fs_tools
@@ -319,6 +320,22 @@ async def _fix(
         return await fix_issue(issue, sandbox, spawner, board, web=web, plugins=plugins)
     finally:
         await sandbox.close()
+
+
+@app.command(name="sandbox-image")
+def sandbox_image(
+    repo: Annotated[
+        Path, typer.Option(help="A checkout you trust, such as the base branch, with a uv.lock")
+    ] = Path(),
+    base: Annotated[str, typer.Option(help="Image to build on")] = BASE_IMAGE,
+    tag: Annotated[str, typer.Option(help="Name for the image [default: from its contents]")] = "",
+) -> None:
+    """Build a sandbox image holding a project's dependencies, for `--image`."""
+    try:
+        name = asyncio.run(build_image(repo, base=base, tag=tag))
+    except (SandboxError, OSError) as error:
+        _fail(str(error))
+    typer.echo(f"Built {name}. Use it with: --image {name}")
 
 
 @app.command(name="fix-ci")
