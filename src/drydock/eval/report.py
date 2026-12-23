@@ -35,6 +35,7 @@ class EvalRun(FrozenModel):
     run_id: str = ""
     created: str = ""
     provider: str = ""
+    variant: str = ""  # what was varied, e.g. "fixers=1, web off"
     results: tuple[CaseResult, ...] = ()
     reviews: tuple[ReviewResult, ...] = ()
 
@@ -208,7 +209,7 @@ def _page(title: str, body: str) -> str:
 
 def _about(run: EvalRun) -> str:
     command = "eval" if run.kind == "fix" else "eval-review"
-    parts = [f"drydock {command}", run.run_id, run.created, run.provider]
+    parts = [f"drydock {command}", run.run_id, run.created, run.provider, run.variant]
     return f"<p>{escape(' | '.join(p for p in parts if p))}</p>\n"
 
 
@@ -330,12 +331,14 @@ def new_eval_run(
     *,
     run_id: str,
     provider: str,
+    variant: str = "",
 ) -> EvalRun:
     return EvalRun(
         kind=kind,
         run_id=run_id,
         created=f"{datetime.now(UTC):%Y-%m-%d %H:%M UTC}",
         provider=provider,
+        variant=variant,
         results=tuple(r for r in results if isinstance(r, CaseResult)),
         reviews=tuple(r for r in results if isinstance(r, ReviewResult)),
     )

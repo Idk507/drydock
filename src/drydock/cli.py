@@ -618,6 +618,16 @@ def eval_command(
     ] = None,
     image: Annotated[str, typer.Option(help="Sandbox image")] = "drydock-sandbox",
     report: ReportOption = None,
+    fixers: Annotated[
+        int, typer.Option(min=1, max=len(HINTS), help="Fixers per case, to compare fan-out")
+    ] = len(HINTS),
+    web: Annotated[
+        bool,
+        typer.Option(
+            "--web",
+            help="Let fixers look up library docs (their questions are sent to Tavily)",
+        ),
+    ] = False,
 ) -> None:
     """Run `fix` on ten small planted bugs and report how many it really fixes.
     This calls your model many times: start with one --case."""
@@ -635,6 +645,9 @@ def eval_command(
     except (ConfigError, ValidationError) as error:
         _fail(str(error))
 
+    if web and settings.tavily_api_key is None:
+        _fail("--web needs TAVILY_API_KEY")
+    search = TavilyClient(settings.tavily_api_key) if web and settings.tavily_api_key else None
     secrets = _secret_values(settings)
     run_id = new_run_id()
     try:
@@ -647,6 +660,8 @@ def eval_command(
                     _metered(client, tracer, settings),
                     settings.runs_dir,
                     Path(workdir),
+                    hints=tuple(HINTS)[:fixers],
+                    web=search,
                 )
             )
     except OSError as error:
@@ -654,16 +669,24 @@ def eval_command(
     typer.echo(_printable(redact(summary(results), secrets)))
     typer.echo(f"trace: {tracer.path}", err=True)
     if report is not None:
-        _save_report("fix", results, report, tracer, settings, secrets)
+        variant = f"fixers={fixers}, web {'on' if web else 'off'}"
+        _save_report("fix", results, report, tracer, settings, secrets, variant)
 
 
 async def _eval(
-    cases: list[SeededBug], policy: SandboxPolicy, spawner: Spawner, runs_dir: Path, workdir: Path
+    cases: list[SeededBug],
+    policy: SandboxPolicy,
+    spawner: Spawner,
+    runs_dir: Path,
+    workdir: Path,
+    *,
+    hints: tuple[str, ...],
+    web: TavilyClient | None,
 ) -> list[CaseResult]:
     async def create(source: Path) -> DockerSandbox:
         return await DockerSandbox.create(source, policy)
 
-    return await evaluate(cases, create, spawner, runs_dir, workdir)
+    return await evaluate(cases, create, spawner, runs_dir, workdir, hints=hints, web=web)
 
 
 @app.command(name="eval-review")
@@ -741,10 +764,15 @@ def _save_report(
     tracer: Tracer,
     settings: Settings,
     secrets: list[str],
+    variant: str = "",
 ) -> None:
     assert tracer.path is not None
     run = new_eval_run(
-        kind, results, run_id=tracer.path.parent.name, provider=settings.llm_provider
+        kind,
+        results,
+        run_id=tracer.path.parent.name,
+        provider=settings.llm_provider,
+        variant=variant,
     )
     try:
         written = save_report(run, path, secrets)

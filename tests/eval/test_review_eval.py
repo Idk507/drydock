@@ -118,7 +118,7 @@ def test_precision_and_recall_are_not_invented_from_nothing() -> None:
 async def test_a_fixing_case_is_cut_off_past_the_time_limit(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    async def hang(*args: object) -> None:
+    async def hang(*args: object, **kwargs: object) -> None:
         await asyncio.sleep(60)
 
     monkeypatch.setattr(run, "evaluate_case", hang)

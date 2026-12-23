@@ -71,7 +71,8 @@ they are not benchmarks.
 | Docker sandbox | Conformance tests passed on real Docker | Not applicable |
 | `git.*` tools | Tested against real git; given to no agent | None |
 | OpenShell and MXC sandboxes | Not built | None |
-| SWE-bench-Lite run, ablations | Not done | None |
+| Ablation switches (`eval --fixers N`, `eval --web`) | Fake-model tests only; no ablation run yet | None |
+| SWE-bench-Lite run | Not done | None |
 
 The live provider used was NVIDIA (OpenAI-compatible). The Anthropic client has not been run live.
 

@@ -100,6 +100,24 @@ async def test_a_solved_case_is_resolved(tmp_path: Path, name: str) -> None:
     assert list(scratch.iterdir()) == []  # every sandbox was closed
 
 
+async def test_one_fixer_is_enough_for_a_fan_out_of_one(tmp_path: Path) -> None:
+    case = CASES[0]
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    async def create(source: Path) -> HostSandbox:
+        return HostSandbox(source, scratch)
+
+    # Replies for a single fixer: a second one would run out of script.
+    client = FakeLLMClient(script(case, case.fixed)[:-4])
+
+    [result] = await evaluate(
+        [case], create, Spawner(client), tmp_path / "runs", tmp_path / "w", hints=("minimal",)
+    )
+
+    assert result.resolved, result.reason
+
+
 async def test_an_unsolved_case_is_not(tmp_path: Path) -> None:
     case = CASES[0]
     scratch = tmp_path / "scratch"
