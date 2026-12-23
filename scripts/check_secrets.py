@@ -57,7 +57,8 @@ SEPARATOR = re.compile(
     r"""(?::[ \t]*(?:str|string|Final|SecretStr)\b[\w\[\] |.]*=|=>|:=|=(?!=)|:)[ \t]*"""
 )
 QUOTED = re.compile(
-    r"""(?:(?:SecretStr|str|String)?\([ \t]*){0,3}([rRbBuUfF]{0,2})(["'`])((?:\\.|(?!\2)[^\\])*)\2"""
+    r"""(?:(?:SecretStr|str|String)?\([ \t]*){0,3}"""  # `("...")`, `SecretStr("...")`
+    r"""([rRbBuUfF]{0,2})(["'`])((?:\\.|(?!\2)[^\\])*)\2"""
 )
 UNQUOTED_LINE = re.compile(r"""([^\s"'`#,;]+)[,;]?\s*(?:#.*)?$""")
 UNQUOTED_ENV = re.compile(r"""([^\s"'`#,;]+)""")
