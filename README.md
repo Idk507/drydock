@@ -61,7 +61,8 @@ they are not benchmarks.
 | `fix`, `eval` | Run with a live model on the planted bugs | 10/10 VERIFIED (before the 2026-12-22 audit fixes) |
 | `review`, `eval-review` | Run with a live model on the original 10 cases | 6/6 caught, 3 false alarms, 8/10 incomplete; 3 incomplete after a later fix. No numbers for the 26-case set |
 | `fix --web`, `fix --resume` | Not run live end to end | None |
-| GitHub draft PRs and review comments | Fake GitHub only | None |
+| `ship` | Run against real GitHub with a live model: it opened and reviewed [PR 44](https://github.com/Idk507/drydock/pull/44) | One run on a docs change: no findings |
+| `fix --open-pr` draft PRs | Fake GitHub only | None |
 | `steward`, `steward-serve` | Fakes only; not run against real GitHub or Docker | None |
 | `approvals` | Fakes only; observe mode | None |
 | `mcp-serve` | In-process fakes and a stdio tool listing; no real MCP host | None |
