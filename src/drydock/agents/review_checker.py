@@ -9,7 +9,7 @@ from drydock.agents.reviewer import Severity
 from drydock.core.agent import AgentSpec
 from drydock.core.messages import FrozenModel
 
-Basis = Literal["defect", "missing_test", "speculative"]
+Basis = Literal["defect", "missing_test", "speculative", "intended_change"]
 
 
 class Check(FrozenModel):
@@ -19,7 +19,9 @@ class Check(FrozenModel):
         "code do wrong, or a protection this change removed. missing_test: only that "
         "something is not tested. speculative: it depends on something you could not confirm, "
         "such as how an outside program behaves or a kind of input no caller passes, or it "
-        "asks for a protection the code never had, with no sign the input is untrusted"
+        "asks for a protection the code never had, with no sign the input is untrusted. "
+        "intended_change: the code now behaves differently, as the change meant it to, and you "
+        "found no crash, wrong result, removed protection or caller here that needs the old way"
     )
     severity: Severity  # the checker may lower or raise the reviewer's grade
     reason: str
@@ -35,6 +37,7 @@ Read the code it points at, its callers and its guards. Confirm it only if you c
 concrete evidence that the described situation can happen and misbehaves; otherwise reject it.
 A finding that is only a preference is rejected, and so is one that only might go wrong.
 Code that only lacks a test is not broken: that is never more than a nit.
+A change is meant to change behaviour, so behaving differently from before is not a defect.
 
 Deliverable: a Check, submitted with submit_result.
 

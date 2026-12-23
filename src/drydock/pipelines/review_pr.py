@@ -269,7 +269,7 @@ async def review_pr(
         cost += spent
         if verdict is None:
             problems.append(f"could not check {finding.path}:{finding.line} ({why})")
-        elif verdict.verdict == "rejected" or verdict.basis == "speculative":
+        elif verdict.verdict == "rejected" or verdict.basis in ("speculative", "intended_change"):
             rejected += 1
         else:
             inline = any(f.path == finding.path and finding.line in f.commentable for f in files)
