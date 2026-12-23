@@ -161,6 +161,17 @@ uv run drydock review --repo C:\path\to\checkout --github owner/name --pr 7 --po
 - `--previous runs\<id>\review.json` reports only what is new.
 - `--post` only comments. It exits 1 if something is important or the review is incomplete.
 
+### Ship a branch
+
+```powershell
+uv run drydock ship --repo C:\path\to\checkout           # dry run: shows what would be sent
+uv run drydock ship --repo C:\path\to\checkout --push    # push, open a draft PR, review it
+```
+
+It refuses the base branch, uncommitted changes, and commits that carry keys or credential files.
+It never force-pushes or merges. `--push` needs `GITHUB_TOKEN`; `--post` also puts the review on
+the PR as a comment. The review runs in Docker on the pushed commit.
+
 ### Triage and approvals
 
 ```powershell
