@@ -13,6 +13,7 @@ from uuid import uuid4
 from drydock.core.messages import FrozenModel
 from drydock.pipelines.forgery import make_controls, suspicious_lines
 from drydock.pipelines.proof import SuiteResult, new_tag_file, parse_results, suite_command
+from drydock.pipelines.tidy import tidy
 from drydock.sandbox.base import ExecSandbox, SandboxError
 
 BOM = chr(0xFEFF)  # the byte-order mark some Windows editors write
@@ -87,6 +88,9 @@ async def verify(
     files_before, unreadable = await _originals(base, changes)
     # Keep each file's line endings and byte-order mark: a model writes plain "\n".
     changes = {path: _like(files_before.get(path), text) for path, text in changes.items()}
+    failing_lint: tuple[str, ...] = ()
+    if not unreadable:
+        changes, failing_lint = await tidy(base, changes, files_before)
     diff, lines, files = _diff(files_before, changes)
 
     def attempt(reason: str = "") -> Attempt:
@@ -108,6 +112,8 @@ async def verify(
         return attempt(f"can't patch {unreadable}: it isn't readable UTF-8 text")
     if not files:
         return attempt("no source file was changed")
+    if failing_lint:
+        return attempt(f"ruff check fails on {', '.join(failing_lint)}")
     if set(changes) & {path.split("::")[0] for path in paths}:
         return attempt("it changes the failing test itself")
     if files > MAX_CHANGED_FILES or lines > MAX_CHANGED_LINES:

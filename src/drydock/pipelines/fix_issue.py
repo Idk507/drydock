@@ -26,6 +26,7 @@ from drydock.core.untrusted import fenced, without_hidden_comments
 from drydock.integrations.tavily_client import TavilyClient
 from drydock.pipelines.fixers import run_fixers
 from drydock.pipelines.proof import is_proven, new_tag_file, proof_command
+from drydock.pipelines.tidy import tidy
 from drydock.pipelines.verify import Attempt, best, measure_baseline
 from drydock.sandbox.base import ExecResult, ExecSandbox
 from drydock.tools.fs import fs_tools
@@ -180,7 +181,10 @@ async def fix_issue(
         # Only the text given to tests.write counts, never what a command left on disk.
         if repro.test_path not in written:
             raise _Stop(f"{repro.test_path!r} was not written with tests.write")
-        content = written[repro.test_path]
+        tidied, failing_lint = await tidy(base, {repro.test_path: written[repro.test_path]}, {})
+        if failing_lint:  # it is published with the fix, so it would turn CI red
+            raise _Stop(f"ruff check fails on {repro.test_path}, with no safe fix")
+        content = tidied[repro.test_path]
         await base.write_text(repro.test_path, content)
         proof, proven = await _prove(base, repro.test_path)
         if not proven:
