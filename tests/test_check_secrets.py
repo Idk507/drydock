@@ -214,3 +214,19 @@ def test_only_a_name_that_says_what_it_holds_is_a_reference() -> None:
 
     assert script.is_placeholder("NVIDIA_API_KEY")
     assert not script.is_placeholder("FZP3_TYR7_QP0F")
+
+
+@pytest.mark.parametrize("wrap", ['("{}")', 'SecretStr(("{}"))'])
+def test_a_parenthesized_literal_is_still_a_literal(wrap: str, tmp_path: Path) -> None:
+    repo = tmp_path / "r"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    value = "Zq9!" + "vT4kLm2x"
+    (repo / "a.py").write_text(f"password = {wrap.format(value)}\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+
+    done = subprocess.run(
+        [sys.executable, str(SCRIPT), "--tree"], cwd=repo, capture_output=True, text=True
+    )
+
+    assert done.returncode == 1 and value not in done.stdout + done.stderr
