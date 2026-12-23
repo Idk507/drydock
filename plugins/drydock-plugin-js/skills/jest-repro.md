@@ -1,6 +1,6 @@
 ---
 name: jest-repro
-description: Reproduce a JavaScript bug with a Jest-style assertion that Drydock can run and check.
+description: Load before writing a test for any JavaScript bug. The test is a pytest file that runs node.
 ---
 Drydock only accepts a pytest file, so write `tests/test_<name>.py` and let it run the JavaScript
 with node. Expect what you would in `expect(actual).toEqual(expected)`, written with `node:assert`:

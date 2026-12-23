@@ -5,6 +5,7 @@ and read it back with the same type, so a stale or wrong entry fails loudly.
 """
 
 from pathlib import Path
+from time import sleep
 from typing import Literal
 
 from pydantic import Field, JsonValue
@@ -38,6 +39,9 @@ _NEXT: dict[Stage, tuple[Stage, ...]] = {
     "NEEDS_INFO": (),
     "NO_VALID_FIX": (),
 }
+
+
+SWAP_TRIES = 10  # about a second in all
 
 
 class RunState(FrozenModel):
@@ -98,4 +102,16 @@ class Blackboard:
         # Write beside, then swap: a crash leaves the old state, never half a file.
         partial = self._path.with_suffix(".json.tmp")
         partial.write_text(self._state.model_dump_json(indent=2), encoding="utf-8")
-        partial.replace(self._path)
+        _swap(partial, self._path)
+
+
+def _swap(partial: Path, path: Path) -> None:
+    # Windows refuses to replace a file another program is reading (antivirus, an indexer,
+    # someone watching the run), which is over in a moment.
+    for attempt in range(SWAP_TRIES - 1):
+        try:
+            partial.replace(path)
+            return
+        except PermissionError:
+            sleep(0.02 * (attempt + 1))
+    partial.replace(path)

@@ -43,6 +43,7 @@ async def test_a_skill_is_loaded_on_demand_and_traced(tmp_path: Path) -> None:
     assert result.stop_reason == "final"
     system = client.requests[0].messages[0].text or ""
     assert GUIDE in system and body not in system  # offered, not yet loaded
+    assert "load it before you start" in system
     loaded = client.requests[1].messages[-1].tool_result
     assert loaded is not None and loaded.content == body
     events = [e for e in read_trace(tmp_path / "trace.jsonl") if e["kind"] == "skill_loaded"]

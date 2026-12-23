@@ -119,6 +119,23 @@ def test_blackboard_saves_and_resumes(tmp_path: Path) -> None:
     assert not list(tmp_path.glob("r1/*.tmp"))
 
 
+def test_blackboard_waits_for_a_reader_to_let_go_of_the_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    board = Blackboard.open(tmp_path, "r3")
+    replace, refusals = Path.replace, [PermissionError(), PermissionError()]
+
+    def busy(self: Path, target: Path) -> Path:
+        if refusals:
+            raise refusals.pop()  # what Windows does while another program reads `target`
+        return replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", busy)
+    board.advance("TRIAGED")
+
+    assert not refusals and Blackboard.open(tmp_path, "r3").stage == "TRIAGED"
+
+
 def test_blackboard_refuses_skipping_stages(tmp_path: Path) -> None:
     board = Blackboard.open(tmp_path, "r2")
 
