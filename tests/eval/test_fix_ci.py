@@ -218,3 +218,20 @@ async def test_a_missing_module_of_the_repository_itself_is_left_to_the_fixers(
     report = await fix_ci(sandbox, Spawner(fixer(FIXED + "\n")), hints=("minimal",))
 
     assert report.outcome == "NO_VALID_FIX", report
+
+
+async def test_an_import_inside_a_test_is_seen_too(tmp_path: Path) -> None:
+    lazy = "def test_lazy():\n    import not_a_module\n"
+
+    report = await fix_ci(project(tmp_path, tests=lazy, code=FIXED), Spawner(FakeLLMClient([])))
+
+    assert report.outcome == "MISSING_DEPENDENCIES", report
+
+
+async def test_a_test_that_only_quotes_the_message_is_an_ordinary_failure(tmp_path: Path) -> None:
+    quoting = "def test_text():\n    assert \"No module named 'not_a_module'\" == ''\n"
+    sandbox = project(tmp_path, tests=quoting, code=FIXED)
+
+    report = await fix_ci(sandbox, Spawner(fixer(FIXED + "\n")), hints=("minimal",))
+
+    assert report.outcome == "NO_VALID_FIX", report

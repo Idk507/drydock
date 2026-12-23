@@ -98,6 +98,7 @@ def run():
         def pytest_runtest_logreport(self, report):
             if report.failed:
                 self.failed.add(report.nodeid)
+                self.errors.append(str(report.longrepr))  # an import may only happen here
             elif report.when == "call" and report.passed:
                 self.passed.add(report.nodeid)
 
@@ -111,8 +112,9 @@ def run():
         code = pytest.main(options + paths, plugins=[results])
     if code == 4:  # a conftest that can't be imported stops pytest before it collects anything
         results.errors.append(sink.getvalue())
-    pattern = "No module named '([A-Za-z_][A-Za-z0-9_]*)"
-    missing = set(re.findall(pattern, " ".join(results.errors)))
+    # Only pytest's own exception lines: a traceback also quotes the test's source.
+    pattern = r"(?m)^E\\s+ModuleNotFoundError: No module named '([A-Za-z_]\\w*)"
+    missing = set(re.findall(pattern, chr(10).join(results.errors)))
     found = dict(
         code=int(code),
         passed=sorted(results.passed - results.failed),
@@ -134,7 +136,7 @@ class SuiteResult(FrozenModel):
     passed: tuple[str, ...] = ()
     failed: tuple[str, ...] = ()
     broken: tuple[str, ...] = ()  # test files that could not be collected
-    missing: tuple[str, ...] = ()  # top-level modules that collection could not import
+    missing: tuple[str, ...] = ()  # top-level modules that could not be imported
 
 
 def suite_command(tag_file: str, *paths: str, python: str = "python") -> list[str]:
