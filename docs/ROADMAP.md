@@ -115,3 +115,4 @@ web-research ablation: research on vs off)
 | 2026-12-23 | 7.3 (live) | core/agent.py | 26 review cases: 19/20 caught, 1 false alarm, 1 incomplete; one run (PR 52). |
 | 2026-12-23 | 8 (live) | pipelines/tidy.py | `steward --push` and `fix --open-pr` produced correct fixes on real GitHub, but CI failed on ruff; fixers now tidy with ruff (PR 53). Not rerun live. |
 | 2026-12-23 | 9.2 (ablation switches) | eval/run.py, eval/report.py, cli.py (`eval`) | `eval --fixers 1..3` and `eval --web`; the report header records the variant, so two saved runs can be compared. Fake-model tests only: **no ablation numbers yet**. |
+| 2026-12-23 | 9.1 | eval/swebench_lite.py | Runner for a fixed 50-instance subset of a user-supplied SWE-bench-Lite JSONL, clones and images; HTML/CSV/JSON report; `--gold` checks an image without a model. django, sympy and pytest are left out. Tested with a toy repo and fakes only: **no Docker run, no dataset run, no numbers**. |

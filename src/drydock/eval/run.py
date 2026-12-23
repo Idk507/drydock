@@ -42,7 +42,7 @@ class CaseResult(FrozenModel):
     reached: tuple[str, ...] | None = None  # the stages the run got through
 
 
-class _History(Blackboard):
+class History(Blackboard):
     """Remembers the way: the last stage alone does not say where a run stopped."""
 
     def __init__(self, state: RunState, path: Path | None = None) -> None:
@@ -73,8 +73,8 @@ async def evaluate_case(
         metered = MeteredSpawner(
             spawner.client, spawner.tracer, hooks=spawner.hooks, skills=spawner.skills
         )
-    board = _History.open(runs_dir, new_run_id())
-    assert isinstance(board, _History)
+    board = History.open(runs_dir, new_run_id())
+    assert isinstance(board, History)
     try:
         sandbox = await create(repo)
         try:
@@ -103,7 +103,7 @@ async def evaluate_case(
         # An error here must not lose what the run already cost.
         try:
             case.write(fixed)
-            if not await _git_apply(fixed, report.fix.diff):
+            if not await git_apply(fixed, report.fix.diff):
                 reason = "the patch does not apply"
             elif not await _passes_hidden_check(case, fixed, create):
                 reason = "verified, but fails the hidden check"
@@ -174,7 +174,7 @@ def summary(results: Sequence[CaseResult]) -> str:
     return "\n".join(lines)
 
 
-async def _git_apply(root: Path, diff: str) -> bool:
+async def git_apply(root: Path, diff: str) -> bool:
     process = await asyncio.create_subprocess_exec(
         "git",
         "-c",
