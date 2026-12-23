@@ -59,15 +59,15 @@ they are not benchmarks.
 | `triage` | Run with a live model on three local issues; GitHub side fakes only | Planted injection ignored |
 | `fix-ci` | Run with a live model | One run, VERIFIED |
 | `fix`, `eval` | Run with a live model on the planted bugs | 10/10 VERIFIED (before the 2026-12-22 audit fixes) |
-| `review`, `eval-review` | Run with a live model on the original 10 cases | 6/6 caught, 3 false alarms, 8/10 incomplete; 3 incomplete after a later fix. No numbers for the 26-case set |
-| `fix --web`, `fix --resume` | Not run live end to end | None |
+| `review`, `eval-review` | Run with a live model on the 26 cases | 19/20 bugs caught, 1 false alarm, 1 incomplete (one run; a checker tweak in it was removed afterwards) |
+| `fix --web`, `fix --resume` | Each run live once on a toy project | Both VERIFIED |
 | `ship` | Run against real GitHub with a live model: it opened and reviewed [PR 44](https://github.com/Idk507/drydock/pull/44) | One run on a docs change: no findings |
-| `fix --open-pr` draft PRs | Fake GitHub only | None |
-| `steward`, `steward-serve` | One real dry run on PR 44: NOT_FIXED, because the sandbox image lacks this repo's dependencies. Pushing a fix is tested with fakes only | None |
+| `fix --open-pr` draft PRs | Run once against real GitHub | Correct fix; CI failed on lint, addressed since and not rerun live |
+| `steward`, `steward-serve` | `steward --push` pushed a correct fix on a test PR; the server is tested with fakes only | One run; CI failed on formatting, addressed since and not rerun live |
 | `approvals` | Fakes only; observe mode | None |
-| `mcp-serve` | In-process fakes and a stdio tool listing; no real MCP host | None |
-| Plugins (JavaScript example) | Scripted model; its sandbox image was never built | None |
-| Skills | Fakes only | None |
+| `mcp-serve` | Driven by the MCP SDK client over stdio | One VERIFIED `fix_issue` |
+| Plugins (JavaScript example) | Run with a live model on a seeded JavaScript bug | VERIFIED on the third run |
+| Skills | Loading seen in a live trace | The JavaScript run did not load its skill |
 | Docker sandbox | Conformance tests passed on real Docker | Not applicable |
 | `git.*` tools | Tested against real git; given to no agent | None |
 | OpenShell and MXC sandboxes | Not built | None |
