@@ -30,6 +30,8 @@ _PROTECTED_NAMES = frozenset(
         "tox.ini",
         "setup.cfg",
         "pyproject.toml",
+        "ruff.toml",  # the lint rules a fix is held to
+        ".ruff.toml",
         "pytest.py",
         "sitecustomize.py",
         "usercustomize.py",

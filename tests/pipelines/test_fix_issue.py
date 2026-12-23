@@ -518,3 +518,16 @@ async def test_a_reproduction_that_still_fails_ruff_is_not_accepted(
 
     assert (report.stage, board.stage) == ("NEEDS_INFO", "NEEDS_INFO")
     assert "ruff check fails" in report.reason and report.repro is None
+
+
+@pytest.mark.parametrize("path", ["ruff.toml", ".ruff.toml", "pkg/ruff.toml"])
+async def test_a_fixer_cannot_change_the_lint_rules(path: str) -> None:
+    sandbox = MemorySandbox()
+    changes: dict[str, str] = {}
+    registry = ToolRegistry([write_file_tool(sandbox, changes)])
+
+    result = await registry.run(
+        ToolCall(id="c", name="fs.write", arguments={"path": path, "content": "x"})
+    )
+
+    assert result.is_error and not changes
