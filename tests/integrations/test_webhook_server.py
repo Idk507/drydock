@@ -19,7 +19,7 @@ from drydock.config import Settings
 from drydock.integrations.webhook_server import create_app, signature_matches
 from drydock.pipelines.steward_pr import StewardState
 
-SECRET = "test-secret-not-real"
+SECRET = "test-secret-not-real"  # secret-scan: allow
 
 
 def sign(body: bytes, secret: str = SECRET) -> str:
@@ -200,7 +200,7 @@ def test_serve_refuses_to_start_without_a_webhook_secret(
 ) -> None:
     settings = Settings(
         llm_provider="anthropic",
-        anthropic_api_key="test-not-real",
+        anthropic_api_key="test-not-real",  # secret-scan: allow
         github_webhook_secret=None,
         runs_dir=tmp_path,
         _env_file=None,
