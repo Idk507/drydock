@@ -13,6 +13,7 @@ from uuid import uuid4
 from drydock.core.messages import FrozenModel
 from drydock.pipelines.forgery import make_controls, suspicious_lines
 from drydock.pipelines.proof import SuiteResult, new_tag_file, parse_results, suite_command
+from drydock.pipelines.tidy import tidy
 from drydock.sandbox.base import ExecSandbox, SandboxError
 
 BOM = chr(0xFEFF)  # the byte-order mark some Windows editors write
@@ -87,6 +88,8 @@ async def verify(
     files_before, unreadable = await _originals(base, changes)
     # Keep each file's line endings and byte-order mark: a model writes plain "\n".
     changes = {path: _like(files_before.get(path), text) for path, text in changes.items()}
+    if not unreadable:
+        changes = await tidy(base, changes, files_before)
     diff, lines, files = _diff(files_before, changes)
 
     def attempt(reason: str = "") -> Attempt:
