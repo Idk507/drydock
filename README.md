@@ -193,6 +193,16 @@ uv run drydock steward --github owner/name --pr 12 --push    # commit, push, com
 uv run drydock steward-serve --github owner/name
 ```
 
+The sandbox has no network, so tests that import third-party packages need an image that holds
+them. Build one for a uv project from a checkout you trust, then pass it as `--image`:
+
+```powershell
+git -C C:\path\to\checkout switch main
+uv run drydock sandbox-image --repo C:\path\to\checkout
+```
+
+Without it, `fix-ci` and `steward` stop before calling a model and name the missing modules.
+
 It fixes failing pytest tests on a PR. Read [`docs/GITHUB_APP.md`](docs/GITHUB_APP.md) before using
 `--push`. GitHub commands that write, and private repositories, need `GITHUB_TOKEN`.
 

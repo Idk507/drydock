@@ -15,7 +15,9 @@ from drydock.pipelines.fixers import run_fixers
 from drydock.pipelines.verify import Attempt, Baseline, best, run_suite
 from drydock.sandbox.base import ExecSandbox
 
-Outcome = Literal["VERIFIED", "NO_VALID_FIX", "NOTHING_FAILS", "CANNOT_JUDGE"]
+Outcome = Literal[
+    "VERIFIED", "NO_VALID_FIX", "NOTHING_FAILS", "CANNOT_JUDGE", "MISSING_DEPENDENCIES"
+]
 MAX_NAMED = 50
 # Each name is a command line argument, and Windows allows about 32,000 characters.
 MAX_ARGUMENT_CHARS = 25_000
@@ -46,6 +48,16 @@ async def fix_ci(
     second = await run_suite(sandbox, {})
     if first is None or second is None:
         return CiReport(outcome="CANNOT_JUDGE", reason="the tests did not report results")
+    # Modules the repository doesn't hold are the image's to provide: no patch can add them.
+    wanted = {*first.missing, *second.missing}
+    # If CI's own log has the same error, it is the code's fault and worth fixing.
+    wanted = {name for name in wanted if f"No module named '{name}" not in log}
+    if absent := await _not_in_repo(sandbox, wanted):
+        why = (
+            f"the sandbox image lacks modules the tests import: {', '.join(absent[:10])}. "
+            "Build one with `drydock sandbox-image` and pass it as --image"
+        )
+        return CiReport(outcome="MISSING_DEPENDENCIES", reason=why)
     # A file that can't be imported is as red as a failing test.
     red_first, red_second = {*first.failed, *first.broken}, {*second.failed, *second.broken}
     failing = sorted(red_first & red_second)
@@ -99,3 +111,15 @@ async def fix_ci(
         attempts=attempts,
         cost_usd=cost,
     )
+
+
+async def _not_in_repo(sandbox: ExecSandbox, modules: set[str]) -> list[str]:
+    """Those of `modules` that no folder or `.py` file of the repository could provide."""
+    if not modules:
+        return []
+    held: set[str] = set()
+    for path in await sandbox.list_files():
+        parts = path.split("/")
+        held.update(parts[:-1])
+        held.add(parts[-1].removesuffix(".py"))
+    return sorted(modules - held)
