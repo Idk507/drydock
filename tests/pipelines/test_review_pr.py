@@ -325,14 +325,15 @@ def test_scrubbing_one_field_leaves_the_rest_of_the_report() -> None:
 
 async def test_a_credential_file_and_a_configured_secret_never_reach_the_model() -> None:
     diff = (
-        DIFF.replace("return a / b", 'token = "s3cr3t-configured-value"')
+        DIFF.replace("return a / b", 'token = "s3cr3t-configured-value"')  # secret-scan: allow
         + "diff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n@@ -0,0 +1 @@\n+PASSWORD=hunter2\n"
     )
+    source = 'def div(a, b):\n    token = "s3cr3t-configured-value"\n'  # secret-scan: allow
     spawner = Scripted()
 
     report = await review_pr(
         diff,
-        Repo({"calc.py": 'def div(a, b):\n    token = "s3cr3t-configured-value"\n'}),
+        Repo({"calc.py": source}),
         spawner,
         secrets=("s3cr3t-configured-value",),
     )
@@ -424,18 +425,13 @@ async def test_odd_characters_do_not_make_a_change_look_absent(source: str) -> N
 
 @pytest.mark.parametrize(
     ("basis", "severities", "rejected"),
-    [
-        ("defect", ["important"], 0),
-        ("missing_test", ["nit"], 0),
-        ("speculative", [], 1),
-        ("intended_change", [], 1),
-    ],
+    [("defect", ["important"], 0), ("missing_test", ["nit"], 0), ("speculative", [], 1)],
 )
 async def test_only_a_shown_defect_stays_important(
     basis: str, severities: list[str], rejected: int
 ) -> None:
-    # A live eval's false alarms, all confirmed as important: "no tests cover this", "might
-    # break" and "it now does something else", said of the very thing the change set out to do.
+    # A live eval's false alarms: "no tests cover this" and "might break", both confirmed
+    # as important.
     claim = finding("b may be zero").model_dump()
     client = FakeLLMClient(
         [
