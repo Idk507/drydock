@@ -14,11 +14,13 @@ from tempfile import mkdtemp
 from typing import Any
 
 import pytest
+from pydantic import SecretStr
 
 from drydock.core.agent import SUBMIT_TOOL
 from drydock.core.subagent import Spawner
 from drydock.eval.run import evaluate, summary
 from drydock.eval.seeded_bugs import CASES, SeededBug
+from drydock.integrations.tavily_client import TavilyClient
 from drydock.llm.client import LLMResponse
 from drydock.llm.fake import FakeLLMClient
 from drydock.sandbox.base import ExecResult, SandboxError
@@ -100,6 +102,24 @@ async def test_a_solved_case_is_resolved(tmp_path: Path, name: str) -> None:
     assert list(scratch.iterdir()) == []  # every sandbox was closed
 
 
+async def test_one_fixer_is_enough_for_a_fan_out_of_one(tmp_path: Path) -> None:
+    case = CASES[0]
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    async def create(source: Path) -> HostSandbox:
+        return HostSandbox(source, scratch)
+
+    # Replies for a single fixer: a second one would run out of script.
+    client = FakeLLMClient(script(case, case.fixed)[:-4])
+
+    [result] = await evaluate(
+        [case], create, Spawner(client), tmp_path / "runs", tmp_path / "w", hints=("minimal",)
+    )
+
+    assert result.resolved, result.reason
+
+
 async def test_an_unsolved_case_is_not(tmp_path: Path) -> None:
     case = CASES[0]
     scratch = tmp_path / "scratch"
@@ -177,3 +197,31 @@ async def test_an_unpriced_model_is_not_reported_as_free(tmp_path: Path) -> None
 
     text = summary(results)
     assert "$0.0000" not in text and text.endswith("cost unknown")
+
+
+async def test_every_case_gets_its_own_web_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A client holds one run's search budget: shared, later cases would get no results.
+    seen: list[object] = []
+
+    async def fake_fix_issue(*args: object, web: object = None, **kwargs: object) -> None:
+        seen.append(web)
+        raise SandboxError("stop here")
+
+    async def create(source: Path) -> HostSandbox:
+        return HostSandbox(source, tmp_path)
+
+    monkeypatch.setattr("drydock.eval.run.fix_issue", fake_fix_issue)
+
+    await evaluate(
+        CASES[:2],
+        create,
+        Spawner(FakeLLMClient([])),
+        tmp_path / "runs",
+        tmp_path / "w",
+        web=lambda: TavilyClient(SecretStr("k")),
+    )
+
+    assert len(seen) == 2 and seen[0] is not seen[1]
+    assert all(isinstance(client, TavilyClient) for client in seen)

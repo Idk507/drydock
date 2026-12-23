@@ -9,11 +9,13 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 
+from drydock.agents.fixer import HINTS
 from drydock.core.blackboard import Blackboard, RunState, Stage
 from drydock.core.messages import FrozenModel
 from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.trace import new_run_id
 from drydock.eval.seeded_bugs import HIDDEN_TEST, SeededBug
+from drydock.integrations.tavily_client import TavilyClient
 from drydock.llm.client import LLMError
 from drydock.llm.pricing import cost_text
 from drydock.pipelines.fix_issue import fix_issue
@@ -24,6 +26,8 @@ GRACE_S = 120.0  # past the time limit, before a case is cut off
 
 # A sandbox holding a copy of the given folder.
 SandboxFactory = Callable[[Path], Awaitable[ExecSandbox]]
+# A new web client: each one holds the search budget and cache of a single run.
+WebFactory = Callable[[], TavilyClient]
 
 
 class CaseResult(FrozenModel):
@@ -51,7 +55,14 @@ class _History(Blackboard):
 
 
 async def evaluate_case(
-    case: SeededBug, create: SandboxFactory, spawner: Spawner, runs_dir: Path, workdir: Path
+    case: SeededBug,
+    create: SandboxFactory,
+    spawner: Spawner,
+    runs_dir: Path,
+    workdir: Path,
+    *,
+    hints: tuple[str, ...] = tuple(HINTS),
+    web: WebFactory | None = None,
 ) -> CaseResult:
     started = time.monotonic()
     repo = workdir / case.name
@@ -67,7 +78,9 @@ async def evaluate_case(
     try:
         sandbox = await create(repo)
         try:
-            report = await fix_issue(case.issue, sandbox, metered, board)
+            report = await fix_issue(
+                case.issue, sandbox, metered, board, hints=hints, web=web() if web else None
+            )
         finally:
             await sandbox.close()
     except (LLMError, SandboxError, OSError) as error:
@@ -117,6 +130,9 @@ async def evaluate(
     spawner: Spawner,
     runs_dir: Path,
     workdir: Path,
+    *,
+    hints: tuple[str, ...] = tuple(HINTS),
+    web: WebFactory | None = None,
 ) -> list[CaseResult]:
     """One case at a time, so costs stay readable. A case that errors counts as unresolved."""
     results: list[CaseResult] = []
@@ -126,7 +142,11 @@ async def evaluate(
         try:
             # Agents stop themselves at the limit; this also ends the test runs between them.
             async with asyncio.timeout(None if seconds is None else seconds + GRACE_S):
-                results.append(await evaluate_case(case, create, spawner, runs_dir, workdir))
+                results.append(
+                    await evaluate_case(
+                        case, create, spawner, runs_dir, workdir, hints=hints, web=web
+                    )
+                )
         except (LLMError, SandboxError, OSError, TimeoutError) as error:
             results.append(
                 CaseResult(

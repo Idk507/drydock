@@ -166,7 +166,9 @@ def test_fix_refuses_a_bad_image_name(
 def test_eval_runs_the_chosen_case(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[str] = []
 
-    async def fake_evaluate(cases: list[SeededBug], *args: object) -> list[CaseResult]:
+    async def fake_evaluate(
+        cases: list[SeededBug], *args: object, **kwargs: object
+    ) -> list[CaseResult]:
         seen.extend(case.name for case in cases)
         return [CaseResult(name=cases[0].name, stage="VERIFIED", resolved=True)]
 
@@ -180,7 +182,9 @@ def test_eval_runs_the_chosen_case(repo: Path, monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_eval_writes_a_report(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    async def fake_evaluate(cases: list[SeededBug], *args: object) -> list[CaseResult]:
+    async def fake_evaluate(
+        cases: list[SeededBug], *args: object, **kwargs: object
+    ) -> list[CaseResult]:
         return [CaseResult(name=cases[0].name, stage="VERIFIED", resolved=True)]
 
     use(monkeypatch, FakeLLMClient([]))
@@ -192,6 +196,40 @@ def test_eval_writes_a_report(repo: Path, monkeypatch: pytest.MonkeyPatch) -> No
     assert result.exit_code == 0
     assert out.is_file() and out.with_suffix(".json").is_file()
     assert out.with_suffix(".csv").is_file()
+
+
+def test_eval_passes_the_fan_out_and_labels_the_report(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, object] = {}
+
+    async def fake_evaluate(
+        cases: list[SeededBug], *args: object, **kwargs: object
+    ) -> list[CaseResult]:
+        seen.update(kwargs)
+        return [CaseResult(name=cases[0].name, stage="VERIFIED", resolved=True)]
+
+    use(monkeypatch, FakeLLMClient([]))
+    monkeypatch.setattr(cli, "evaluate", fake_evaluate)
+    out = repo.parent / "one.html"
+
+    result = runner.invoke(
+        cli.app, ["eval", "--case", "median", "--fixers", "1", "--report", str(out)]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert seen == {"hints": ("minimal",), "web": None}
+    assert "fixers=1, web off" in out.read_text(encoding="utf-8")
+
+
+def test_eval_web_needs_a_key(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    use(monkeypatch, FakeLLMClient([]))
+    monkeypatch.setenv("TAVILY_API_KEY", "")
+    monkeypatch.setattr(cli, "evaluate", None)  # would fail if reached
+
+    result = runner.invoke(cli.app, ["eval", "--case", "median", "--web"])
+
+    assert result.exit_code == 2 and "TAVILY_API_KEY" in result.output
 
 
 def test_eval_refuses_a_bad_report_path_before_running(
