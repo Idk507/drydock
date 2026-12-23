@@ -30,7 +30,7 @@ from drydock.core.trace import Tracer, new_run_id, redact
 from drydock.eval.report import check_report_path, new_eval_run, save_report
 from drydock.eval.review_cases import REVIEW_CASES, ReviewCase
 from drydock.eval.review_run import ReviewResult, evaluate_reviews, review_summary
-from drydock.eval.run import CaseResult, evaluate, summary
+from drydock.eval.run import CaseResult, WebFactory, evaluate, summary
 from drydock.eval.seeded_bugs import CASES, SeededBug
 from drydock.integrations.github_api import GitHub, GitHubError
 from drydock.integrations.tavily_client import TavilyClient
@@ -647,7 +647,8 @@ def eval_command(
 
     if web and settings.tavily_api_key is None:
         _fail("--web needs TAVILY_API_KEY")
-    search = TavilyClient(settings.tavily_api_key) if web and settings.tavily_api_key else None
+    key = settings.tavily_api_key if web else None
+    search = (lambda: TavilyClient(key)) if key else None
     secrets = _secret_values(settings)
     run_id = new_run_id()
     try:
@@ -681,7 +682,7 @@ async def _eval(
     workdir: Path,
     *,
     hints: tuple[str, ...],
-    web: TavilyClient | None,
+    web: WebFactory | None,
 ) -> list[CaseResult]:
     async def create(source: Path) -> DockerSandbox:
         return await DockerSandbox.create(source, policy)

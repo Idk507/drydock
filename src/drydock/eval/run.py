@@ -26,6 +26,8 @@ GRACE_S = 120.0  # past the time limit, before a case is cut off
 
 # A sandbox holding a copy of the given folder.
 SandboxFactory = Callable[[Path], Awaitable[ExecSandbox]]
+# A new web client: each one holds the search budget and cache of a single run.
+WebFactory = Callable[[], TavilyClient]
 
 
 class CaseResult(FrozenModel):
@@ -60,7 +62,7 @@ async def evaluate_case(
     workdir: Path,
     *,
     hints: tuple[str, ...] = tuple(HINTS),
-    web: TavilyClient | None = None,
+    web: WebFactory | None = None,
 ) -> CaseResult:
     started = time.monotonic()
     repo = workdir / case.name
@@ -76,7 +78,9 @@ async def evaluate_case(
     try:
         sandbox = await create(repo)
         try:
-            report = await fix_issue(case.issue, sandbox, metered, board, hints=hints, web=web)
+            report = await fix_issue(
+                case.issue, sandbox, metered, board, hints=hints, web=web() if web else None
+            )
         finally:
             await sandbox.close()
     except (LLMError, SandboxError, OSError) as error:
@@ -128,7 +132,7 @@ async def evaluate(
     workdir: Path,
     *,
     hints: tuple[str, ...] = tuple(HINTS),
-    web: TavilyClient | None = None,
+    web: WebFactory | None = None,
 ) -> list[CaseResult]:
     """One case at a time, so costs stay readable. A case that errors counts as unresolved."""
     results: list[CaseResult] = []
