@@ -6,6 +6,7 @@ is new), so a fix never restyles code it didn't write. Only ruff's safe fixes ar
 it runs inside the sandbox. If ruff can't run, the text is left as written.
 """
 
+import tomllib
 from collections.abc import Mapping
 from pathlib import PurePosixPath
 
@@ -76,8 +77,8 @@ async def _uses_ruff(sandbox: ExecSandbox, paths: list[str]) -> bool:
         pyproject = (folder / "pyproject.toml").as_posix()
         if pyproject in files:
             try:
-                if "[tool.ruff" in await sandbox.read_text(pyproject):
+                if "ruff" in tomllib.loads(await sandbox.read_text(pyproject)).get("tool", {}):
                     return True
-            except SandboxError:
+            except (SandboxError, tomllib.TOMLDecodeError):
                 pass
     return False

@@ -110,3 +110,13 @@ async def test_a_config_the_change_breaks_is_reported(
     _, reported, _ = await run(files, {"app.py": "better\n", "ruff.toml": "invalid"})
 
     assert reported == failing
+
+
+@pytest.mark.parametrize(
+    "config",
+    ["[ tool.ruff.lint ]\nselect = []\n", "[tool]\nruff = { line-length = 100 }\n"],
+)
+async def test_the_config_is_found_however_the_toml_spells_it(config: str) -> None:
+    tidied, _, _ = await run({"pyproject.toml": config}, {"app.py": "messy\n"})
+
+    assert tidied == {"app.py": "tidy\n"}
