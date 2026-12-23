@@ -63,7 +63,7 @@ they are not benchmarks.
 | `fix --web`, `fix --resume` | Not run live end to end | None |
 | `ship` | Run against real GitHub with a live model: it opened and reviewed [PR 44](https://github.com/Idk507/drydock/pull/44) | One run on a docs change: no findings |
 | `fix --open-pr` draft PRs | Fake GitHub only | None |
-| `steward`, `steward-serve` | Fakes only; not run against real GitHub or Docker | None |
+| `steward`, `steward-serve` | One real dry run on PR 44: NOT_FIXED, because the sandbox image lacks this repo's dependencies. Pushing a fix is tested with fakes only | None |
 | `approvals` | Fakes only; observe mode | None |
 | `mcp-serve` | In-process fakes and a stdio tool listing; no real MCP host | None |
 | Plugins (JavaScript example) | Scripted model; its sandbox image was never built | None |
