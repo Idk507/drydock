@@ -79,7 +79,8 @@ def select(names: Sequence[str], skills: Sequence[Skill]) -> tuple[Skill, ...]:
 def catalog(skills: Sequence[Skill]) -> str:
     """What goes into the system prompt: names and descriptions, no bodies."""
     listed = "\n".join(f"- {skill.name}: {skill.description}" for skill in skills)
-    return f"Guides you can load with {LOAD_TOOL} when one fits the task:\n{listed}"
+    how = "If one fits the task, load it before you start"
+    return f"Guides you can load with {LOAD_TOOL}. {how}:\n{listed}"
 
 
 def skill_tool(skills: Sequence[Skill], tracer: Tracer, agent: str) -> Tool:
