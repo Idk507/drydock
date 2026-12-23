@@ -7,6 +7,7 @@ it runs inside the sandbox. If ruff can't run, the text is left as written.
 """
 
 from collections.abc import Mapping
+from pathlib import PurePosixPath
 
 from drydock.sandbox.base import ExecSandbox, SandboxError
 
@@ -24,7 +25,7 @@ async def tidy(
 ) -> dict[str, str]:
     """`changes` as ruff leaves them. `originals` holds the old text of the files that existed."""
     paths = sorted(path for path in changes if path.endswith(".py"))
-    if not paths or not await _uses_ruff(base):
+    if not paths or not await _uses_ruff(base, paths):
         return dict(changes)
     copy = await base.snapshot()
     try:
@@ -54,13 +55,17 @@ async def _runs(sandbox: ExecSandbox, argv: tuple[str, ...]) -> bool:
     return result.exit_code == 0 and not result.timed_out
 
 
-async def _uses_ruff(sandbox: ExecSandbox) -> bool:
+async def _uses_ruff(sandbox: ExecSandbox, paths: list[str]) -> bool:
+    """A ruff config in the root or in a folder above any of `paths`."""
     files = set(await sandbox.list_files())
-    if not files.isdisjoint(_CONFIG):
-        return True
-    if "pyproject.toml" not in files:
-        return False
-    try:
-        return "[tool.ruff" in await sandbox.read_text("pyproject.toml")
-    except SandboxError:
-        return False
+    for folder in {parent for path in paths for parent in PurePosixPath(path).parents}:
+        if any((folder / name).as_posix() in files for name in _CONFIG):
+            return True
+        pyproject = (folder / "pyproject.toml").as_posix()
+        if pyproject in files:
+            try:
+                if "[tool.ruff" in await sandbox.read_text(pyproject):
+                    return True
+            except SandboxError:
+                pass
+    return False

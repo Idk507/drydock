@@ -72,3 +72,11 @@ async def test_nothing_runs_in_a_repository_without_ruff() -> None:
 
     assert tidied == {"app.py": "messy\n"}
     assert not base.ran
+
+
+async def test_a_config_in_a_folder_above_the_file_counts() -> None:
+    files = {"pyproject.toml": "[project]\n", "pkg/ruff.toml": ""}
+
+    tidied, _ = await run(files, {"pkg/src/app.py": "messy\n"})
+
+    assert tidied == {"pkg/src/app.py": "tidy\n"}
