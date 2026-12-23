@@ -235,3 +235,12 @@ async def test_a_test_that_only_quotes_the_message_is_an_ordinary_failure(tmp_pa
     report = await fix_ci(sandbox, Spawner(fixer(FIXED + "\n")), hints=("minimal",))
 
     assert report.outcome == "NO_VALID_FIX", report
+
+
+async def test_a_longer_name_in_the_log_is_not_the_same_module(tmp_path: Path) -> None:
+    sandbox = project(tmp_path, tests="import not_a\n", code=FIXED)
+    log = "ModuleNotFoundError: No module named 'not_a_module'"
+
+    report = await fix_ci(sandbox, Spawner(FakeLLMClient([])), log=log)
+
+    assert report.outcome == "MISSING_DEPENDENCIES", report

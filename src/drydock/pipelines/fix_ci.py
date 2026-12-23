@@ -5,6 +5,7 @@ failed both times is broken, one that failed once is flaky and nobody is asked t
 The patch is judged the same way as for an issue (`verify`).
 """
 
+import re
 from typing import Literal
 
 from drydock.agents.fixer import HINTS
@@ -51,7 +52,7 @@ async def fix_ci(
     # Modules the repository doesn't hold are the image's to provide: no patch can add them.
     wanted = {*first.missing, *second.missing}
     # If CI's own log has the same error, it is the code's fault and worth fixing.
-    wanted = {name for name in wanted if f"No module named '{name}" not in log}
+    wanted -= set(re.findall(r"No module named '([A-Za-z_]\w*)", log))  # whole names
     if absent := await _not_in_repo(sandbox, wanted):
         why = (
             f"the sandbox image lacks modules the tests import: {', '.join(absent[:10])}. "
