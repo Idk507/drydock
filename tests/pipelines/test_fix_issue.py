@@ -17,6 +17,7 @@ from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.llm.client import LLMError, LLMResponse
 from drydock.llm.fake import FakeLLMClient
+from drydock.pipelines import fix_issue as fix_issue_module
 from drydock.pipelines.fix_issue import FixReport, fix_issue
 from drydock.pipelines.proof import PROVEN
 from drydock.sandbox.base import ExecResult, SandboxError
@@ -501,3 +502,19 @@ async def test_a_failed_recheck_or_a_dead_model_does_not_end_the_run(tmp_path: P
     judge = submit(matches_issue=True, reason="same")
     assert await attempt(judge, LLMError("down", provider="fake", status_code=401)) == "FIXING"
     assert await attempt(submit(matches_issue=False, reason="other")) == "FIXING"
+
+
+async def test_a_reproduction_that_still_fails_ruff_is_not_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def tidy(
+        base: object, changes: dict[str, str], originals: object
+    ) -> tuple[dict[str, str], tuple[str, ...]]:
+        return changes, tuple(changes)
+
+    monkeypatch.setattr(fix_issue_module, "tidy", tidy)
+
+    report, board = await run(tmp_path, MemorySandbox(), script())
+
+    assert (report.stage, board.stage) == ("NEEDS_INFO", "NEEDS_INFO")
+    assert "ruff check fails" in report.reason and report.repro is None
