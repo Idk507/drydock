@@ -52,7 +52,8 @@ async def fix_ci(
     # Modules the repository doesn't hold are the image's to provide: no patch can add them.
     wanted = {*first.missing, *second.missing}
     # If CI's own log has the same error, it is the code's fault and worth fixing.
-    wanted -= set(re.findall(r"No module named '([A-Za-z_]\w*)", log))  # whole names
+    # Whole names only: CI missing `foo.bar` means it does have `foo`.
+    wanted -= set(re.findall(r"No module named '([^']+)'", log))
     if absent := await _not_in_repo(sandbox, wanted):
         why = (
             f"the sandbox image lacks modules the tests import: {', '.join(absent[:10])}. "
@@ -115,12 +116,14 @@ async def fix_ci(
 
 
 async def _not_in_repo(sandbox: ExecSandbox, modules: set[str]) -> list[str]:
-    """Those of `modules` that no folder or `.py` file of the repository could provide."""
+    """Those of `modules` that the repository can't provide from its root or `src`, the two
+    places the test runner puts on the import path."""
     if not modules:
         return []
     held: set[str] = set()
     for path in await sandbox.list_files():
         parts = path.split("/")
-        held.update(parts[:-1])
-        held.add(parts[-1].removesuffix(".py"))
+        for inside in (parts, parts[1:] if parts[0] == "src" else []):
+            if inside:
+                held.add(inside[0].removesuffix(".py"))
     return sorted(modules - held)

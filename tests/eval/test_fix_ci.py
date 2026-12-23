@@ -244,3 +244,21 @@ async def test_a_longer_name_in_the_log_is_not_the_same_module(tmp_path: Path) -
     report = await fix_ci(sandbox, Spawner(FakeLLMClient([])), log=log)
 
     assert report.outcome == "MISSING_DEPENDENCIES", report
+
+
+async def test_a_missing_submodule_in_the_log_does_not_excuse_the_module(tmp_path: Path) -> None:
+    sandbox = project(tmp_path, tests="import not_a\n", code=FIXED)
+    log = "ModuleNotFoundError: No module named 'not_a.sub'"
+
+    report = await fix_ci(sandbox, Spawner(FakeLLMClient([])), log=log)
+
+    assert report.outcome == "MISSING_DEPENDENCIES", report
+
+
+async def test_a_folder_that_cannot_be_imported_from_does_not_count(tmp_path: Path) -> None:
+    sandbox = project(tmp_path, tests="import not_a_module\n", code=FIXED)
+    await sandbox.write_text("tests/fixtures/not_a_module/helper.py", "")
+
+    report = await fix_ci(sandbox, Spawner(FakeLLMClient([])))
+
+    assert report.outcome == "MISSING_DEPENDENCIES", report
