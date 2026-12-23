@@ -2,6 +2,7 @@
 
 import importlib.util
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -187,3 +188,22 @@ def test_a_git_failure_blocks(repo: Path) -> None:
 
     with pytest.raises(script.GitError):
         script.scan_log("no-such-ref")
+
+
+@pytest.mark.parametrize("prefix", ["f", "rf", "Rb"])
+def test_a_prefixed_string_is_still_a_literal(prefix: str, tmp_path: Path) -> None:
+    repo = tmp_path / "r"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    value = "Zq9!" + "vT4kLm2x"
+    (repo / "a.py").write_text(f'password = {prefix}"{value}"\n', encoding="utf-8")
+    (repo / "b.py").write_text('token = f"{self.prefix}-{n}"\n', encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+
+    script = Path(__file__).parents[1] / "scripts" / "check_secrets.py"
+    done = subprocess.run(
+        [sys.executable, str(script), "--tree"], cwd=repo, capture_output=True, text=True
+    )
+
+    assert done.returncode == 1 and "a.py" in done.stderr and "b.py" not in done.stderr
+    assert value not in done.stdout + done.stderr

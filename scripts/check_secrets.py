@@ -56,7 +56,9 @@ SEPARATOR = re.compile(
     r"""["']?\]?[ \t]*"""
     r"""(?::[ \t]*(?:str|string|Final|SecretStr)\b[\w\[\] |.]*=|=>|:=|=(?!=)|:)[ \t]*"""
 )
-QUOTED = re.compile(r"""(?:(?:SecretStr|str|String)\()?[rbu]?(["'`])((?:\\.|(?!\1)[^\\])*)\1""")
+QUOTED = re.compile(
+    r"""(?:(?:SecretStr|str|String)\()?([rRbBuUfF]{0,2})(["'`])((?:\\.|(?!\2)[^\\])*)\2"""
+)
 UNQUOTED_LINE = re.compile(r"""([^\s"'`#,;]+)[,;]?\s*(?:#.*)?$""")
 UNQUOTED_ENV = re.compile(r"""([^\s"'`#,;]+)""")
 URL_PASSWORD = re.compile(r"""\b[a-zA-Z][a-zA-Z0-9+.-]{1,30}://[^\s/:@"'`]*:([^\s/@"'`]+)@""")
@@ -159,7 +161,9 @@ def literal_assignments(path: str, line: str) -> Iterator[str]:
         start = separator.end()
         quoted = QUOTED.match(line, start)
         if quoted:
-            value = quoted.group(2)
+            value = quoted.group(3)
+            if "f" in quoted.group(1).lower():  # only the literal parts of an f-string can leak
+                value = re.sub(r"\{[^{}]*\}", "", value)
         else:
             shouting = name.isupper()
             if is_code or not (is_config or shouting):
