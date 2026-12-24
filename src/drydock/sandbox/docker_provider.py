@@ -52,17 +52,23 @@ Runner = Callable[[Sequence[str], bytes | None, float, int], Awaitable[RawResult
 async def run_docker(
     args: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
 ) -> RawResult:
-    """Run the `docker` CLI. Output beyond `limit` bytes per stream is read and thrown away."""
+    """Run the `docker` CLI."""
+    return await run_program(["docker", *args], stdin, timeout_s, limit)
+
+
+async def run_program(
+    argv: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
+) -> RawResult:
+    """Run a program, no shell. Output beyond `limit` bytes per stream is read and thrown away."""
     try:
         process = await asyncio.create_subprocess_exec(
-            "docker",
-            *args,
+            *argv,
             stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
     except FileNotFoundError:
-        raise SandboxError("the docker command was not found; is Docker installed?") from None
+        raise SandboxError(f"the {argv[0]} command was not found; is it installed?") from None
     truncated = False
 
     async def drain(stream: asyncio.StreamReader | None) -> bytes:
@@ -81,7 +87,7 @@ async def run_docker(
             process.stdin.write(stdin)
             await process.stdin.drain()
         except (BrokenPipeError, ConnectionResetError):
-            pass  # docker exited early; its exit code and stderr say why
+            pass  # the program exited early; its exit code and stderr say why
         finally:
             process.stdin.close()
 
@@ -231,6 +237,13 @@ class DockerSandbox:
         async with in_turn(self._exec_lock):
             return await self._run(args, stdin, timeout_s, limit)
 
+    def _command(self, argv: Sequence[str], *, stdin: bool = False) -> list[str]:
+        """The runner arguments that run `argv` inside the sandbox."""
+        return ["exec", *(["--interactive"] if stdin else []), self.name, *argv]
+
+    def _removal(self) -> list[str]:
+        return ["rm", "--force", self.name]
+
     async def _unpack(self, archive: bytes) -> None:
         args = ["exec", "--interactive", self.name, "tar", "-xf", "-", "-C", WORKSPACE]
         try:
@@ -255,7 +268,7 @@ class DockerSandbox:
             if data is None:
                 raise SandboxError(f"can't read {path!r}")
         else:
-            args = ["exec", self.name, "head", "-c", str(MAX_READ_BYTES + 1), "--", target]
+            args = self._command(["head", "-c", str(MAX_READ_BYTES + 1), "--", target])
             result = await self._in_turn(args, None, _CONTROL_TIMEOUT_S, MAX_READ_BYTES + 1)
             if result.exit_code != 0 or result.timed_out:
                 raise SandboxError(f"can't read {path!r}")
@@ -269,7 +282,7 @@ class DockerSandbox:
     async def list_files(self) -> Sequence[str]:
         if self._cache is not None:
             return sorted(self._cache)
-        args = ["exec", self.name, "find", WORKSPACE, "-type", "f", "-print0"]
+        args = self._command(["find", WORKSPACE, "-type", "f", "-print0"])
         result = await self._control(args, "list files", limit=5_000_000)
         if result.truncated:
             raise SandboxError("too many files to list")
@@ -287,7 +300,7 @@ class DockerSandbox:
     async def write_text(self, path: str, text: str) -> None:
         # The path is a positional argument ($1), never part of the script.
         script = 'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"'
-        args = ["exec", "--interactive", self.name, "sh", "-c", script, "sh", self._inside(path)]
+        args = self._command(["sh", "-c", script, "sh", self._inside(path)], stdin=True)
         self._cache = None
         await self._control(args, f"write {path!r}", stdin=text.encode("utf-8"))
 
@@ -334,9 +347,7 @@ class DockerSandbox:
     async def close(self) -> None:
         if self._closed:
             return
-        removal = asyncio.ensure_future(
-            self._run(["rm", "--force", self.name], None, _CONTROL_TIMEOUT_S, 4_096)
-        )
+        removal = asyncio.ensure_future(self._run(self._removal(), None, _CONTROL_TIMEOUT_S, 4_096))
         try:
             result = await asyncio.shield(removal)
         except asyncio.CancelledError:
