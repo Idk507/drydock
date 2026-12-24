@@ -11,7 +11,7 @@ All outputs are Pydantic models. Agents marked **read-only** get no write/shell-
 | 3 | **Explorer ×N** | fast | search.grep, search.symbols, fs.read, git.log/blame (read-only) | TriageReport + strategy → `Candidates[{path, lines, reason, confidence}]` |
 | 4 | **Localizer** (reducer) | standard | fs.read (read-only) | all Candidates → `Localization{ranked_locations, root_cause_hypothesis}` |
 | 5 | **Reproducer** | standard | fs.read/write (tests dir only), shell.run, tests.run | Localization → `Repro{test_path, command, fails_on_base: bool, failure_output}` |
-| 6 | **Fixer ×K** | strong | fs.read/write, shell.run, tests.run, skills.load | Repro + Localization + hint → `Patch{diff, rationale, files_touched}` |
+| 6 | **Fixer ×K** | strong | fs.read/edit/write, shell.run, tests.run, skills.load | Repro + Localization + hint → `Patch{diff, rationale, files_touched}` |
 | 7 | **Verifier** (reducer) | code + standard | tests.run, git.diff | Patches → `Verdict{winner, results_table}` |
 | 8 | **Reviewer ×4** | standard | fs.read, git.diff (read-only) | diff + angle → `Findings[{file, line, severity, claim, evidence}]` |
 | 9 | **Review Checker** (adversarial) | strong | fs.read, tests.run | Findings → `VerifiedFindings` (each CONFIRMED / REJECTED + why) |

@@ -5,6 +5,7 @@ thrown away, and tests and test configuration are off limits, so a fix can't pas
 the tests.
 """
 
+import asyncio
 from collections.abc import Callable, MutableMapping
 
 from pydantic import Field
@@ -82,26 +83,29 @@ def _check_target(path: str, also_protected: Callable[[str], bool]) -> None:
         raise ValueError("tests and test configuration can't be changed; fix the source")
 
 
-async def _current(
-    sandbox: ExecSandbox, changes: MutableMapping[str, str], path: str
-) -> str | None:
-    """The file as this fixer has it, with plain newlines. None if it isn't readable text."""
-    if path in changes:
-        text = changes[path]
-    else:
-        try:
-            text = (await sandbox.read_bytes(path)).decode("utf-8")
-        except (OSError, SandboxError, UnicodeDecodeError):
-            return None
-    return text.replace("\r\n", "\n")
+async def _current(sandbox: ExecSandbox, path: str) -> str | None:
+    """The file as it is in the workspace. None if it isn't readable text.
+
+    Read from the workspace, not from `changes`: a shell command may have touched it since, and
+    an edit must match what `fs.read` shows. Uniform CRLF becomes LF; mixed endings are kept.
+    """
+    try:
+        text = (await sandbox.read_bytes(path)).decode("utf-8")
+    except (OSError, SandboxError, UnicodeDecodeError):
+        return None
+    if text.count("\r\n") == text.count("\n"):
+        return text.replace("\r\n", "\n")
+    return text
 
 
 def write_file_tool(
     sandbox: ExecSandbox,
     changes: MutableMapping[str, str],
     also_protected: Callable[[str], bool] = lambda path: False,
+    lock: asyncio.Lock | None = None,
 ) -> Tool:
     """`also_protected` can only add to what is off limits, never take away."""
+    lock = lock or asyncio.Lock()
 
     @tool(
         "fs.write",
@@ -109,13 +113,14 @@ def write_file_tool(
     )
     async def write_file(args: WriteFileArgs) -> str:
         _check_target(args.path, also_protected)
-        before = await _current(sandbox, changes, args.path)
-        if before and len(before) > _SHRINK_CHECK_CHARS and len(args.content) < len(before) / 2:
-            raise ValueError(
-                "this would delete most of the file; change only what needs it with fs.edit"
-            )
-        await sandbox.write_text(args.path, args.content)
-        changes[args.path] = args.content
+        async with lock:
+            before = await _current(sandbox, args.path)
+            if before and len(before) > _SHRINK_CHECK_CHARS and len(args.content) < len(before) / 2:
+                raise ValueError(
+                    "this would delete most of the file; change only what needs it with fs.edit"
+                )
+            await sandbox.write_text(args.path, args.content)
+            changes[args.path] = args.content
         return f"wrote {args.path}"
 
     return write_file
@@ -125,27 +130,46 @@ def edit_file_tool(
     sandbox: ExecSandbox,
     changes: MutableMapping[str, str],
     also_protected: Callable[[str], bool] = lambda path: False,
+    lock: asyncio.Lock | None = None,
 ) -> Tool:
     """Replace one piece of a file, so a model needn't send the rest back and lose some of it."""
+    lock = lock or asyncio.Lock()
 
     @tool("fs.edit", "Replace one exact piece of text in a source file, keeping the rest.")
     async def edit_file(args: EditFileArgs) -> str:
         _check_target(args.path, also_protected)
-        before = await _current(sandbox, changes, args.path)
-        if before is None:
-            raise ValueError("can't read that file as text; create new files with fs.write")
         old = args.old.replace("\r\n", "\n")
-        found = before.count(old)
-        if found == 0:
-            raise ValueError("that text was not found; read the file and copy it exactly")
-        if found > 1:
-            raise ValueError(f"that text is in {found} places; include more of the lines around it")
-        content = before.replace(old, args.new.replace("\r\n", "\n"))
-        await sandbox.write_text(args.path, content)
-        changes[args.path] = content
+        # A turn's tool calls run together: without the lock, one edit would undo another.
+        async with lock:
+            before = await _current(sandbox, args.path)
+            if before is None:
+                raise ValueError("can't read that file as text; fs.write is for new files")
+            first = before.find(old)
+            if first < 0:
+                raise ValueError("that text was not found; read the file and copy it exactly")
+            if before.find(old, first + 1) >= 0:  # overlapping matches count too
+                found = max(before.count(old), 2)
+                raise ValueError(f"that text is in {found} places; include more lines around it")
+            new = args.new.replace("\r\n", "\n")
+            content = before[:first] + new + before[first + len(old) :]
+            await sandbox.write_text(args.path, content)
+            changes[args.path] = content
         return f"edited {args.path}"
 
     return edit_file
+
+
+def writing_tools(
+    sandbox: ExecSandbox,
+    changes: MutableMapping[str, str],
+    also_protected: Callable[[str], bool] = lambda path: False,
+) -> list[Tool]:
+    """`fs.edit` and `fs.write`, taking turns."""
+    lock = asyncio.Lock()
+    return [
+        edit_file_tool(sandbox, changes, also_protected, lock),
+        write_file_tool(sandbox, changes, also_protected, lock),
+    ]
 
 
 def fixer_spec(hint: str, approach: str | None = None, skills: tuple[str, ...] = ()) -> AgentSpec:

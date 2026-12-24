@@ -1,10 +1,12 @@
 """The fixer's writing tools: a small edit keeps the rest of the file."""
 
+import asyncio
 from pathlib import Path
 
-from drydock.agents.fixer import edit_file_tool, write_file_tool
+from drydock.agents.fixer import writing_tools
 from drydock.core.messages import ToolCall, ToolResult
 from drydock.core.tools import ToolRegistry
+from drydock.pipelines.verify import _like
 
 from .test_end_to_end import HostSandbox
 
@@ -19,8 +21,7 @@ def tools(tmp_path: Path) -> tuple[ToolRegistry, dict[str, str]]:
     (source / "conftest.py").write_bytes(b"x = 1\n")
     sandbox = HostSandbox(source, scratch)
     changes: dict[str, str] = {}
-    made = [write_file_tool(sandbox, changes), edit_file_tool(sandbox, changes)]
-    return ToolRegistry(made), changes
+    return ToolRegistry(writing_tools(sandbox, changes)), changes
 
 
 async def run(registry: ToolRegistry, name: str, **arguments: str) -> ToolResult:
@@ -73,3 +74,46 @@ async def test_new_files_are_still_written(tmp_path: Path) -> None:
     result = await run(registry, "fs.write", path="helper.py", content="y = 1\n")
 
     assert not result.is_error and changes == {"helper.py": "y = 1\n"}
+
+
+async def test_two_edits_in_one_turn_both_land(tmp_path: Path) -> None:
+    registry, changes = tools(tmp_path)
+
+    await asyncio.gather(
+        run(registry, "fs.edit", path="app.py", old="return 7\n", new="return 70\n"),
+        run(registry, "fs.edit", path="app.py", old="return 8\n", new="return 80\n"),
+    )
+
+    assert "return 70\n" in changes["app.py"] and "return 80\n" in changes["app.py"]
+
+
+async def test_an_edit_sees_what_a_command_changed(tmp_path: Path) -> None:
+    registry, changes = tools(tmp_path)
+    await run(registry, "fs.edit", path="app.py", old="return 7\n", new="return 70\n")
+    workspace = next((tmp_path / "scratch").iterdir()) / "app.py"
+    workspace.write_bytes(workspace.read_bytes().replace(b"return 8\n", b"return 800\n"))
+
+    result = await run(registry, "fs.edit", path="app.py", old="return 800\n", new="return 8\n")
+
+    assert not result.is_error and "return 70\n" in changes["app.py"], result
+
+
+async def test_mixed_line_endings_are_left_alone(tmp_path: Path) -> None:
+    registry, changes = tools(tmp_path)
+    workspace = next((tmp_path / "scratch").iterdir()) / "app.py"
+    workspace.write_bytes(b"a = 1\nb = 2\r\nc = 3\n")
+
+    await run(registry, "fs.edit", path="app.py", old="c = 3", new="c = 4")
+
+    assert changes["app.py"] == "a = 1\nb = 2\r\nc = 4\n"
+    assert _like("a = 1\nb = 2\r\nc = 3\n", changes["app.py"]) == changes["app.py"]
+
+
+async def test_overlapping_matches_are_ambiguous(tmp_path: Path) -> None:
+    registry, changes = tools(tmp_path)
+    workspace = next((tmp_path / "scratch").iterdir()) / "app.py"
+    workspace.write_bytes(b"end()\n" * 3)
+
+    result = await run(registry, "fs.edit", path="app.py", old="end()\nend()\n", new="x\n")
+
+    assert result.is_error and changes == {}
