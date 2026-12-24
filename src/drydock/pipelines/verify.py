@@ -129,14 +129,12 @@ async def verify(
     # A skipped test isn't a passing one: every test that failed before must now pass, and so
     # must the copies. Only the canary may fail.
     wanted = baseline.repro_failed | controls.expected
+    # A file that can't be collected stops the whole run, canary included: that's not forgery.
+    if repro is not None and repro.broken:
+        return attempt(f"test files can't be collected, e.g. {min(repro.broken)}")
     if repro is not None and controls.canary_id not in repro.failed:
         return attempt("the test results look forged: a test that must fail did not report failing")
-    if (
-        repro is None
-        or repro.broken
-        or set(repro.failed) - {controls.canary_id}
-        or not wanted <= set(repro.passed)
-    ):
+    if repro is None or set(repro.failed) - {controls.canary_id} or not wanted <= set(repro.passed):
         return attempt("the reproduction test does not pass")
     after = await run_suite(base, changes)
     if after is None:
