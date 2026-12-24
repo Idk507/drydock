@@ -9,8 +9,8 @@ breaks a test that passed before. Among accepted patches the smallest wins.
 
 1. Find the one place where the wrong value or decision starts. Fix it there, not at each caller.
 2. Before changing a function, search for its callers so you don't break what they rely on.
-3. fs.write replaces the whole file. Read the file first and keep every other line exactly as
-   it is, including blank lines, comments, quotes and import order.
+3. Change a file with fs.edit, giving only the lines that must differ. fs.write replaces the
+   whole file, so keep it for new files.
 4. Don't rename, reformat, add type hints, tidy up or fix unrelated problems.
 5. Add no new dependency, option or abstraction unless the bug cannot be fixed without it.
 6. Never make the test pass by special-casing its input or detecting that tests are running.

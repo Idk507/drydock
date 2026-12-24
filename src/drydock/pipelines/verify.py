@@ -179,10 +179,12 @@ def _like(before: str | None, content: str) -> str:
     if before is None:
         return content
     content = content.removeprefix(BOM)
-    if "\r\n" in before:
+    # Only a file that was CRLF throughout is converted: a mixed one keeps what it was given.
+    crlf = "\r\n" in before and before.count("\r\n") == before.count("\n")
+    if crlf:
         content = content.replace("\r\n", "\n").replace("\n", "\r\n")
     # And its last newline, or the lack of one.
-    newline = "\r\n" if "\r\n" in before else "\n"
+    newline = "\r\n" if crlf else "\n"
     if not before.endswith("\n"):
         content = content.rstrip("\r\n")
     elif content and not content.endswith("\n"):
