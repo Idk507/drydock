@@ -71,7 +71,7 @@ they are not benchmarks.
 | Docker sandbox | Conformance tests passed on real Docker | Not applicable |
 | `git.*` tools | Tested against real git; given to no agent | None |
 | OpenShell and MXC sandboxes | Not built | None |
-| Ablation switches (`eval --fixers N`, `eval --web`) | Fake-model tests only; no ablation run yet | None |
+| Ablation switches (`eval --fixers N`, `eval --web`) | Run live once on the planted bugs; too easy to separate them | 1 fixer 10/10, 878k tokens; 3 fixers 9/10 (the miss was in triage), 1183k tokens |
 | SWE-bench-Lite run | Not done | None |
 
 The live provider used was NVIDIA (OpenAI-compatible). The Anthropic client has not been run live.
