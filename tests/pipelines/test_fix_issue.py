@@ -4,7 +4,9 @@ import json
 from collections.abc import Sequence
 from pathlib import Path
 
+import httpx
 import pytest
+from pydantic import SecretStr
 
 from drydock.agents.explorer import Candidate, Candidates
 from drydock.agents.fixer import write_file_tool
@@ -15,6 +17,7 @@ from drydock.core.blackboard import Blackboard
 from drydock.core.messages import ToolCall
 from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.tools import ToolRegistry
+from drydock.integrations.tavily_client import TavilyClient
 from drydock.llm.client import LLMError, LLMResponse
 from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines import fix_issue as fix_issue_module
@@ -188,6 +191,54 @@ async def test_a_claimed_but_unwritten_test_is_refused(tmp_path: Path) -> None:
     report, _ = await run(tmp_path, MemorySandbox(), replies)
 
     assert report.stage == "NEEDS_INFO" and "not written with tests.write" in report.reason
+
+
+async def test_the_reproducer_can_research_without_seeing_web_pages(tmp_path: Path) -> None:
+    def answer(request: httpx.Request) -> httpx.Response:
+        page = {"url": "https://docs.example/x", "title": "X", "content": "RAW PAGE TEXT"}
+        return httpx.Response(200, json={"results": [page]})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+    sandbox = MemorySandbox()
+    sandbox.files["requirements.txt"] = "somelib==4.5.6\n"
+    replies = script()
+    replies[3:3] = [
+        FakeLLMClient.tool_call("research", question="How does somelib add numbers?"),
+        FakeLLMClient.tool_call("deps.version", package="somelib"),
+        FakeLLMClient.tool_call("web.search", query="somelib 4.5.6 add"),
+        submit(answer="use plus, see https://docs.example/x", confidence="high"),
+    ]
+    llm = FakeLLMClient(replies)
+
+    report = await fix_issue(
+        "add(1, 1) returns 0",
+        sandbox,
+        Spawner(llm),
+        Blackboard.open(tmp_path, "r"),
+        strategies=("symbols",),
+        hints=(),
+        web=TavilyClient(SecretStr("tvly-test"), http=http),
+    )
+
+    assert report.stage == "REPRODUCED" and llm.remaining == 0
+    assert "requirements.txt: ==4.5.6" in str(llm.requests[5].messages)
+    after = str(llm.requests[7].messages)  # the reproducer, once it has the brief
+    assert "docs-brief" in after and "RAW PAGE TEXT" not in after
+
+
+async def test_without_web_the_reproducer_has_no_research_tool(tmp_path: Path) -> None:
+    llm = FakeLLMClient(script())
+
+    await fix_issue(
+        "add(1, 1) returns 0",
+        MemorySandbox(),
+        Spawner(llm),
+        Blackboard.open(tmp_path, "r"),
+        strategies=("symbols",),
+        hints=(),
+    )
+
+    assert all(t.name != "research" for request in llm.requests for t in request.tools)
 
 
 async def test_a_finished_board_is_refused(tmp_path: Path) -> None:

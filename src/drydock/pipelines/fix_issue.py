@@ -109,6 +109,10 @@ async def fix_issue(
     content = ""
     readers = [*fs_tools(sandbox), *search_tools(sandbox)]
 
+    def add(usd: float) -> None:
+        nonlocal spent
+        spent += usd
+
     def take[T: FrozenModel](result: AgentResult[T]) -> T:
         nonlocal spent
         spent += result.cost_usd
@@ -170,11 +174,12 @@ async def fix_issue(
         writer = write_test_tool(sandbox, existing, written)
         # A plugin's guides first: models tend to load the first one that looks close.
         skills = tuple(dict.fromkeys((*plugins.reproducer_skills, *REPRODUCER.skills)))
+        research = [research_tool(web, spawner, add, repo=base)] if web else []
         repro = take(
             await spawner.spawn(
                 REPRODUCER.model_copy(update={"skills": skills}),
                 f"{context}\n\nLocalization:\n{localization.model_dump_json()}",
-                tools=ToolRegistry([*readers, writer, *shell_tools(sandbox)]),
+                tools=ToolRegistry([*readers, writer, *shell_tools(sandbox), *research]),
                 output_type=Repro,
             )
         )
@@ -209,11 +214,6 @@ async def fix_issue(
 
         winner: Attempt | None = None
         if hints:
-
-            def add(usd: float) -> None:
-                nonlocal spent
-                spent += usd
-
             attempts, winner = await _fix_stage(
                 base,
                 spawner,
@@ -292,7 +292,7 @@ async def _fix_stage(
         max_parallel=max_parallel,
         spent=spent,
         stopped=stopped,
-        extra_tools=[research_tool(web, spawner, spent)] if web else (),
+        extra_tools=[research_tool(web, spawner, spent, repo=base)] if web else (),
         plugins=plugins,
     )
     winner = best(list(attempts))

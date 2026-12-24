@@ -20,7 +20,8 @@ All outputs are Pydantic models. Agents marked **read-only** get no write/shell-
 | 12 | **Approvals** | fast classifiers + code | github.files, policy | PR + policy → `ApprovalDecision{required_reviewers, auto_ok, reasons}` |
 | 13 | **Docs Researcher** | fast | web.search, web.extract (Tavily), deps.version (read-only, no shell/write) | question + repo deps → `DocsBrief{answer, citations[{url, snippet}], versions_checked, confidence}` |
 
-**`research(question)` tool** is given to Triage, Reproducer, Fixer, Review Checker and Steward. Calling it spawns
+**`research(question)` tool** is given to the Reproducer and Fixer in `fix --web` (planned for Triage, Review
+Checker and Steward). Calling it spawns
 the Docs Researcher as a subagent, so the caller gets only the DocsBrief and never the raw web pages.
 Typical triggers: an unfamiliar error message, a library API the code uses that may have changed, a deprecation
 warning in test output, a CI failure caused by an upstream release.

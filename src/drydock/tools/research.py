@@ -13,6 +13,8 @@ from drydock.core.subagent import Spawner
 from drydock.core.tools import Tool, ToolRegistry, tool
 from drydock.core.untrusted import fenced
 from drydock.integrations.tavily_client import TavilyClient
+from drydock.sandbox.base import Sandbox
+from drydock.tools.deps import deps_tool
 
 
 class SearchArgs(FrozenModel):
@@ -28,8 +30,14 @@ class ResearchArgs(FrozenModel):
 
 
 def research_tool(
-    web: TavilyClient, spawner: Spawner, spent: Callable[[float], None] = lambda _: None
+    web: TavilyClient,
+    spawner: Spawner,
+    spent: Callable[[float], None] = lambda _: None,
+    *,
+    repo: Sandbox | None = None,
 ) -> Tool:
+    """With `repo`, the researcher can look up which version of a library that code uses."""
+
     @tool(
         "research",
         "Look up documentation for a public library or tool. Returns a short cited answer.",
@@ -50,7 +58,7 @@ def research_tool(
         result = await spawner.spawn(
             DOCS_RESEARCHER,
             spawner.tracer.redact(args.question),
-            tools=ToolRegistry([search]),
+            tools=ToolRegistry([search, *([deps_tool(repo)] if repo else [])]),
             output_type=DocsBrief,
         )
         spent(result.cost_usd)

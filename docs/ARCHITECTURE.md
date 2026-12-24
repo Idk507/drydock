@@ -50,7 +50,7 @@ src/drydock/
   tools/                 # tools agents can call (all routed through a Sandbox)
     fs.py  search.py  shell.py  git.py  tests.py  github.py
     web.py               # web.search / web.extract (Tavily), run on the HOST, never in the sandbox
-    deps.py              # read pinned versions from uv.lock / requirements / package-lock
+    deps.py              # read pinned versions from uv.lock / requirements / pyproject / package-lock
     research.py          # research(question) → spawns Docs Researcher subagent, returns DocsBrief
   agents/                # agent specs: system prompt + tools + output schema
     triage.py explorer.py localizer.py reproducer.py fixer.py verifier.py
@@ -162,7 +162,7 @@ Agents often need **current** docs: a library's API changed, an error message is
 after the model's training cutoff. Drydock adds this without letting web pages steer the fixing agents.
 
 ```
-Fixer / Reproducer / Triage / Steward
+Reproducer / Fixer   (Triage and Steward: not yet)
         │  research("How does pydantic 2.9 handle X?")
         ▼
   tools/research.py ── spawns ──▶ Docs Researcher (subagent, fresh context, read-only)
