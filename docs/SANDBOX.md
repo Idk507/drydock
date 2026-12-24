@@ -71,6 +71,7 @@ Written and run against `openshell` 0.1.7, Docker compute driver, Windows 11 wit
 | `max_processes` | `RLIMIT_NPROC` on each command (OpenShell's own cap is 2048) | The kernel counts uid 1000 across the host, so the sandbox gets less, sometimes much less; `create` refuses if nothing is left |
 | `lifetime_s` | Main process `sleep`, `--no-keep` | None seen |
 | `exec_timeout_s` | `timeout -s KILL` inside (the CLI's `--timeout` leaves the process running) | None seen |
+| leftover processes | Killed one by one after each command (OpenShell refuses `kill -1`) until several passes find nothing and no pid was handed out; else the sandbox is deleted | A fork chain costs the sandbox |
 | `workspace_mb`, `/tmp` size | **Not capped.** Checked after each command; over the limit, the sandbox is deleted | One command can fill the host's Docker disk. `create` refuses without `accept_disk_gap=True` |
 
 A hard disk cap would need a gateway change (`allow_driver_config`), which the provider does not

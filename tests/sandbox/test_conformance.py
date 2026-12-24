@@ -127,6 +127,13 @@ async def test_openshell_passes_arguments_and_names_verbatim(openshell: ExecSand
     size = await openshell.exec(["wc", "-c", "d/$(id) '.txt"])
     assert size.stdout.split()[0] == "3500003"
 
+    # Replacing a file keeps its mode and leaves no temporary file behind.
+    await openshell.write_text("run.sh", "#!/bin/sh\necho one\n")
+    await openshell.exec(["chmod", "755", "run.sh"])
+    await openshell.write_text("run.sh", "#!/bin/sh\necho two\n")
+    assert (await openshell.exec(["./run.sh"])).stdout == "two\n"
+    assert not [name for name in await openshell.list_files() if ".drydock-" in name]
+
 
 async def test_openshell_limits_memory_and_time_and_kills_leftovers(
     openshell: ExecSandbox,
@@ -173,3 +180,64 @@ async def test_openshell_runs_pytest_and_snapshots_binary_files(openshell: ExecS
         assert (second.exit_code, second.stdout) == (0, first.stdout)
     finally:
         await copy.close()
+
+
+# Each survivor beats into the file `beat` while it lives, and gives up after a minute.
+_SURVIVORS = {
+    # A process name that looks like the zombie state in /proc/<pid>/stat.
+    "a name like a zombie's": """
+libc.prctl(15, b"x) Z y", 0, 0, 0)
+beat()
+""",
+    # The main thread ends, so the process shows as a zombie while another thread runs.
+    "a thread without its leader": """
+threading.Thread(target=beat).start()
+libc.pthread_exit(None)
+""",
+    # Each process forks and exits at once, to be gone before it can be killed.
+    "a fork chain": """
+forks = 0
+while time.time() < end:
+    try:
+        if os.fork():
+            os._exit(0)
+    except OSError:
+        pass
+    forks += 1
+    if forks % 20 == 0:
+        mark()
+""",
+}
+_SURVIVE = """
+import ctypes, os, threading, time
+if os.fork():
+    os._exit(0)
+os.setsid()
+for fd in (0, 1, 2):
+    os.dup2(os.open(os.devnull, os.O_RDWR), fd)
+libc = ctypes.CDLL(None)
+end = time.time() + 60
+def mark():
+    with open("beat", "w") as file:
+        file.write(str(time.time_ns()))
+def beat():
+    while time.time() < end:
+        mark()
+        time.sleep(0.05)
+"""
+
+
+@pytest.mark.parametrize("survivor", _SURVIVORS)
+async def test_openshell_lets_no_process_outlive_its_command(
+    openshell: ExecSandbox, survivor: str
+) -> None:
+    await openshell.write_text("survive.py", _SURVIVE + _SURVIVORS[survivor])
+    try:
+        assert (await openshell.exec(["python", "survive.py"])).exit_code == 0
+    except SandboxError as error:
+        assert "deleted" in str(error)  # in doubt, the whole sandbox goes: also safe
+        return
+
+    look = "cat beat 2>/dev/null; sleep 1; echo; cat beat 2>/dev/null"
+    before, after = (await openshell.exec(["sh", "-c", look])).stdout.split("\n")
+    assert before == after

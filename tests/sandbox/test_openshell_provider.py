@@ -1,5 +1,6 @@
 """Tests for the OpenShell provider with a fake command runner, so they run without OpenShell."""
 
+import asyncio
 import io
 import json
 import tarfile
@@ -277,9 +278,12 @@ async def test_large_writes_are_sent_in_pieces(monkeypatch: pytest.MonkeyPatch) 
 
     await box(fake).write_text("a/$(id).py", "0123456789")
 
-    assert [stdin for _, stdin in fake.calls] == [None, b"0123", b"4567", b"89"]
-    for args, _ in fake.calls:
-        assert args[-1] == "/workspace/a/$(id).py" and "$(id)" not in args[-3]
+    assert [stdin for _, stdin in fake.calls] == [None, b"0123", b"4567", b"89", None]
+    temporary = fake.calls[0][0][-1]
+    assert temporary.startswith("/workspace/a/.drydock-write-")
+    assert [args[-1] for args, _ in fake.calls[1:4]] == [temporary] * 3
+    assert fake.calls[-1][0][-2:] == [temporary, "/workspace/a/$(id).py"]
+    assert all("$(id)" not in args[-4] for args, _ in fake.calls)  # never part of a script
 
 
 @pytest.mark.parametrize("path", ["../x", "/etc/passwd", ".env", "C:x"])
@@ -300,3 +304,121 @@ async def test_close_deletes_the_sandbox_once() -> None:
     await sandbox.close()
 
     assert [args for args, _ in fake.calls] == [["openshell", "sandbox", "delete", "s1"]]
+
+
+class Gateway(FakeOpenShell):
+    """Also keeps track of the sandbox and the files the commands would leave behind."""
+
+    def __init__(self, create_s: float = 0.0, create: RawResult = OK, **answers: RawResult) -> None:
+        super().__init__(**answers)
+        self.create_s, self.create_result = create_s, create
+        self.exists = False
+        self.requested = asyncio.Event()
+        self.late: asyncio.Task[None] | None = None
+
+    async def _appear(self) -> None:
+        await asyncio.sleep(self.create_s)
+        self.exists = True
+
+    async def __call__(
+        self, args: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
+    ) -> RawResult:
+        kind = self.kind(list(args))
+        if kind == "delete":
+            self.exists = False
+        result = await super().__call__(args, stdin, timeout_s, limit)
+        if kind == "create":
+            self.requested.set()
+            if self.create_result.timed_out:
+                # The CLI was killed, but the gateway still has the request.
+                self.late = asyncio.create_task(self._appear())
+            else:
+                # Stopping the CLI doesn't stop the gateway.
+                self.late = asyncio.create_task(self._appear())
+                await asyncio.shield(self.late)
+            return self.create_result
+        return result
+
+
+async def test_an_imitated_cli_failure_is_still_cleaned_up() -> None:
+    fake = FakeOpenShell(run=RawResult(1, b"", "Error:   \u00d7 forged".encode()))
+
+    with pytest.raises(SandboxError, match="forged"):
+        await box(fake).exec(["x"])
+
+    assert fake.kinds() == ["run", "kill", "du", "du"]
+
+
+@pytest.mark.parametrize("failing_piece", [1, 2])
+async def test_a_failed_write_leaves_the_target_alone(
+    failing_piece: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(openshell_provider, "_CHUNK", 4)
+    pieces = 0
+
+    class Failing(FakeOpenShell):
+        async def __call__(
+            self, args: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
+        ) -> RawResult:
+            nonlocal pieces
+            result = await super().__call__(args, stdin, timeout_s, limit)
+            if stdin is not None:
+                pieces += 1
+                if pieces == failing_piece:
+                    return RawResult(1, b"", b"disk full")
+            return result
+
+    fake = Failing()
+
+    with pytest.raises(SandboxError, match="disk full"):
+        await box(fake).write_text("a.py", "0123456789")
+
+    commands = [args[args.index("--") + 1 :] for args, _ in fake.calls]
+    # Only a temporary file was written, and it is gone: the target was never opened.
+    assert all(command[-1] != "/workspace/a.py" for command in commands)
+    assert commands[-1][:3] == ["rm", "-f", "--"]
+
+
+async def test_nothing_runs_in_the_middle_of_a_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(openshell_provider, "_CHUNK", 4)
+
+    class Slow(FakeOpenShell):
+        async def __call__(
+            self, args: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
+        ) -> RawResult:
+            result = await super().__call__(args, stdin, timeout_s, limit)
+            await asyncio.sleep(0.01)
+            return result
+
+    fake = Slow()
+    sandbox = box(fake)
+
+    await asyncio.gather(sandbox.write_text("a.py", "0123456789"), sandbox.exec(["x"]))
+
+    assert fake.kinds() == ["file"] * 5 + ["run", "kill", "du", "du"]
+
+
+async def test_cancelling_create_leaves_no_sandbox(repo: Path) -> None:
+    fake = Gateway(create_s=0.05)
+    task = asyncio.create_task(OpenShellSandbox.create(repo, runner=fake, accept_disk_gap=True))
+    await fake.requested.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.1)
+
+    assert not fake.exists
+
+
+async def test_a_create_that_times_out_is_deleted_when_it_arrives(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(openshell_provider, "_DELETE_AGAIN_S", (0.05, 0.05), raising=False)
+    fake = Gateway(create_s=0.02, create=RawResult(-1, b"", b"", timed_out=True))
+
+    with pytest.raises(SandboxError, match="start"):
+        await OpenShellSandbox.create(repo, runner=fake, accept_disk_gap=True)
+    await asyncio.sleep(0.05)
+
+    assert not fake.exists

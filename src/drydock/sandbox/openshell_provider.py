@@ -47,6 +47,7 @@ _ON_WINDOWS = sys.platform == "win32"
 _CONTROL_TIMEOUT_S = 120.0
 _CHUNK = 3_000_000  # `exec` refuses more than 4 MiB of stdin
 _TMP_MB = 256  # what the Docker provider gives /tmp
+_DELETE_AGAIN_S = (1.0, 4.0)  # after a failed create, in case the gateway finishes it late
 _EXEC = ["openshell", "sandbox", "exec"]
 
 # Prints the cgroup limits and the pid of the main `sleep`. It runs before any untrusted code.
@@ -60,25 +61,47 @@ exit 0
 """
 
 # Kills every process except the supervisor (1), the main `sleep` ($1) and this shell.
-# `kill -9 -1` would take the main process too, and with it the sandbox.
+# OpenShell refuses `kill -1`, so this goes through /proc, and a fork chain can stay ahead of
+# that: a pass can find nothing while a process is alive. A pass therefore only counts if the
+# last field of /proc/loadavg, the newest pid handed out, didn't change while it ran, which
+# means nothing forked. The loop itself uses builtins only. It takes several such passes in a
+# row, and giving up (exit 1) gets the sandbox deleted.
+# The state comes from `status`, where a process can't forge it through its name. A zombie with
+# more than one thread is still running, and every process is signalled, zombie or not.
+# The main process is woken at the end: stopped, it would never expire.
 _KILL = """
+empty=0
 round=0
-while [ "$round" -lt 20 ]; do
+while [ "$empty" -lt 3 ]; do
+  [ "$round" -lt 40 ] || exit 1
+  round=$((round + 1))
+  read -r a b c d before < /proc/loadavg || exit 1
   found=
   for p in /proc/[0-9]*; do
     p=${p#/proc/}
     case $p in 1|$$|"$1") continue ;; esac
-    stat=
-    { read -r stat < "/proc/$p/stat"; } 2>/dev/null
-    case $stat in ''|*') Z '*) continue ;; esac
+    state=
+    threads=
+    { while read -r key value rest; do
+        case $key in State:) state=$value ;; Threads:) threads=$value ;; esac
+      done < "/proc/$p/status"; } 2>/dev/null
     kill -9 "$p" 2>/dev/null
-    found=1
+    case $state:$threads in Z:1|X:*) ;; *) found=1 ;; esac
   done
-  [ -z "$found" ] && exit 0
-  round=$((round + 1))
+  read -r a b c d after < /proc/loadavg || exit 1
+  if [ -z "$found" ] && [ "$before" = "$after" ]; then empty=$((empty + 1)); else empty=0; fi
 done
-exit 1
+kill -CONT "$1"
 """
+
+
+async def _finish[T](task: asyncio.Future[T]) -> None:
+    """Wait for `task` to end, however often the caller is cancelled. Its error is not raised."""
+    while not task.done():
+        with suppress(asyncio.CancelledError):
+            await asyncio.wait([task])
+    if not task.cancelled():
+        task.exception()
 
 
 async def run_openshell(
@@ -223,14 +246,35 @@ class OpenShellSandbox(DockerSandbox):
                 converted = await sandbox._control(["wslpath", "-u", path], "find the policy file")
                 path = converted.stdout.decode("utf-8", errors="replace").strip()
             arguments = create_arguments(sandbox.name, policy, path)
-            try:
-                await sandbox._control(arguments, "start the sandbox")
-                await sandbox._verify(document)
-            except BaseException:
-                with suppress(SandboxError, OSError):
-                    await asyncio.shield(sandbox.close())
-                raise
+            await sandbox._request(arguments)
+        try:
+            await sandbox._verify(document)
+        except BaseException:
+            with suppress(SandboxError, OSError):
+                await asyncio.shield(sandbox.close())
+            raise
         return sandbox
+
+    async def _request(self, arguments: list[str]) -> None:
+        """Run `create`. Stopping the CLI doesn't stop the gateway, so a cancelled caller waits
+        for the answer before deleting, and a failed request is deleted more than once."""
+        creating = asyncio.ensure_future(self._control(arguments, "start the sandbox"))
+        try:
+            await asyncio.shield(creating)
+        except asyncio.CancelledError:
+            await _finish(creating)
+            await _finish(asyncio.ensure_future(self._discard(created=not creating.exception())))
+            raise
+        except BaseException:
+            await _finish(asyncio.ensure_future(self._discard(created=False)))
+            raise
+
+    async def _discard(self, *, created: bool) -> None:
+        for delay in (0.0,) if created else (0.0, *_DELETE_AGAIN_S):
+            await asyncio.sleep(delay)
+            self._closed = False
+            with suppress(SandboxError, OSError):
+                await self.close()
 
     async def _verify(self, document: dict[str, object]) -> None:
         """Read back what is in force. A gateway-wide policy can override the one we sent."""
@@ -290,20 +334,29 @@ class OpenShellSandbox(DockerSandbox):
         return ["openshell", "sandbox", "delete", self.name]
 
     async def _control(
-        self, args: Sequence[str], what: str, stdin: bytes | None = None, limit: int = 65_536
+        self,
+        args: Sequence[str],
+        what: str,
+        stdin: bytes | None = None,
+        limit: int = 65_536,
+        *,
+        locked: bool = False,  # the caller already holds the exec lock
     ) -> RawResult:
-        run = self._in_turn if list(args[:3]) == _EXEC else self._run
+        run = self._in_turn if list(args[:3]) == _EXEC and not locked else self._run
         result = await run(args, stdin, _CONTROL_TIMEOUT_S, limit)
         if result.timed_out or result.exit_code != 0:
             detail = result.stderr.decode("utf-8", errors="replace").strip()[:500]
             raise SandboxError(f"openshell could not {what}: {detail or 'timed out'}")
         return result
 
-    async def _feed(self, argv: Sequence[str], data: bytes, what: str) -> None:
+    async def _feed(
+        self, argv: Sequence[str], data: bytes, what: str, *, locked: bool = False
+    ) -> None:
         """Append `data` to the file `argv` writes, in pieces `exec` accepts."""
         for start in range(0, len(data), _CHUNK):
             piece = data[start : start + _CHUNK]
-            await self._control(self._command(argv, stdin=True), what, stdin=piece)
+            command = self._command(argv, stdin=True)
+            await self._control(command, what, stdin=piece, locked=locked)
 
     async def _unpack(self, archive: bytes) -> None:
         copied = "/tmp/.drydock-copy.tar"
@@ -318,14 +371,33 @@ class OpenShellSandbox(DockerSandbox):
             raise
 
     async def write_text(self, path: str, text: str) -> None:
+        """Into a temporary file, then renamed over the target, so no half-written file is left."""
         target = self._inside(path)
         data = text.encode("utf-8")
+        what = f"write {path!r}"
+        temporary = f"{target.rsplit('/', 1)[0]}/.drydock-write-{uuid4().hex}"
         self._cache = None
-        # The path is a positional argument, never part of the script.
-        script = 'mkdir -p -- "$(dirname -- "$1")" && : > "$1"'
-        create = self._command(["sh", "-c", script, "sh", target])
-        await self._control(create, f"write {path!r}")
-        await self._feed(["sh", "-c", 'cat >> "$1"', "sh", target], data, f"write {path!r}")
+        # Paths are positional arguments, never part of a script.
+        create = 'mkdir -p -- "$(dirname -- "$1")" && : > "$1"'
+        append = 'cat >> "$1"'
+        # Keeps the mode of the file it replaces, and writes through a link as `>` would.
+        replace = (
+            't=$(readlink -f -- "$2") && { [ ! -e "$t" ] || chmod --reference="$t" "$1"; } '
+            '&& mv -fT -- "$1" "$t"'
+        )
+        async with in_turn(self._exec_lock):
+            try:
+                command = self._command(["sh", "-c", create, "sh", temporary])
+                await self._control(command, what, locked=True)
+                await self._feed(["sh", "-c", append, "sh", temporary], data, what, locked=True)
+                command = self._command(["sh", "-c", replace, "sh", temporary, target])
+                await self._control(command, what, locked=True)
+            except BaseException:
+                remove = self._command(["rm", "-f", "--", temporary])
+                await _finish(
+                    asyncio.ensure_future(self._run(remove, None, _CONTROL_TIMEOUT_S, 4_096))
+                )
+                raise
 
     async def exec(self, argv: Sequence[str]) -> ExecResult:
         if not argv:
@@ -342,12 +414,14 @@ class OpenShellSandbox(DockerSandbox):
             stderr = result.stderr.decode("utf-8", errors="replace")
             if result.timed_out:
                 await self.close()
-            elif result.exit_code == 1 and stderr.startswith("Error:") and "\u00d7" in stderr:
-                # The CLI failed, not the command. (A command imitating this only fails itself.)
-                raise SandboxError(f"openshell could not run the command: {stderr.strip()[:500]}")
             else:
+                # Also when the CLI itself failed: a command can print the same thing, and the
+                # remote process may outlive a lost connection.
                 await self._kill_leftovers()
                 await self._check_disk()
+                if result.exit_code == 1 and stderr.startswith("Error:") and "\u00d7" in stderr:
+                    detail = stderr.strip()[:500]
+                    raise SandboxError(f"openshell could not run the command: {detail}")
         return ExecResult(
             exit_code=result.exit_code,
             stdout=result.stdout.decode("utf-8", errors="replace"),
@@ -361,7 +435,9 @@ class OpenShellSandbox(DockerSandbox):
         result = await self._run(args, None, _CONTROL_TIMEOUT_S, 4_096)
         if result.exit_code != 0 or result.timed_out:
             await self.close()
-            raise SandboxError("processes survived the command, so the sandbox was deleted")
+            raise SandboxError(
+                "couldn't confirm that no process survived the command, so the sandbox was deleted"
+            )
 
     async def _check_disk(self) -> None:
         """Delete a sandbox that has grown past its size. Only between commands: not a hard cap."""
