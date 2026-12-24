@@ -1,12 +1,31 @@
 """Tests for scripts/install_global_hook.py, with a temporary HOME and global git config."""
 
+import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "install_global_hook.py"
+
+
+def _hooks_can_run() -> bool:
+    """False where the temporary folder is mounted noexec, as in Drydock's own sandbox."""
+    if os.name == "nt":  # Git for Windows runs hooks through its shell
+        return True
+    with tempfile.TemporaryDirectory() as folder:
+        script = Path(folder) / "probe"
+        script.write_text("#!/bin/sh\n", encoding="utf-8")
+        script.chmod(0o755)
+        try:
+            return subprocess.run([str(script)]).returncode == 0
+        except PermissionError:
+            return False
+
+
+runs_hooks = pytest.mark.skipif(not _hooks_can_run(), reason="temporary folder is noexec")
 
 
 @pytest.fixture
@@ -51,6 +70,7 @@ def commit(work: Path, name: str, content: str) -> subprocess.CompletedProcess[s
     return git(work, "commit", "-qm", "c")
 
 
+@runs_hooks
 def test_install_chains_the_repository_hooks(home: Path, tmp_path: Path) -> None:
     assert installer().returncode == 0
     work = make_repo(tmp_path)
@@ -68,6 +88,7 @@ def test_install_chains_the_repository_hooks(home: Path, tmp_path: Path) -> None
     assert "refs/heads/main" in (work / "stdin.log").read_text()
 
 
+@runs_hooks
 def test_a_secret_stops_the_push_before_the_repository_hook(home: Path, tmp_path: Path) -> None:
     assert installer().returncode == 0
     work = make_repo(tmp_path)
@@ -83,6 +104,7 @@ def test_a_secret_stops_the_push_before_the_repository_hook(home: Path, tmp_path
     assert not (work / "ran.log").exists()
 
 
+@runs_hooks
 def test_a_failing_repository_hook_still_fails(home: Path, tmp_path: Path) -> None:
     assert installer().returncode == 0
     work = make_repo(tmp_path)

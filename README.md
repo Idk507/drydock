@@ -71,8 +71,8 @@ they are not benchmarks.
 | Docker sandbox | Conformance tests passed on real Docker | Not applicable |
 | `git.*` tools | Tested against real git; given to no agent | None |
 | OpenShell and MXC sandboxes | Not built | None |
-| Ablation switches (`eval --fixers N`, `eval --web`) | Fake-model tests only; no ablation run yet | None |
-| SWE-bench-Lite run | Not done | None |
+| Ablation switches (`eval --fixers N`, `eval --web`) | Run live once on the planted bugs; too easy to separate them | 1 fixer 10/10, 878k tokens; 3 fixers 9/10 (the miss was in triage), 1183k tokens |
+| SWE-bench-Lite runner (`eval/swebench_lite.py`) | Tested on a toy repo with fakes; never run on the dataset or in Docker. Not the official harness | None |
 
 The live provider used was NVIDIA (OpenAI-compatible). The Anthropic client has not been run live.
 
@@ -226,6 +226,15 @@ uv run drydock eval --case pagination
 uv run drydock eval --report out\eval.html          # also writes eval.json and eval.csv
 uv run drydock eval-review --report out\review.html   # runs all 26 review cases
 uv run python -m drydock.eval.report one.json two.json -o compare.html
+```
+
+A SWE-bench-Lite subset needs your own JSONL of the dataset, clones named `owner__name` and
+images with each project's dependencies. It is not the official harness, and `--gold` shows
+whether an image can pass an instance before you pay for a model run.
+
+```powershell
+uv run python -m drydock.eval.swebench_lite lite.jsonl --repos C:\swe\repos --image "my-swe:{instance_id}" --report out\gold.html --gold
+uv run python -m drydock.eval.swebench_lite lite.jsonl --repos C:\swe\repos --image "my-swe:{instance_id}" --report out\swe.html --limit 1
 ```
 
 `DRYDOCK_RUN_MAX_USD`, `DRYDOCK_RUN_MAX_TOKENS` and `DRYDOCK_RUN_MAX_MINUTES` cap a run.
