@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Sequence
 
-from drydock.agents.fixer import Patch, fixer_spec, write_file_tool
+from drydock.agents.fixer import Patch, fixer_spec, writing_tools
 from drydock.core.fanout import fan_out
 from drydock.core.plugins import NO_PLUGINS, Plugins
 from drydock.core.subagent import Spawner
@@ -37,7 +37,7 @@ async def run_fixers(
             tools = [
                 *fs_tools(workspace),
                 *search_tools(workspace),
-                write_file_tool(workspace, changes, plugins.protects),
+                *writing_tools(workspace, changes, plugins.protects),
                 *shell_tools(workspace),
                 *extra_tools,
             ]

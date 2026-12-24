@@ -58,7 +58,7 @@ they are not benchmarks.
 | `ask` | Run with a live model | 3 model calls, 2067 tokens in, 608 out |
 | `triage` | Run with a live model on three local issues; GitHub side fakes only | Planted injection ignored |
 | `fix-ci` | Run with a live model | One run, VERIFIED |
-| `fix`, `eval` | Run with a live model on the planted bugs | 10/10 VERIFIED (before the 2026-12-22 audit fixes) |
+| `fix`, `eval` | Run with a live model on the planted bugs | 9/10 VERIFIED with the default 3 fixers, 10/10 with 1 (2026-12-24, one run each; [chart](#fan-out-ablation)) |
 | `review`, `eval-review` | Run with a live model on the 26 cases | 19/20 bugs caught, 1 false alarm, 1 incomplete (one run; a checker tweak in it was removed afterwards) |
 | `fix --web`, `fix --resume` | Each run live once on a toy project | Both VERIFIED |
 | `ship` | Run against real GitHub with a live model: it opened and reviewed [PR 44](https://github.com/Idk507/drydock/pull/44) | One run on a docs change: no findings |
@@ -75,6 +75,37 @@ they are not benchmarks.
 | SWE-bench-Lite runner (`eval/swebench_lite.py`) | Tested on a toy repo with fakes; never run on the dataset or in Docker. Not the official harness | None |
 
 The live provider used was NVIDIA (OpenAI-compatible). The Anthropic client has not been run live.
+
+### Fan-out ablation
+
+`eval --fixers 1` against `eval --fixers 3` on the ten planted bugs, 2026-12-24, NVIDIA model,
+one run each.
+
+```mermaid
+xychart-beta
+    title "Bugs VERIFIED, out of 10"
+    x-axis ["1 fixer", "3 fixers"]
+    y-axis "bugs" 0 --> 10
+    bar [10, 9]
+```
+
+```mermaid
+xychart-beta
+    title "Tokens used (thousands)"
+    x-axis ["1 fixer", "3 fixers"]
+    y-axis "thousand tokens" 0 --> 1200
+    bar [878, 1183]
+```
+
+| Fixers | VERIFIED | Time | Tokens |
+|---|---|---|---|
+| 1 | 10/10 | 1681 s | 878k |
+| 3 | 9/10 | 1850 s | 1183k |
+
+This cannot show whether fan-out helps: the bugs are too easy, so one fixer already solves them.
+The one miss with 3 fixers was in triage, before any fixer ran. Its cause is unknown, and the case
+passed when rerun alone; that rerun is not counted in the 9/10. So the charts show what three
+fixers cost here, not that they do worse.
 
 ## What's in the harness
 
