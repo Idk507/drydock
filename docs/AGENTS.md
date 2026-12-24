@@ -11,7 +11,7 @@ All outputs are Pydantic models. Agents marked **read-only** get no write/shell-
 | 3 | **Explorer ×4** | fast | fs.read, fs.list, search.grep (read-only) | TriageReport + strategy → `Candidates[{path, lines, reason, confidence}]` |
 | 4 | **Localizer** (reducer) | standard | fs.read, fs.list, search.grep (read-only) | all Candidates → `Localization{ranked_locations, root_cause_hypothesis}` |
 | 5 | **Reproducer** | standard | read tools, tests.write, shell.run, tests.run, skills.load | Localization → `Repro{test_path, explanation}`; code then proves it fails |
-| 6 | **Fixer ×K** | strong | read tools, fs.write, shell.run, tests.run, skills.load | Repro + Localization + hint → `Patch{rationale}`; the diff comes from its fs.write calls |
+| 6 | **Fixer ×K** | strong | read tools, fs.edit, fs.write, shell.run, tests.run, skills.load | Repro + Localization + hint → `Patch{rationale}`; the diff comes from its fs.edit and fs.write calls |
 | 7 | **Verifier** (reducer) | code, not LLM | runs the test suite in the sandbox | changes → `Attempt`; the smallest accepted one wins |
 | 8 | **Reviewer ×4** | standard | fs.read, fs.list, search.grep (read-only) | diff + angle → `Findings[{path, line, severity, claim, evidence}]` |
 | 9 | **Review Checker** (adversarial) | strong | read tools; shell.run, tests.run with `--depth deep` | Finding → `Check{verdict, basis, severity, reason}` |
