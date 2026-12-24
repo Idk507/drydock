@@ -16,6 +16,14 @@ from drydock.tools.research import checked, research_tool
 PAGE = {"url": "https://docs.example/x", "title": "X", "content": "Use x(y=1)."}
 
 
+class Repo:
+    async def read_text(self, path: str) -> str:
+        return "x==1.2.3"
+
+    async def list_files(self) -> list[str]:
+        return ["requirements.txt"]
+
+
 def web(sent: list[httpx.Request], status: int = 200, limit: int = 8) -> TavilyClient:
     def answer(request: httpx.Request) -> httpx.Response:
         sent.append(request)
@@ -96,3 +104,17 @@ async def test_the_caller_gets_the_brief_and_not_the_page() -> None:
     body = result.content.split("\n", 1)[1].rsplit("\n", 1)[0]
     assert json.loads(body)["confidence"] == "high"
     assert "Use x(y=1)." not in result.content
+
+
+async def test_the_researcher_can_read_the_pinned_version() -> None:
+    llm = FakeLLMClient(
+        [
+            FakeLLMClient.tool_call("deps.version", package="x"),
+            FakeLLMClient.tool_call("submit_result", answer="a", confidence="low"),
+        ]
+    )
+    tools = ToolRegistry([research_tool(web([]), Spawner(llm), repo=Repo())])
+
+    await tools.run(ToolCall(id="0", name="research", arguments={"question": "How do I call x?"}))
+
+    assert "requirements.txt: ==1.2.3" in str(llm.requests[1].messages)

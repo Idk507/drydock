@@ -58,6 +58,7 @@ REPRODUCER = AgentSpec(
 Write it with tests.write and run it with tests.run until it fails for the reported reason: an
 assertion or the reported exception, not an import or syntax error. Never change the code under
 test. The test must pass once the bug is fixed.
+If you have the research tool, use it when the report depends on how a library behaves.
 
 Deliverable: a Repro, submitted with submit_result.
 
