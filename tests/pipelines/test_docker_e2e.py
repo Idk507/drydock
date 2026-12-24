@@ -24,7 +24,7 @@ from drydock.pipelines.steward_pr import StewardState, docker_checkout, steward_
 from drydock.sandbox.docker_provider import DockerSandbox
 from drydock.sandbox.policy import SandboxPolicy
 
-from ..sandbox.test_conformance import pytestmark as needs_docker
+from ..sandbox.test_conformance import needs_docker
 from .test_steward_pr import Fake
 
 pytestmark = needs_docker

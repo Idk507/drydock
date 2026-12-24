@@ -39,6 +39,12 @@ def _ready(provider: str) -> bool:
     return _succeeds(*wsl, "openshell", "sandbox", "list") and _succeeds(*wsl, *inspect)
 
 
+# For other modules whose tests need a real Docker sandbox.
+needs_docker = pytest.mark.skipif(
+    not _ready("docker"), reason="Docker or the image is not available"
+)
+
+
 async def _create(provider: str, repo: Path, policy: SandboxPolicy) -> ExecSandbox:
     if not _ready(provider):
         pytest.skip(f"{provider} or the image is not available")
