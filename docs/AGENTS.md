@@ -10,7 +10,7 @@ All outputs are Pydantic models. Agents marked **read-only** get no write/shell-
 | 2 | **Triage** | fast | fs.read, fs.list, search.grep (read-only) | Issue → `TriageReport{type, severity, repro_hints, stack_trace, affected_area, is_actionable}` |
 | 3 | **Explorer ×4** | fast | fs.read, fs.list, search.grep (read-only) | TriageReport + strategy → `Candidates[{path, lines, reason, confidence}]` |
 | 4 | **Localizer** (reducer) | standard | fs.read, fs.list, search.grep (read-only) | all Candidates → `Localization{ranked_locations, root_cause_hypothesis}` |
-| 5 | **Reproducer** | standard | read tools, tests.write, shell.run, tests.run, skills.load | Localization → `Repro{test_path, explanation}`; code then proves it fails |
+| 5 | **Reproducer** | standard | read tools, tests.write, shell.run, tests.run, skills.load, research (with `--web`) | Localization → `Repro{test_path, explanation}`; code then proves it fails |
 | 6 | **Fixer ×K** | strong | read tools, fs.edit, fs.write, shell.run, tests.run, skills.load | Repro + Localization + hint → `Patch{rationale}`; the diff comes from its fs.edit and fs.write calls |
 | 7 | **Verifier** (reducer) | code, not LLM | runs the test suite in the sandbox | changes → `Attempt`; the smallest accepted one wins |
 | 8 | **Reviewer ×4** | standard | fs.read, fs.list, search.grep (read-only) | diff + angle → `Findings[{path, line, severity, claim, evidence}]` |
@@ -23,7 +23,8 @@ All outputs are Pydantic models. Agents marked **read-only** get no write/shell-
 Also used: a **repro judge** (fast, no tools) that can reject a reproduction, and a **labeller** (fast, no
 tools) behind `drydock triage`. `web.extract` in row 13 is not built.
 
-**`research(question)` tool** is given to Triage, Reproducer, Fixer, Review Checker and Steward. Calling it spawns
+**`research(question)` tool** is given to the Reproducer and Fixer in `fix --web` (planned for Triage, Review
+Checker and Steward). Calling it spawns
 the Docs Researcher as a subagent, so the caller gets only the DocsBrief and never the raw web pages.
 Typical triggers: an unfamiliar error message, a library API the code uses that may have changed, a deprecation
 warning in test output, a CI failure caused by an upstream release.

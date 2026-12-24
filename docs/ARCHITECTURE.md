@@ -53,7 +53,7 @@ src/drydock/
     local_unsafe.py      # `ask` (behind a flag) and tests
   tools/                 # tools agents can call
     fs.py  search.py  shell.py  git.py
-    deps.py              # read pinned versions from uv.lock / requirements / package-lock
+    deps.py              # read pinned versions from uv.lock / requirements / pyproject / package-lock
     research.py          # research(question) → spawns Docs Researcher subagent, returns DocsBrief
   agents/                # agent specs: system prompt + output schema
     triage.py explorer.py localizer.py reproducer.py repro_judge.py fixer.py
@@ -176,7 +176,7 @@ Agents often need **current** docs: a library's API changed, an error message is
 after the model's training cutoff. Drydock adds this without letting web pages steer the fixing agents.
 
 ```
-Fixer / Reproducer / Triage / Steward
+Reproducer / Fixer   (Triage and Steward: not yet)
         │  research("How does pydantic 2.9 handle X?")
         ▼
   tools/research.py ── spawns ──▶ Docs Researcher (subagent, fresh context, read-only)
