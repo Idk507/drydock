@@ -55,6 +55,17 @@ async def test_a_wrong_patch_is_rejected(tmp_path: Path) -> None:
     assert report.outcome == "NO_VALID_FIX" and report.fix is None
 
 
+async def test_a_patch_that_breaks_the_import_is_named_as_that(tmp_path: Path) -> None:
+    # A rewritten module that lost a name: nothing runs, the canary included.
+    client = fixer("def halve(n):\n    return n / 2\n")
+
+    report = await fix_ci(project(tmp_path), Spawner(client), hints=("minimal",))
+
+    assert report.outcome == "NO_VALID_FIX"
+    [attempt] = report.attempts
+    assert "can't be collected" in attempt.reason, attempt.reason
+
+
 async def test_green_tests_ask_no_model(tmp_path: Path) -> None:
     report = await fix_ci(project(tmp_path, code=FIXED), Spawner(FakeLLMClient([])))
 
