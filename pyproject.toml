@@ -21,7 +21,6 @@ dependencies = [
 ]
 
 [project.scripts]
-# drydock.cli arrives in Session 1.5; until then this command fails at runtime.
 drydock = "drydock.cli:app"
 
 [project.optional-dependencies]
@@ -77,8 +76,8 @@ addopts = ["--import-mode=importlib", "--strict-markers", "--strict-config"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
-# Shared settings only. Strictness is passed on the command line:
-#   uv run mypy --strict src/drydock/core src/drydock/sandbox
+# Shared settings only. Strictness is passed on the command line, as CI does:
+#   uv run mypy --strict src/drydock
 [tool.mypy]
 python_version = "3.12"
 mypy_path = "src"

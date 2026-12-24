@@ -40,6 +40,7 @@ and the trace shows at least one `research()` call returning a cited DocsBrief f
 **4.2** `agents/verifier.py` (deterministic scoring + tie-break) → finish `fix_issue.py` to VERIFIED
 **4.3** `eval/seeded_bugs.py`: 10 small repos with injected bugs → first resolve-rate number
 ✅ Done when: `drydock fix --local ./repo --issue-file bug.md` outputs a verified diff on ≥6/10 seeded bugs.
+As built: `uv run drydock fix --repo C:\path\to\project --issue-file bug.md` (and `uv run drydock eval` for the seeded bugs).
 
 ## Phase 5: Hooks, skills, plugins
 **5.1** `core/hooks.py` + builtin hooks (dangerous-command blocker, secret redactor, cost recorder)
@@ -53,6 +54,7 @@ and the trace shows at least one `research()` call returning a cited DocsBrief f
 **6.3** `integrations/mcp_client.py` (wrap MCP tools into registry, hooks still apply)
 **6.4** `integrations/mcp_server.py`: `drydock mcp-serve` so Claude Code can call `fix_issue`
 ✅ Done when: `drydock fix --repo owner/name --issue N` opens a real draft PR on your own test repo; Claude Code can invoke Drydock over MCP.
+As built: `uv run drydock fix --repo C:\path\to\checkout --github owner/name --issue N --open-pr`.
 
 ## Phase 7: Review agents (Code Review parity)
 **7.1** `agents/reviewer.py` (4 angles) → `agents/review_checker.py` (adversarial)

@@ -1,5 +1,9 @@
 # Gap analysis: Drydock against Claude Code, CodeRabbit and Copilot triage
 
+> **Snapshot from 2026-12-15, not kept up to date.** The "Drydock" column and "Where Drydock stood"
+> describe that day. Much of it has been built since: see the status table in the
+> [README](../README.md) and the progress log in [ROADMAP](ROADMAP.md).
+
 Written 2026-12-15 from public product documentation. It records what those products do that
 Drydock does not, and the order in which Drydock should close the gaps. Claims about other
 products are from their docs and posts, not from using them.
