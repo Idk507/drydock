@@ -34,13 +34,16 @@ _PLAIN = (
     "--src-prefix=a/",
     "--dst-prefix=b/",
 )
+# A full path, as a bare name would be looked up on PATH, which may name the checkout. Nothing
+# can be below a file.
+_NOT_A_PROGRAM = f"{Path(__file__).resolve().as_posix()}/none"
 _NO_PROGRAMS = (
     ("core.fsmonitor", "false"),
     ("log.showSignature", "false"),  # would run gpg
     ("diff.submodule", "short"),
     # `$Format:%G?$` in an export-subst file makes `archive` check a signature.
     *(
-        (key, "drydock-no-gpg")
+        (key, _NOT_A_PROGRAM)
         for key in ("gpg.program", "gpg.openpgp.program", "gpg.x509.program", "gpg.ssh.program")
     ),
 )

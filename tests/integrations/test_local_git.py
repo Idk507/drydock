@@ -207,6 +207,13 @@ def test_export_subst_runs_no_signature_program(repo: Path, key: str) -> None:
     assert not (repo.parent / "ran-gpg").exists()
 
 
+def test_the_stand_in_for_gpg_is_not_looked_up_on_path() -> None:
+    # With "." on PATH a bare name could be a file the repository holds.
+    programs = [Path(value) for key, value in local_git._NO_PROGRAMS if key.startswith("gpg.")]
+    assert len(programs) == 4
+    assert all(p.is_absolute() and not p.exists() for p in programs)
+
+
 def test_a_filter_name_that_is_not_utf8_stops_the_read(repo: Path) -> None:
     (repo / ".git" / "info" / "attributes").write_bytes(b"*.txt filter=\xff\n")
     with (repo / ".git" / "config").open("ab") as config:
