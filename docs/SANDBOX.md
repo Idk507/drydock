@@ -1,7 +1,8 @@
 # Sandbox layer
 
 Agents run untrusted, model-generated commands (`pip install`, `pytest`, arbitrary scripts) against an untrusted repo.
-Everything goes through one interface. **Only the Docker backend is built**; OpenShell and MXC are planned.
+Everything goes through one interface. **The Docker and OpenShell backends are built**; MXC is deferred.
+The CLI and pipelines still create Docker sandboxes only: nothing selects a backend yet.
 
 ## 1. Interface
 
@@ -53,9 +54,28 @@ Each provider translates the policy to its native form.
 | Backend | Where it runs | How policy maps | Phase |
 |---|---|---|---|
 | **Docker** | Windows via Docker Desktop (WSL2 engine) | repo copied into a tmpfs workspace, `--network none` (an allowlist is refused; an egress proxy is planned), `--user`, `--cpus`, `--memory`, `--pids-limit`, `--cap-drop ALL`, `--read-only` rootfs | 2.1 (baseline) |
-| **NVIDIA OpenShell** (planned) | Linux, so run inside **WSL2** on Windows | Declarative YAML policy; filesystem (Landlock), process (seccomp, unprivileged), network (hot-reloadable allowlist), inference routing. Drive the `openshell` CLI (`uv tool install -U openshell`, `openshell sandbox create ...`) from the provider | 2.2 |
+| **NVIDIA OpenShell** | Linux, so run inside **WSL2** on Windows | `openshell` CLI (`wsl -d Ubuntu --exec` on Windows); Landlock `hard_requirement`, uid 1000, no network rules (an allowlist is refused), see 3.1 | 2.2 |
 | **Microsoft Execution Containers (MXC)** (planned) | Native Windows 11 (also macOS/Linux process containers) | JSON policy across containment / process / filesystem / network / UI; backends: process container (AppContainer), session container, WSL container, MicroVM (experimental); modes: enforcement / learning / permissive | 2.3 |
 | LocalUnsafe | host | none; reads for `ask` (needs `--i-know-this-is-unsafe`) and tests | 1 |
+
+### 3.1 OpenShell provider (`sandbox/openshell_provider.py`)
+
+Written and run against `openshell` 0.1.7, Docker compute driver, Windows 11 with WSL2.
+
+| Policy field | How it is enforced | Gap |
+|---|---|---|
+| `network="none"` | A policy without `network_policies` | `allowlist` is refused: not built |
+| filesystem | Landlock: only `/workspace`, `/tmp`, `/dev/null` writable; the policy is read back | `/dev/shm` is not writable (it is under Docker), so `multiprocessing` locks fail |
+| `cpus` | `--cpu`, confirmed in the cgroup | None |
+| `memory_mb` | `--memory` is half: OpenShell adds as much swap. The sum is confirmed in the cgroup | Only half is RAM |
+| `max_processes` | `RLIMIT_NPROC` on each command (OpenShell's own cap is 2048) | The kernel counts uid 1000 across the host, so the sandbox gets less, sometimes much less; `create` refuses if nothing is left |
+| `lifetime_s` | Main process `sleep`, `--no-keep` | None seen |
+| `exec_timeout_s` | `timeout -s KILL` inside (the CLI's `--timeout` leaves the process running) | None seen |
+| leftover processes | Killed one by one after each command (OpenShell refuses `kill -1`) until several passes find nothing and no pid was handed out; else the sandbox is deleted | A fork chain costs the sandbox |
+| `workspace_mb`, `/tmp` size | **Not capped.** Checked after each command; over the limit, the sandbox is deleted | One command can fill the host's Docker disk. `create` refuses without `accept_disk_gap=True` |
+
+A hard disk cap would need a gateway change (`allow_driver_config`), which the provider does not
+make. A snapshot is a `tar` of `/workspace` into a second sandbox; `/tmp` is not carried over.
 
 > ⚠️ OpenShell and MXC are new (2026) and their APIs change. When implementing 2.2 / 2.3, have Claude Code read the
 > current docs and samples first (github.com/microsoft/mxc, docs.nvidia.com/openshell) and write the provider against
@@ -71,7 +91,8 @@ Each provider translates the policy to its native form.
 ## 5. Tests every backend must pass
 
 `tests/sandbox/test_conformance.py` covers today: running code in the repo, secrets not copied, no
-network, read-only root filesystem, non-root user, write and read, independent snapshots. The list
+network, read-only root filesystem, non-root user, write and read, independent snapshots. Each case
+runs on Docker and on OpenShell, and more cases cover what the OpenShell provider enforces itself. The list
 below is the target; the allowlist, fork bomb and timeout items are not in that file.
 
 1. Can read/write inside `/workspace`.

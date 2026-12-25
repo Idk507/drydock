@@ -70,7 +70,8 @@ they are not benchmarks.
 | Skills | Loading seen in a live trace | The JavaScript run did not load its skill |
 | Docker sandbox | Conformance tests passed on real Docker | Not applicable |
 | `git.*` tools | Tested against real git; given to no agent | None |
-| OpenShell and MXC sandboxes | Not built | None |
+| OpenShell sandbox (`openshell_provider.py`) | Conformance tests passed on real OpenShell 0.1.7 (Windows with WSL2); not used by any command | No hard disk cap, so it must be asked for (`accept_disk_gap=True`); [gaps](docs/SANDBOX.md) |
+| MXC sandbox | Not built (deferred) | None |
 | Ablation switches (`eval --fixers N`, `eval --web`) | Run live once on the planted bugs; too easy to separate them | 1 fixer 10/10, 878k tokens; 3 fixers 9/10 (the miss was in triage), 1183k tokens |
 | SWE-bench-Lite runner (`eval/swebench_lite.py`) | Tested on a toy repo with fakes; never run on the dataset or in Docker. Not the official harness | None |
 

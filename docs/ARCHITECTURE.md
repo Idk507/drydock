@@ -18,7 +18,7 @@
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-OpenShell and MXC are planned, not built.
+MXC is planned, not built. The OpenShell provider is built, but no command selects it.
 
 ## 2. Package layout
 
@@ -70,7 +70,7 @@ src/drydock/
   approvals.yml
 ```
 
-**Planned, not built:** `sandbox/openshell_provider.py`, `sandbox/mxc_provider.py`,
+**Planned, not built:** `sandbox/mxc_provider.py`,
 `tools/github.py`, `tools/web.py`, `agents/pr_author.py`, and `.drydock/` `settings.yaml`,
 `hooks.yaml`, `sandbox.yaml`, `skills/` and `agents/`.
 
