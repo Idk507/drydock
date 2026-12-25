@@ -6,6 +6,7 @@ Both only report what they would do unless `--push` is given.
 import asyncio
 import ipaddress
 import logging
+import sys
 from contextlib import suppress
 from pathlib import Path
 from typing import Annotated, Never
@@ -13,6 +14,7 @@ from typing import Annotated, Never
 import structlog
 import typer
 from pydantic import SecretStr, ValidationError
+from structlog.typing import EventDict
 
 from drydock.agents.steward import CiFailed
 from drydock.config import ConfigError, Settings
@@ -37,6 +39,27 @@ from drydock.sandbox.policy import SandboxPolicy
 GRACE_S = 120.0
 
 
+def _configure_logging(level: str, secrets: tuple[str, ...]) -> None:
+    """One JSON object per line on stderr, with secrets removed from every value."""
+    cleaner = Tracer(secrets=secrets)
+
+    def scrub(_: object, __: str, event: EventDict) -> EventDict:
+        return {key: cleaner.clean(value) for key, value in event.items()}
+
+    structlog.configure(
+        processors=[
+            structlog.processors.add_log_level,
+            structlog.processors.TimeStamper(fmt="iso", utc=True),
+            structlog.processors.format_exc_info,
+            scrub,
+            # `default` covers what `scrub` passes through, such as an exception object.
+            structlog.processors.JSONRenderer(default=lambda value: cleaner.redact(repr(value))),
+        ],
+        wrapper_class=structlog.make_filtering_bound_logger(logging.getLevelNamesMapping()[level]),
+        logger_factory=structlog.PrintLoggerFactory(file=sys.stderr),
+    )
+
+
 class _Run:
     """What both commands set up: settings, secrets, state and a metered spawner."""
 
@@ -48,8 +71,6 @@ class _Run:
             GitHub(repo)  # refuses a bad name before anything starts
         except (ConfigError, ValidationError, GitHubError) as error:
             _fail(str(error))
-        level = logging.getLevelNamesMapping()[self.settings.log_level]
-        structlog.configure(wrapper_class=structlog.make_filtering_bound_logger(level))
         if push and self.settings.github_token is None:
             _fail("--push needs GITHUB_TOKEN")
         self.repo = repo
@@ -59,6 +80,7 @@ class _Run:
             for name in type(self.settings).model_fields
             if isinstance(value := getattr(self.settings, name), SecretStr)
         )
+        _configure_logging(self.settings.log_level, self.secrets)
         self.folder = self.settings.runs_dir / "steward"
         self.state = StewardState(self.folder / "state.json")
         run_id = new_run_id()

@@ -12,6 +12,7 @@ from pathlib import Path
 from drydock.agents.fixer import HINTS
 from drydock.core.blackboard import Blackboard, RunState, Stage
 from drydock.core.messages import FrozenModel
+from drydock.core.programs import find_program
 from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.trace import new_run_id
 from drydock.eval.seeded_bugs import HIDDEN_TEST, SeededBug
@@ -175,8 +176,11 @@ def summary(results: Sequence[CaseResult]) -> str:
 
 
 async def git_apply(root: Path, diff: str) -> bool:
+    git = find_program("git")
+    if git is None:
+        raise SandboxError("git was not found")
     process = await asyncio.create_subprocess_exec(
-        "git",
+        git,
         "-c",
         "core.autocrlf=false",
         "apply",
