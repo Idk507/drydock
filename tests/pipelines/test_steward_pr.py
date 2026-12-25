@@ -21,7 +21,13 @@ from drydock.core.agent import SUBMIT_TOOL
 from drydock.core.subagent import Spawner
 from drydock.integrations.github_api import FileUpdate, GitHub, GitHubError
 from drydock.llm.fake import FakeLLMClient
-from drydock.pipelines.steward_pr import StewardResult, StewardState, steward_pr, unpack_archive
+from drydock.pipelines.steward_pr import (
+    PushFailed,
+    StewardResult,
+    StewardState,
+    steward_pr,
+    unpack_archive,
+)
 from drydock.sandbox.base import ExecSandbox, SandboxError
 
 from ..eval.test_end_to_end import HostSandbox
@@ -384,7 +390,7 @@ class LostReply(Fake):
 async def test_an_unconfirmed_push_keeps_its_attempt(tmp_path: Path) -> None:
     fake = LostReply()
 
-    with pytest.raises(GitHubError, match="may or may not have been pushed"):
+    with pytest.raises(PushFailed, match="may or may not have been pushed"):
         await run(fake, tmp_path)
 
     assert (await run(fake, tmp_path)).reason == "this commit was already tried"

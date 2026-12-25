@@ -25,7 +25,14 @@ from drydock.integrations.github_api import GitHub, GitHubError
 from drydock.llm.client import LLMError
 from drydock.llm.factory import create_client
 from drydock.llm.pricing import cost_text
-from drydock.pipelines.steward_pr import StewardResult, StewardState, docker_checkout, steward_pr
+from drydock.pipelines.fix_ci import CiReport
+from drydock.pipelines.steward_pr import (
+    PushFailed,
+    StewardResult,
+    StewardState,
+    docker_checkout,
+    steward_pr,
+)
 from drydock.sandbox.base import SandboxError
 from drydock.sandbox.policy import SandboxPolicy
 
@@ -76,8 +83,10 @@ class _Run:
         _configure_logging(self.settings.log_level, self.secrets)
         self.folder = self.settings.runs_dir / "steward"
         self.state = StewardState(self.folder / "state.json")
+        run_id = new_run_id()
+        self.run_dir = self.settings.runs_dir / run_id
         try:
-            tracer = Tracer.for_run(self.settings.runs_dir, new_run_id(), secrets=self.secrets)
+            tracer = Tracer.for_run(self.settings.runs_dir, run_id, secrets=self.secrets)
         except OSError as error:
             _fail(f"can't write runs to {self.settings.runs_dir}: {error}")
         self.spawner = MeteredSpawner(
@@ -102,22 +111,25 @@ class _Run:
                 # Not every token may read checks; the event's own text is used then.
                 with suppress(GitHubError):
                     log = "\n".join([log, *await github.annotations(check_run_id)])
-            result = await steward_pr(
-                github,
-                number,
-                checkout=docker_checkout(github, self.policy),
-                spawner=spawner,
-                state=self.state,
-                push=self.push,
-                head_sha=head_sha,
-                log=log,
-                secrets=self.secrets,
-            )
+            try:
+                result = await steward_pr(
+                    github,
+                    number,
+                    checkout=docker_checkout(github, self.policy),
+                    spawner=spawner,
+                    state=self.state,
+                    push=self.push,
+                    head_sha=head_sha,
+                    log=log,
+                    secrets=self.secrets,
+                )
+            except PushFailed as error:  # the fix is paid for: don't lose it
+                saved = _save_patch(self.run_dir, number, error.report)
+                cost = cost_text(spawner.cost_usd, spawner.unpriced)
+                why = f"{error}\nPatch saved to: {saved}\ncost {cost}"
+                raise GitHubError(why, error.status) from error
         if result.report is not None and result.report.fix is not None:
-            self.folder.mkdir(parents=True, exist_ok=True)
-            (self.folder / f"pr-{number}.patch").write_text(
-                result.report.fix.diff, encoding="utf-8", errors="replace", newline="\n"
-            )
+            _save_patch(self.folder, number, result.report)
         return result, cost_text(spawner.cost_usd, spawner.unpriced)
 
 
@@ -223,6 +235,15 @@ def _is_loopback(host: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _save_patch(folder: Path, number: int, report: CiReport) -> Path:
+    """The report's fix, as a file `git apply` takes."""
+    assert report.fix is not None
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"pr-{number}.patch"
+    path.write_text(report.fix.diff, encoding="utf-8", errors="replace", newline="\n")
+    return path
 
 
 def _printable(text: str) -> str:

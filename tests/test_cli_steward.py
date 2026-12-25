@@ -1,22 +1,31 @@
 import json
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
 from pathlib import Path
+from tempfile import mkdtemp
 
+import httpx
 import pytest
 import structlog
+import typer
+from pydantic import SecretStr
 from structlog.testing import capture_logs
+from typer.testing import CliRunner
 
-from drydock.cli_steward import _Run
+from drydock import cli_steward
+from drydock.cli_steward import _Run, register_steward
+from drydock.integrations.github_api import GitHub
+from drydock.pipelines.steward_pr import Checkout, unpack_archive
+from drydock.sandbox.base import ExecSandbox
+from drydock.sandbox.policy import SandboxPolicy
+
+from .eval.test_end_to_end import HostSandbox
+from .pipelines.test_steward_pr import Fake, fixer
+
+TOKEN = "not-a-real-token"  # secret-scan: allow
 
 
-@pytest.fixture(autouse=True)
-def reset_logging() -> Iterator[None]:
-    structlog.reset_defaults()
-    yield
-    structlog.reset_defaults()
-
-
-def _environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def settings_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env_file = tmp_path / "empty.env"  # so the developer's own .env is never read
     env_file.write_text("", encoding="utf-8")
     monkeypatch.setenv("DRYDOCK_ENV_FILE", str(env_file))
@@ -25,6 +34,13 @@ def _environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DRYDOCK_LLM_BASE_URL", "http://localhost:1")
     for tier in ("FAST", "STANDARD", "STRONG"):
         monkeypatch.setenv(f"DRYDOCK_MODEL_{tier}", "fake-model")
+
+
+@pytest.fixture(autouse=True)
+def reset_logging() -> Iterator[None]:
+    structlog.reset_defaults()
+    yield
+    structlog.reset_defaults()
 
 
 @pytest.mark.parametrize(
@@ -39,7 +55,7 @@ def _environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def test_log_level_setting_filters_structlog(
     level: str | None, kept: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _environment(tmp_path, monkeypatch)
+    settings_env(tmp_path, monkeypatch)
     monkeypatch.delenv("DRYDOCK_LOG_LEVEL", raising=False)
     if level is not None:
         monkeypatch.setenv("DRYDOCK_LOG_LEVEL", level)
@@ -58,7 +74,7 @@ def test_log_level_setting_filters_structlog(
 def test_logs_are_json_without_secrets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _environment(tmp_path, monkeypatch)
+    settings_env(tmp_path, monkeypatch)
     secret = "not-a-real-webhook-secret"  # secret-scan: allow
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", secret)
 
@@ -77,3 +93,52 @@ def test_logs_are_json_without_secrets(
     assert "boom" in record["exception"]
     assert record["timestamp"]
     assert secret not in err
+
+
+class EchoingRefusal(Fake):
+    """A 403 on every write, whose message repeats the token."""
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.method in ("POST", "PATCH"):
+            return httpx.Response(403, json={"message": f"Resource not accessible to {TOKEN}"})
+        return super().__call__(request)
+
+
+def test_a_refused_push_keeps_the_patch_and_tells_the_cost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("GITHUB_TOKEN", TOKEN)
+    fake = EchoingRefusal()
+
+    def checkout_on_host(github: GitHub, policy: SandboxPolicy) -> Checkout:
+        @asynccontextmanager
+        async def checkout(sha: str) -> AsyncIterator[ExecSandbox]:
+            folder = Path(mkdtemp(dir=tmp_path))
+            unpack_archive(await github.archive(sha), folder)
+            sandbox = HostSandbox(folder, Path(mkdtemp(dir=tmp_path)))
+            try:
+                yield sandbox
+            finally:
+                await sandbox.close()
+
+        return checkout
+
+    def github_client(repo: str, token: SecretStr | None = None) -> GitHub:
+        return GitHub(repo, token, transport=httpx.MockTransport(fake))
+
+    monkeypatch.setattr(cli_steward, "create_client", lambda settings: fixer())
+    monkeypatch.setattr(cli_steward, "GitHub", github_client)
+    monkeypatch.setattr(cli_steward, "docker_checkout", checkout_on_host)
+    app = typer.Typer()
+    register_steward(app)
+
+    result = CliRunner().invoke(app, ["steward", "--github", "o/r", "--pr", "4", "--push"])
+
+    assert result.exit_code == 2, result.output
+    [patch] = (tmp_path / "runs").glob("*/pr-4.patch")
+    assert "+    return n * 2" in patch.read_text(encoding="utf-8")
+    assert "403" in result.stderr
+    assert f"Patch saved to: {patch}" in result.stderr
+    assert "cost " in result.stderr
+    assert TOKEN not in result.output
