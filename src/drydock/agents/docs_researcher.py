@@ -3,6 +3,7 @@
 from typing import Literal
 
 from pydantic import Field
+from pydantic.json_schema import SkipJsonSchema
 
 from drydock.agents import UNTRUSTED
 from drydock.core.agent import AgentSpec
@@ -18,6 +19,8 @@ class DocsBrief(FrozenModel):
     answer: str = Field(max_length=2000)
     citations: tuple[Citation, ...] = Field(default=(), max_length=5)
     confidence: Literal["low", "medium", "high"]
+    # Filled in by code from what deps.version returned, so the model isn't asked for it.
+    versions_checked: SkipJsonSchema[tuple[str, ...]] = ()
 
 
 DOCS_RESEARCHER = AgentSpec(

@@ -191,6 +191,8 @@ Reproducer / Fixer   (Triage and Steward: not yet)
 Not built yet: `web.extract` and `include_domains` in the diagram above. Only `web.search` exists.
 
 Design rules:
+- **Versions recorded.** Code fills `versions_checked` with what `deps.version` returned in that call
+  (for example `pydantic ==2.9.2`), replacing anything the model wrote there.
 - **Version-aware queries.** The researcher first reads the pinned version from the target repo's lockfile and
   puts it in the query, so it reads docs for *the version in use*, not whatever is newest.
 - **Domain preference (planned).** `.drydock/settings.yaml → web.preferred_domains` would be filled automatically from the

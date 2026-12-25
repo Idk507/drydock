@@ -5,6 +5,7 @@ Both only report what they would do unless `--push` is given.
 
 import asyncio
 import ipaddress
+import logging
 from contextlib import suppress
 from pathlib import Path
 from typing import Annotated, Never
@@ -40,6 +41,8 @@ class _Run:
             GitHub(repo)  # refuses a bad name before anything starts
         except (ConfigError, ValidationError, GitHubError) as error:
             _fail(str(error))
+        level = logging.getLevelNamesMapping()[self.settings.log_level]
+        structlog.configure(wrapper_class=structlog.make_filtering_bound_logger(level))
         if push and self.settings.github_token is None:
             _fail("--push needs GITHUB_TOKEN")
         self.repo = repo

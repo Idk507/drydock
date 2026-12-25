@@ -7,7 +7,7 @@ shaped like a version are passed on, never other text from the files.
 import json
 import re
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 
@@ -36,7 +36,9 @@ class VersionArgs(FrozenModel):
     )
 
 
-def deps_tool(sandbox: Sandbox) -> Tool:
+def deps_tool(sandbox: Sandbox, seen: Callable[[str], None] = lambda _: None) -> Tool:
+    """`seen` is told each "package version" the tool returns."""
+
     @tool(
         "deps.version",
         "The version of a library that the repository under study uses, from its lock or "
@@ -56,7 +58,9 @@ def deps_tool(sandbox: Sandbox) -> Tool:
                 except (SandboxError, ValueError):  # too large, or not the format its name says
                     unreadable.append(path)
                     continue
-                found += [f"{path}: {v}" for v in dict.fromkeys(versions)]
+                for v in dict.fromkeys(versions):
+                    found.append(f"{path}: {v}")
+                    seen(f"{args.package} {v}")
         lines = found[:MAX_FOUND] or [f"[no version of {args.package!r} found]"]
         if unreadable:
             lines.append(f"[could not read: {', '.join(unreadable[:MAX_FOUND])}]")

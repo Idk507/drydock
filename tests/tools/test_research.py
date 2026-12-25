@@ -118,3 +118,29 @@ async def test_the_researcher_can_read_the_pinned_version() -> None:
     await tools.run(ToolCall(id="0", name="research", arguments={"question": "How do I call x?"}))
 
     assert "requirements.txt: ==1.2.3" in str(llm.requests[1].messages)
+
+
+async def test_the_brief_says_which_versions_were_looked_up_not_what_the_model_claims() -> None:
+    llm = FakeLLMClient(
+        [
+            FakeLLMClient.tool_call("deps.version", package="x"),
+            FakeLLMClient.tool_call("deps.version", package="x"),
+            FakeLLMClient.tool_call(
+                "submit_result", answer="a", confidence="low", versions_checked=["x 9.9.9"]
+            ),
+        ]
+    )
+    tools = ToolRegistry([research_tool(web([]), Spawner(llm), repo=Repo())])
+
+    result = await tools.run(
+        ToolCall(id="0", name="research", arguments={"question": "How do I call x?"})
+    )
+
+    body = result.content.split("\n", 1)[1].rsplit("\n", 1)[0]
+    assert json.loads(body)["versions_checked"] == ["x ==1.2.3"]
+
+
+def test_versions_nothing_looked_up_are_dropped() -> None:
+    brief = DocsBrief(answer="a", confidence="low", versions_checked=("x 9.9.9",))
+
+    assert checked(brief, set()).versions_checked == ()
