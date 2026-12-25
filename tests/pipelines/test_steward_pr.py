@@ -92,7 +92,7 @@ class Fake:
         if path.startswith("/collaborators/"):
             user = path.split("/")[2]
             return httpx.Response(200, json={"permission": self.permissions.get(user, "none")})
-        if path.startswith("/contents/"):
+        if path.startswith("/contents/") and path.removeprefix("/contents/") in self.files:
             data = base64.b64encode(self.files[path.removeprefix("/contents/")].encode()).decode()
             return httpx.Response(200, json={"encoding": "base64", "content": data})
         return httpx.Response(404, json={"message": "Not Found"})

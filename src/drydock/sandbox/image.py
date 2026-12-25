@@ -100,25 +100,39 @@ async def _run(argv: tuple[str, ...], cwd: Path) -> str:
 
 async def build_image(repo: Path, *, base: str = BASE_IMAGE, tag: str = "") -> str:
     """Build the image for `repo` and return its name."""
+    with TemporaryDirectory(prefix="drydock-image-") as folder:
+        context, name = await _context(repo, Path(folder), base)
+        name = tag or name
+        await _run(("docker", "build", "--tag", name, "."), context)
+    return name
+
+
+async def built_image(repo: Path) -> str:
+    """The name of the image `build_image` already made for `repo`'s files, or "". The name is a
+    digest of what goes into the image, so one made from other dependencies is never taken."""
+    with TemporaryDirectory(prefix="drydock-image-") as folder:
+        context, name = await _context(repo, Path(folder), BASE_IMAGE)
+        found = await _run(("docker", "image", "ls", "--quiet", name), context)
+    return name if found.strip() else ""
+
+
+async def _context(repo: Path, work: Path, base: str) -> tuple[Path, str]:
+    """What `docker build` is sent for `repo`, written under `work`, and the image's name."""
     missing = [name for name in ("pyproject.toml", "uv.lock") if not (repo / name).is_file()]
     if missing:
         raise SandboxError(f"{repo} has no {' or '.join(missing)}: only uv projects are supported")
-    with TemporaryDirectory(prefix="drydock-image-") as folder:
-        work = Path(folder)
-        for name in ("pyproject.toml", "uv.lock"):
-            copy(repo / name, work / name)
-        requirements = checked(await _run(_EXPORT, work))
-        dist_info, record = metadata((work / "pyproject.toml").read_text(encoding="utf-8"))
-        recipe = dockerfile(base, dist_info)
-        digest = hashlib.sha256((recipe + requirements + record).encode()).hexdigest()[:12]
-        name = tag or f"{IMAGE_NAME}:{digest}"
-        # A context of its own, holding only the list: nothing else of the project is sent.
-        context = work / "context"
-        context.mkdir()
-        (context / "requirements.txt").write_text(requirements, encoding="utf-8", newline="\n")
-        if record:
-            (context / "METADATA").write_text(record, encoding="utf-8", newline="\n")
-        (context / "workspace.pth").write_text("/workspace/src\n", encoding="utf-8", newline="\n")
-        (context / "Dockerfile").write_text(recipe, encoding="utf-8", newline="\n")
-        await _run(("docker", "build", "--tag", name, "."), context)
-    return name
+    for name in ("pyproject.toml", "uv.lock"):
+        copy(repo / name, work / name)
+    requirements = checked(await _run(_EXPORT, work))
+    dist_info, record = metadata((work / "pyproject.toml").read_text(encoding="utf-8"))
+    recipe = dockerfile(base, dist_info)
+    digest = hashlib.sha256((recipe + requirements + record).encode()).hexdigest()[:12]
+    # A context of its own, holding only the list: nothing else of the project is sent.
+    context = work / "context"
+    context.mkdir()
+    (context / "requirements.txt").write_text(requirements, encoding="utf-8", newline="\n")
+    if record:
+        (context / "METADATA").write_text(record, encoding="utf-8", newline="\n")
+    (context / "workspace.pth").write_text("/workspace/src\n", encoding="utf-8", newline="\n")
+    (context / "Dockerfile").write_text(recipe, encoding="utf-8", newline="\n")
+    return context, f"{IMAGE_NAME}:{digest}"

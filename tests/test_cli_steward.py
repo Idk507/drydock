@@ -1,3 +1,5 @@
+import asyncio
+import base64
 import json
 import re
 from collections.abc import AsyncIterator, Iterator
@@ -19,11 +21,12 @@ from drydock.core.agent import SUBMIT_TOOL
 from drydock.integrations.github_api import GitHub, GitHubError
 from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines.steward_pr import Checkout, unpack_archive
-from drydock.sandbox.base import ExecSandbox
+from drydock.sandbox import image
+from drydock.sandbox.base import ExecSandbox, SandboxError
 from drydock.sandbox.policy import SandboxPolicy
 
 from .eval.test_end_to_end import HostSandbox
-from .pipelines.test_steward_pr import BROKEN, FIXED, Fake, fixer
+from .pipelines.test_steward_pr import BROKEN, FILES, FIXED, Fake, fixer
 
 TOKEN = "not-a-real-token"  # secret-scan: allow
 
@@ -197,3 +200,107 @@ async def test_a_later_patch_does_not_replace_an_earlier_one(
 
     patches = [p.read_text(encoding="utf-8") for p in (tmp_path / "runs").glob("*/pr-4*.patch")]
     assert sorted("return 2 * n" in text for text in patches) == [False, True]
+
+
+BASE_LOCK, HEAD_LOCK = "idna==3.0\n", "evil==1.0\n"
+PROJECT = '[project]\nname = "p"\nversion = "1"\n'
+
+
+class Project(Fake):
+    """A uv project whose PR (the head) has another lock file than its base branch, `dev`."""
+
+    def __init__(self, base_lock: str | None = BASE_LOCK) -> None:
+        super().__init__({**FILES, "pyproject.toml": PROJECT, "uv.lock": HEAD_LOCK})
+        self.base = {"pyproject.toml": PROJECT, "uv.lock": base_lock}
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        _, found, name = request.url.path.partition("/contents/")
+        if found and request.url.params.get("ref") == "dev":
+            text = self.base.get(name)
+            if text is None:
+                return httpx.Response(404, json={"message": "Not Found"})
+            data = base64.b64encode(text.encode()).decode()
+            return httpx.Response(200, json={"encoding": "base64", "content": data})
+        return super().__call__(request)
+
+
+class Docker:
+    """`uv export` echoes the lock file; `docker` knows the images built so far."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.images: set[str] = set()
+        self.calls: list[str] = []
+        self.down = False
+        monkeypatch.setattr(image, "_run", self.run)
+
+    async def run(self, argv: tuple[str, ...], cwd: Path) -> str:
+        if argv[0] == "uv":
+            return (cwd / "uv.lock").read_text(encoding="utf-8")
+        self.calls.append(argv[1])
+        if self.down:
+            raise SandboxError("docker image failed: no daemon")
+        if argv[1] == "build":
+            self.images.add(argv[argv.index("--tag") + 1])
+            return ""
+        return "0123456789ab\n" if argv[-1] in self.images else ""
+
+    def build(self, folder: Path, lock: str) -> str:
+        """What `drydock sandbox-image` would build from a checkout with this lock file."""
+        folder.mkdir()
+        (folder / "pyproject.toml").write_text(PROJECT, encoding="utf-8")
+        (folder / "uv.lock").write_text(lock, encoding="utf-8")
+        return asyncio.run(image.build_image(folder))
+
+
+def test_the_base_branch_deps_image_is_used_when_built(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docker = Docker(monkeypatch)
+    built = docker.build(tmp_path / "checkout", BASE_LOCK)
+    images = wire_to_host(Project(), fixer(), tmp_path, monkeypatch)
+
+    result = invoke_steward()
+
+    assert result.exit_code == 0, result.output
+    assert images == [built]
+    assert "sandbox-image" not in result.stderr
+
+
+def test_an_image_of_the_pr_heads_files_is_not_picked_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docker = Docker(monkeypatch)
+    docker.build(tmp_path / "checkout", HEAD_LOCK)
+    images = wire_to_host(Project(), fixer(), tmp_path, monkeypatch)
+
+    result = invoke_steward()
+
+    assert images == ["drydock-sandbox"]
+    assert "uv run drydock sandbox-image --repo" in result.stderr
+    assert docker.calls.count("build") == 1  # only the test's own: nothing is built for the user
+
+
+def test_docker_trouble_keeps_the_default_image_and_says_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Docker(monkeypatch).down = True
+    images = wire_to_host(Project(), fixer(), tmp_path, monkeypatch)
+
+    result = invoke_steward()
+
+    assert images == ["drydock-sandbox"]
+    assert "no daemon" in result.stderr
+
+
+@pytest.mark.parametrize(("args", "lock"), [(("--image", "mine"), BASE_LOCK), ((), None)])
+def test_no_lookup_for_a_given_image_or_a_project_without_a_lock(
+    args: tuple[str, ...], lock: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docker = Docker(monkeypatch)
+    images = wire_to_host(Project(lock), fixer(), tmp_path, monkeypatch)
+
+    result = invoke_steward(*args)
+
+    assert images == [args[1] if args else "drydock-sandbox"]
+    assert docker.calls == []
+    assert "sandbox-image" not in result.stderr
