@@ -81,21 +81,21 @@ class Tracer:
         if self.path is None:
             return
         record = {"ts": datetime.now(UTC).isoformat(), "kind": kind, **data}
-        line = json.dumps(self._clean(record), ensure_ascii=False)
+        line = json.dumps(self.clean(record), ensure_ascii=False)
         # errors="replace": model text can hold lone surrogates, which strict UTF-8 refuses.
         with self.path.open("a", encoding="utf-8", errors="replace") as handle:
             handle.write(line + "\n")
 
-    def _clean(self, value: Any) -> Any:
+    def clean(self, value: Any) -> Any:
         """JSON-ready copy of `value` with every string redacted."""
         if isinstance(value, BaseModel):
-            return self._clean(value.model_dump(mode="json"))
+            return self.clean(value.model_dump(mode="json"))
         if isinstance(value, str):
             return redact(value, self._secrets)
         if isinstance(value, Mapping):
-            return {self._clean(str(k)): self._clean(v) for k, v in value.items()}
+            return {self.clean(str(k)): self.clean(v) for k, v in value.items()}
         if isinstance(value, list | tuple):
-            return [self._clean(item) for item in value]
+            return [self.clean(item) for item in value]
         if value is None or isinstance(value, bool | int | float):
             return value
         return redact(str(value), self._secrets)

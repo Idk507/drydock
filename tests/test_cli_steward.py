@@ -1,3 +1,4 @@
+import json
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -15,6 +16,17 @@ def reset_logging() -> Iterator[None]:
     structlog.reset_defaults()
 
 
+def _environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env_file = tmp_path / "empty.env"  # so the developer's own .env is never read
+    env_file.write_text("", encoding="utf-8")
+    monkeypatch.setenv("DRYDOCK_ENV_FILE", str(env_file))
+    monkeypatch.setenv("DRYDOCK_RUNS_DIR", str(tmp_path / "runs"))
+    monkeypatch.setenv("DRYDOCK_LLM_PROVIDER", "openai_compatible")
+    monkeypatch.setenv("DRYDOCK_LLM_BASE_URL", "http://localhost:1")
+    for tier in ("FAST", "STANDARD", "STRONG"):
+        monkeypatch.setenv(f"DRYDOCK_MODEL_{tier}", "fake-model")
+
+
 @pytest.mark.parametrize(
     ("level", "kept"),
     [
@@ -27,14 +39,7 @@ def reset_logging() -> Iterator[None]:
 def test_log_level_setting_filters_structlog(
     level: str | None, kept: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    env_file = tmp_path / "empty.env"  # so the developer's own .env is never read
-    env_file.write_text("", encoding="utf-8")
-    monkeypatch.setenv("DRYDOCK_ENV_FILE", str(env_file))
-    monkeypatch.setenv("DRYDOCK_RUNS_DIR", str(tmp_path / "runs"))
-    monkeypatch.setenv("DRYDOCK_LLM_PROVIDER", "openai_compatible")
-    monkeypatch.setenv("DRYDOCK_LLM_BASE_URL", "http://localhost:1")
-    for tier in ("FAST", "STANDARD", "STRONG"):
-        monkeypatch.setenv(f"DRYDOCK_MODEL_{tier}", "fake-model")
+    _environment(tmp_path, monkeypatch)
     monkeypatch.delenv("DRYDOCK_LOG_LEVEL", raising=False)
     if level is not None:
         monkeypatch.setenv("DRYDOCK_LOG_LEVEL", level)
@@ -48,3 +53,27 @@ def test_log_level_setting_filters_structlog(
         log.error("error")
 
     assert [entry["event"] for entry in logs] == kept
+
+
+def test_logs_are_json_without_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _environment(tmp_path, monkeypatch)
+    secret = "not-a-real-webhook-secret"  # secret-scan: allow
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", secret)
+
+    _Run("owner/name", "image", push=False)
+    log = structlog.get_logger("drydock.test")
+    try:
+        raise ValueError(f"boom {secret}")
+    except ValueError:
+        log.exception(f"failed {secret}", nested={"list": [secret]}, other=ValueError(secret))
+
+    out, err = capsys.readouterr()
+    record = json.loads(err)
+    assert out == ""
+    assert record["level"] == "error"
+    assert record["event"].startswith("failed ")
+    assert "boom" in record["exception"]
+    assert record["timestamp"]
+    assert secret not in err
