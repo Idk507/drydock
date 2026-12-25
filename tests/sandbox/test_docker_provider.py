@@ -295,10 +295,10 @@ async def test_reads_wait_for_a_running_command() -> None:
     assert log == ["timeout", "kill", "head"]
 
 
-def test_the_first_process_reaps_and_expires() -> None:
-    command = run_arguments("c1", SandboxPolicy(lifetime_s=90))[-3:]
+def test_the_first_process_reaps_and_expires_without_forking() -> None:
+    command = run_arguments("c1", SandboxPolicy(lifetime_s=90))[-4:]
 
-    assert command[:2] == ["sh", "-c"] and "+ 90" in command[2]
+    assert command == ["env", "--ignore-signal=CHLD", "sleep", "90"]
 
 
 async def test_binaries_and_executable_files_stay_executable(tmp_path: Path) -> None:

@@ -141,12 +141,14 @@ def run_arguments(name: str, policy: SandboxPolicy) -> list[str]:
         "--env=PYTHONDONTWRITEBYTECODE=1",
         f"--workdir={WORKSPACE}",
         policy.image,
-        "sh",
-        "-c",
-        # A shell as the first process reaps what `_kill_leftovers` kills; bare `sleep` would
-        # leave zombies counting against --pids-limit. It ends itself after the lifetime.
-        f"end=$(($(date +%s) + {policy.lifetime_s})); "
-        'while [ "$(date +%s)" -lt "$end" ]; do sleep 1; done',
+        # The first process must reap what `_kill_leftovers` kills, or zombies count against
+        # --pids-limit, and must never fork: with every process slot taken, a shell that did
+        # would exit and take the sandbox with it. With SIGCHLD ignored the kernel reaps for it.
+        # It ends itself after the lifetime.
+        "env",
+        "--ignore-signal=CHLD",
+        "sleep",
+        str(policy.lifetime_s),
     ]
 
 
