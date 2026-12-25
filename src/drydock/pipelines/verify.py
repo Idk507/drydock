@@ -124,8 +124,12 @@ async def verify(
     async def on_base(files: Mapping[str, str], *tests: str) -> SuiteResult | None:
         return await run_suite(base, files, *tests)
 
+    async def finished(files: Mapping[str, str], *tests: str) -> SuiteResult | None:
+        # Once more if there are no results: on a busy machine a slow suite can hit the time limit.
+        return await run_suite(base, files, *tests) or await run_suite(base, files, *tests)
+
     controls = await make_controls(base, paths, baseline.repro_failed, on_base)
-    repro = await run_suite(base, {**changes, **controls.files}, *paths, *controls.run_paths)
+    repro = await finished({**changes, **controls.files}, *paths, *controls.run_paths)
     # A skipped test isn't a passing one: every test that failed before must now pass, and so
     # must the copies. Only the canary may fail.
     wanted = baseline.repro_failed | controls.expected
@@ -134,11 +138,13 @@ async def verify(
         return attempt(f"test files can't be collected, e.g. {min(repro.broken)}")
     if repro is not None and controls.canary_id not in repro.failed:
         return attempt("the test results look forged: a test that must fail did not report failing")
-    if repro is None or set(repro.failed) - {controls.canary_id} or not wanted <= set(repro.passed):
+    if repro is None:
+        return attempt("the reproduction test ran out of time or reported no results, twice")
+    if set(repro.failed) - {controls.canary_id} or not wanted <= set(repro.passed):
         return attempt("the reproduction test does not pass")
-    after = await run_suite(base, changes)
+    after = await finished(changes)
     if after is None:
-        return attempt("the test suite did not report its results")
+        return attempt("the test suite ran out of time or reported no results, twice")
     if not baseline.repro_failed <= set(after.passed):
         return attempt("the reproduction test does not pass when the whole suite runs")
     if unimportable := set(after.broken) - baseline.still_broken:
