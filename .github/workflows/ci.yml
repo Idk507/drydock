@@ -68,4 +68,4 @@ jobs:
         run: docker build -t drydock-sandbox -f docker/sandbox.Dockerfile docker
 
       - name: Test
-        run: uv run pytest -q
+        run: uv run pytest -q --durations=40
