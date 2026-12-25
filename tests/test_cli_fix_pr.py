@@ -1,5 +1,6 @@
 """`drydock fix --open-pr`: the patch is reviewed before the draft PR. No network, no Docker."""
 
+import asyncio
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -301,3 +302,23 @@ def test_a_configured_secret_in_a_finding_is_never_printed_or_saved(
     assert {"review.md", "review.json", "state.json", "trace.jsonl"} <= {p.name for p in saved}
     for path in saved:
         assert fake not in path.read_text(encoding="utf-8"), path.name
+
+
+def test_fix_and_review_share_one_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The LLM client keeps connections bound to the loop that opened them: a review on a
+    second loop failed live with `RuntimeError: Event loop is closed`."""
+    loops: list[asyncio.AbstractEventLoop] = []
+    within = cli._within
+
+    async def watched(work: Any, minutes: float) -> Any:
+        loops.append(asyncio.get_running_loop())
+        return await within(work, minutes)
+
+    monkeypatch.setattr(cli, "_within", watched)
+
+    result, _ = fix(tmp_path, monkeypatch, FakeLLMClient(CLEAN))
+
+    assert result.exit_code == 0, result.output
+    assert len(loops) == 2 and loops[0] is loops[1]
