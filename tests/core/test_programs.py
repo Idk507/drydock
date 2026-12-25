@@ -4,6 +4,7 @@ import asyncio
 import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,21 @@ from drydock.sandbox.base import SandboxError
 from drydock.sandbox.docker_provider import run_program
 
 NAME = "drydock-probe"
+
+
+def _temp_can_execute() -> bool:
+    """False where the temporary folder is mounted noexec, as in Drydock's own sandbox:
+    a program planted there is, correctly, not found."""
+    if os.name == "nt":
+        return True
+    with tempfile.TemporaryDirectory() as folder:
+        probe = Path(folder) / "probe"
+        probe.write_text("#!/bin/sh\n", encoding="utf-8")
+        probe.chmod(0o755)
+        return os.access(probe, os.X_OK)
+
+
+runs_programs = pytest.mark.skipif(not _temp_can_execute(), reason="temporary folder is noexec")
 
 
 def plant(folder: Path) -> Path:
@@ -44,6 +60,7 @@ def test_the_current_folder_and_relative_entries_are_not_searched(current: Path)
     assert find_program(NAME) is None
 
 
+@runs_programs
 def test_an_absolute_entry_is_searched(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     program = plant(tmp_path / "bin")
     monkeypatch.setenv("PATH", os.pathsep.join([".", str(tmp_path / "bin")]))
@@ -51,6 +68,7 @@ def test_an_absolute_entry_is_searched(tmp_path: Path, monkeypatch: pytest.Monke
     assert find_program(NAME) == str(program)
 
 
+@runs_programs
 def test_a_program_inside_the_checkout_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
