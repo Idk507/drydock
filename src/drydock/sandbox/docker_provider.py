@@ -152,6 +152,12 @@ def run_arguments(name: str, policy: SandboxPolicy) -> list[str]:
     ]
 
 
+# Runs a command, then ends what it left running. `kill` is built into the shell, so this works
+# with every process slot taken, where a second `docker exec` may not start. The shell's own
+# "Killed" notice is dropped: the command keeps the real stderr.
+_RUN_AND_CLEAN = 'exec 3>&2 2>/dev/null; "$@" 2>&3 3>&-; s=$?; kill -9 -1; exit $s'
+
+
 async def pack_repo(repo: Path, exclude: Sequence[Path] = ()) -> bytes:
     """The repo as a tar, with the same files the read tools can see."""
     source = LocalUnsafeSandbox(repo, exclude=exclude)
@@ -317,7 +323,8 @@ class DockerSandbox:
             raise SandboxError("nothing to run")
         self._cache = None
         seconds = self.policy.exec_timeout_s
-        args = ["exec", self.name, "timeout", "--signal=KILL", f"{seconds:g}", *argv]
+        limited = ["timeout", "--signal=KILL", f"{seconds:g}", *argv]
+        args = ["exec", self.name, "sh", "-c", _RUN_AND_CLEAN, "sh", *limited]
         async with in_turn(self._exec_lock):
             started = time.monotonic()
             result = await self._run(args, None, seconds + 15, self.policy.max_output_bytes)
@@ -338,8 +345,9 @@ class DockerSandbox:
         )
 
     async def _kill_leftovers(self) -> None:
-        """End anything a command left running in the background. `kill -1` reaches every other
-        process of the sandbox user; the kernel shields the container's first process."""
+        """A second sweep, for a command that killed the shell meant to clean up after it.
+        `kill -1` reaches every other process of the sandbox user; the kernel shields the
+        container's first process."""
         args = ["exec", self.name, "sh", "-c", "kill -9 -1 2>/dev/null; true"]
         await self._run(args, None, _CONTROL_TIMEOUT_S, 4_096)
 
