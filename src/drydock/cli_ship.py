@@ -77,7 +77,10 @@ def ship(
         typer.echo("Dry run: nothing was sent. Run again with --push.")
         return
     if dirty:
-        _fail("commit or set aside your changes first: the review reads the files on disk")
+        _fail(
+            "commit or set aside your changes first: the review reads the files on disk. "
+            "If `git status` shows none, run it once and try again"
+        )
     if settings.github_token is None:
         _fail("--push needs GITHUB_TOKEN")
     # Everything the review needs is set up first, so a bad setting stops before the push.

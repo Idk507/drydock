@@ -225,6 +225,20 @@ def test_the_command_is_a_dry_run_by_default(work: Path, monkeypatch: pytest.Mon
     assert remote_head(work, "feature/x") == ""
 
 
+def test_uncommitted_changes_stop_a_push_and_say_what_to_try(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commit(work, "a.py", "x = 2\n")
+    (work / "a.py").write_text("x = 3\n", encoding="utf-8")
+    monkeypatch.chdir(work.parent)  # no .env here
+    monkeypatch.setattr(Checkout, "github_slug", lambda self, remote: "o/r")
+
+    result = CliRunner().invoke(app, ["ship", "--repo", str(work), "--push"])
+
+    assert result.exit_code == 2
+    assert "git status" in result.output
+
+
 async def test_the_api_calls_always_ask_for_a_draft() -> None:
     seen: list[httpx.Request] = []
 
