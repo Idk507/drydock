@@ -54,6 +54,15 @@ class StewardResult(FrozenModel):
     report: CiReport | None = None
 
 
+class PushFailed(GitHubError):
+    """GitHub refused or did not confirm a verified fix. Its report comes along,
+    so the patch can still be saved."""
+
+    def __init__(self, message: str, status: int | None, report: CiReport) -> None:
+        super().__init__(message, status)
+        self.report = report
+
+
 class _PullRecord(BaseModel):
     stopped: bool = False
     heads: list[str] = Field(default_factory=list)
@@ -241,14 +250,14 @@ async def steward_pr(
     except GitHubError as error:
         if error.status not in REFUSED:  # a timeout or 502 can hide a push that happened
             why = f"{error} (the fix may or may not have been pushed: check the branch)"
-            raise GitHubError(why, error.status) from error
+            raise PushFailed(why, error.status, report) from error
         counted = (
             "this attempt was not counted"
             if state.push_failed(key, pull.head_sha)
             else f"this attempt was counted: {MAX_PUSH_FAILURES} failed pushes already were not"
         )
         why = f"{error} (the verified fix was not pushed; {counted})"
-        raise GitHubError(why, error.status) from error
+        raise PushFailed(why, error.status, report) from error
     body = pushed_comment(commit, report.fix, report.failing, secrets)
     try:
         await github.comment(number, body)
