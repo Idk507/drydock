@@ -1,7 +1,7 @@
 """The `drydock` command: `ask` (a question), `fix` (an issue), `fix-ci` (red tests),
 `review` (a diff), `ship` (a branch), `triage` (sort an issue), `eval` and `mcp-serve`.
 
-uv run drydock ask --repo . --i-know-this-is-unsafe "Where is the agent loop implemented?"
+uv run drydock ask --repo . "Where is the agent loop implemented?"
 """
 
 import asyncio
@@ -48,7 +48,6 @@ from drydock.pipelines.triage_issue import TriageResult, triage_issue
 from drydock.sandbox.base import SandboxError
 from drydock.sandbox.docker_provider import DockerSandbox
 from drydock.sandbox.image import BASE_IMAGE, build_image
-from drydock.sandbox.local_unsafe import LocalUnsafeSandbox
 from drydock.sandbox.policy import SandboxPolicy
 from drydock.tools.fs import fs_tools
 from drydock.tools.search import search_tools
@@ -83,34 +82,25 @@ def _root() -> None:
 def ask(
     question: Annotated[str, typer.Argument(help="What you want to know about the code")],
     repo: Annotated[Path, typer.Option("--repo", help="The repository to read")] = Path(),
-    unsafe: Annotated[
-        bool,
-        typer.Option(
-            "--i-know-this-is-unsafe",
-            help="Read the repo directly on this machine (no sandbox yet)",
-        ),
-    ] = False,
+    image: Annotated[str, typer.Option(help="Sandbox image")] = "drydock-sandbox",
     tier: Annotated[str, typer.Option(help="fast, standard or strong")] = "standard",
     max_turns: Annotated[int, typer.Option(min=1, max=50)] = 12,
     max_usd: Annotated[float, typer.Option(min=0.0)] = 0.50,
 ) -> None:
-    """Answer a question about a repository, citing files and lines."""
+    """Answer a question about a repository, citing files and lines. The repository is read
+    from a copy inside a sandbox; what the model reads is sent to your LLM provider."""
     _tolerant_output()
-    if not unsafe:
-        _fail(
-            "There is no sandbox yet: `ask` reads the repo directly on this machine and sends "
-            "file contents to your LLM provider. Add --i-know-this-is-unsafe to continue."
-        )
     if not question.strip():
         _fail("the question is empty")
     if tier not in ("fast", "standard", "strong"):
         _fail("--tier must be fast, standard or strong")
+    if not repo.is_dir():
+        _fail(f"not a directory: {repo}")
     try:
         settings = Settings()
-        # The run's own traces must not be searchable: they would contain the query.
-        sandbox = LocalUnsafeSandbox(repo, exclude=[settings.runs_dir])
         client = create_client(settings)
-    except (ConfigError, SandboxError, ValidationError) as error:
+        policy = SandboxPolicy(image=image)
+    except (ConfigError, ValidationError) as error:
         _fail(str(error))
 
     secrets = _secret_values(settings)
@@ -126,12 +116,31 @@ def ask(
         max_usd=max_usd,
     )
     spawner = Spawner(client, tracer, hooks=default_hooks(tracer))
-    tools = ToolRegistry([*fs_tools(sandbox), *search_tools(sandbox)])
     try:
-        result = asyncio.run(spawner.spawn(spec, question, tools=tools, output_type=Answer))
-    except (LLMError, OSError) as error:
+        # The run's own traces must not be searchable: they would contain the query.
+        result = asyncio.run(
+            _ask(question, repo, policy, spawner, spec, exclude=[settings.runs_dir])
+        )
+    except (LLMError, SandboxError, OSError) as error:
         _fail(redact(str(error), secrets))
     _report(result, tracer, secrets)
+
+
+async def _ask(
+    question: str,
+    repo: Path,
+    policy: SandboxPolicy,
+    spawner: Spawner,
+    spec: AgentSpec,
+    *,
+    exclude: list[Path],
+) -> AgentResult[Answer]:
+    sandbox = await DockerSandbox.create(repo, policy, exclude=exclude)
+    try:
+        tools = ToolRegistry([*fs_tools(sandbox), *search_tools(sandbox)])
+        return await spawner.spawn(spec, question, tools=tools, output_type=Answer)
+    finally:
+        await sandbox.close()
 
 
 @app.command()

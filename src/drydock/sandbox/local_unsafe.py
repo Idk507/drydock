@@ -1,8 +1,8 @@
-"""The host filesystem as a "sandbox". Temporary, and NOT isolation.
+"""The host filesystem as a "sandbox". NOT isolation.
 
-It exists so Phase 1 can run before the Docker provider (2.1). It only reads, confines every path
-to the repo root and refuses secret files, but it is ordinary host code: nothing contains a bug in
-it. The CLI requires `--i-know-this-is-unsafe` to use it.
+No command gives it to an agent: the Docker provider uses it to choose which files to copy into
+a container, and tests use it in place of one. It only reads, confines every path to the repo
+root and refuses secret files, but it is ordinary host code: nothing contains a bug in it.
 """
 
 import asyncio
