@@ -136,6 +136,6 @@ class CostLedger:
 
 def cost_text(usd: float, unpriced: bool) -> str:
     """For people. A call with no known price is never shown as free."""
-    if not unpriced or not usd:
-        return f"${usd:.4f}"
-    return f"over ${usd:.4f} (some calls unpriced)" if usd else "unknown"
+    if unpriced:
+        return "unknown" if usd == 0 else f"over ${usd:.4f} (some calls unpriced)"
+    return f"${usd:.4f}"
