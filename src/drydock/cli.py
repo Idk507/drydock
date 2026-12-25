@@ -233,59 +233,62 @@ def fix(
     run_id = resume or new_run_id()
     # The code the fix is verified on, kept for the review: --repo may change meanwhile.
     kept: list[DockerSandbox] | None = [] if open_pr else None
-    try:
-        tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
-        board = Blackboard.open(settings.runs_dir, run_id)
-        spawner = _metered(client, tracer, settings)
-        report = asyncio.run(
-            _within(
-                _fix(
-                    issue,
-                    repo,
-                    policy,
-                    spawner,
-                    board,
-                    exclude=[settings.runs_dir],
-                    web=search,
-                    plugins=plugins,
-                    keep=kept,
-                ),
-                settings.run_max_minutes,
-            )
-        )
-    except (LLMError, SandboxError, OSError) as error:
-        _fail(redact(str(error), secrets))
-
-    reason = _printable(redact(report.reason, secrets))
-    typer.echo(f"{report.stage}: {reason}" if reason else report.stage)
-    if report.repro is not None:
-        typer.echo(f"\nFailing test: {report.repro.test_path}")
-        typer.echo(_printable(redact(report.repro.explanation, secrets)))
-        saved = settings.runs_dir / run_id / Path(report.repro.test_path).name
-        saved.write_text(report.test_content, encoding="utf-8", errors="replace")
-        typer.echo(f"Saved to: {saved}")
-        typer.echo(f"\n{_printable(redact(report.failure_output, secrets))}")
-    for attempt in report.attempts:
-        verdict = "accepted" if attempt.ok else _printable(redact(attempt.reason, secrets))
-        typer.echo(f"fixer {attempt.hint}: {verdict}")
-    if report.fix is not None:
-        patch = settings.runs_dir / run_id / "fix.patch"
-        patch.write_text(report.fix.diff, encoding="utf-8", errors="replace", newline="\n")
-        typer.echo(f"\n{_printable(redact(report.fix.diff, secrets))}")
-        typer.echo(f"Patch saved to: {patch}")
-    spent = report.cost_usd
-    before_review = spawner.cost_usd
-    review: FixReview | None = None
-    failed: str | None = None
-    if kept:  # only a verified fix leaves its code behind
-        minutes = settings.run_max_minutes - (monotonic() - spawner.started) / 60
-        work = _review_fix(report, kept.pop(), spawner, board, tuple(secrets))
+    # One loop for the fix and its review: the LLM client's connections belong to the loop
+    # that opened them.
+    with asyncio.Runner() as runner:
         try:
-            review = asyncio.run(_within(work, max(minutes, 0.0)))
-            spent += review.report.cost_usd
+            tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
+            board = Blackboard.open(settings.runs_dir, run_id)
+            spawner = _metered(client, tracer, settings)
+            report = runner.run(
+                _within(
+                    _fix(
+                        issue,
+                        repo,
+                        policy,
+                        spawner,
+                        board,
+                        exclude=[settings.runs_dir],
+                        web=search,
+                        plugins=plugins,
+                        keep=kept,
+                    ),
+                    settings.run_max_minutes,
+                )
+            )
         except (LLMError, SandboxError, OSError) as error:
-            failed = redact(str(error) or type(error).__name__, secrets)
-            spent += spawner.cost_usd - before_review
+            _fail(redact(str(error), secrets))
+
+        reason = _printable(redact(report.reason, secrets))
+        typer.echo(f"{report.stage}: {reason}" if reason else report.stage)
+        if report.repro is not None:
+            typer.echo(f"\nFailing test: {report.repro.test_path}")
+            typer.echo(_printable(redact(report.repro.explanation, secrets)))
+            saved = settings.runs_dir / run_id / Path(report.repro.test_path).name
+            saved.write_text(report.test_content, encoding="utf-8", errors="replace")
+            typer.echo(f"Saved to: {saved}")
+            typer.echo(f"\n{_printable(redact(report.failure_output, secrets))}")
+        for attempt in report.attempts:
+            verdict = "accepted" if attempt.ok else _printable(redact(attempt.reason, secrets))
+            typer.echo(f"fixer {attempt.hint}: {verdict}")
+        if report.fix is not None:
+            patch = settings.runs_dir / run_id / "fix.patch"
+            patch.write_text(report.fix.diff, encoding="utf-8", errors="replace", newline="\n")
+            typer.echo(f"\n{_printable(redact(report.fix.diff, secrets))}")
+            typer.echo(f"Patch saved to: {patch}")
+        spent = report.cost_usd
+        before_review = spawner.cost_usd
+        review: FixReview | None = None
+        failed: str | None = None
+        if kept:  # only a verified fix leaves its code behind
+            minutes = settings.run_max_minutes - (monotonic() - spawner.started) / 60
+            work = _review_fix(report, kept.pop(), spawner, board, tuple(secrets))
+            try:
+                review = runner.run(_within(work, max(minutes, 0.0)))
+                spent += review.report.cost_usd
+            except (LLMError, SandboxError, OSError) as error:
+                failed = redact(str(error) or type(error).__name__, secrets)
+                spent += spawner.cost_usd - before_review
     text = render(review.report) if review is not None else ""
     if text:
         typer.echo(f"\n{_printable(text)}")
