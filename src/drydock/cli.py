@@ -10,6 +10,7 @@ import unicodedata
 from collections.abc import Coroutine
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 from typing import Annotated, Any, Literal, Never
 
 import typer
@@ -41,6 +42,7 @@ from drydock.pipelines.approvals import Decision, assess_pull, report_check
 from drydock.pipelines.fix_ci import CiReport, fix_ci
 from drydock.pipelines.fix_issue import RESUMABLE, FixReport, fix_issue
 from drydock.pipelines.publish import issue_text, open_fix_pr, post_review
+from drydock.pipelines.review_fix import FixReview, pr_opened, review_fix
 from drydock.pipelines.review_pr import Depth, ReviewReport, render, review_pr, scrubbed
 from drydock.pipelines.triage_issue import TriageResult, triage_issue
 from drydock.sandbox.base import SandboxError
@@ -144,7 +146,7 @@ def fix(
     issue_number: Annotated[int | None, typer.Option("--issue", help="Issue number")] = None,
     open_pr: Annotated[
         bool,
-        typer.Option("--open-pr", help="Push a fix and open a draft PR; CI runs it unread"),
+        typer.Option("--open-pr", help="Review the fix, then push it as a draft PR; CI runs it"),
     ] = False,
     base: Annotated[str, typer.Option(help="The PR's target branch")] = "main",
     image: Annotated[
@@ -167,7 +169,9 @@ def fix(
     ] = None,
 ) -> None:
     """Reproduce a bug with a failing test and propose a verified fix, inside a sandbox.
-    Your repository is not changed: the fix is saved as a diff."""
+    Your repository is not changed: the fix is saved as a diff. With --open-pr the fix is
+    reviewed first, and no PR is opened if the review finds something important or is
+    incomplete."""
     _tolerant_output()
     if (issue_file is None) == (github is None or issue_number is None):
         _fail("give either --issue-file, or --github with --issue")
@@ -210,6 +214,8 @@ def fix(
     if resume is not None:
         _check_resumable(settings.runs_dir, resume)
     run_id = resume or new_run_id()
+    # The code the fix is verified on, kept for the review: --repo may change meanwhile.
+    kept: list[DockerSandbox] | None = [] if open_pr else None
     try:
         tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
         board = Blackboard.open(settings.runs_dir, run_id)
@@ -225,6 +231,7 @@ def fix(
                     exclude=[settings.runs_dir],
                     web=search,
                     plugins=plugins,
+                    keep=kept,
                 ),
                 settings.run_max_minutes,
             )
@@ -249,12 +256,45 @@ def fix(
         patch.write_text(report.fix.diff, encoding="utf-8", errors="replace", newline="\n")
         typer.echo(f"\n{_printable(redact(report.fix.diff, secrets))}")
         typer.echo(f"Patch saved to: {patch}")
-    cost = cost_text(report.cost_usd, spawner.unpriced)
+    spent = report.cost_usd
+    before_review = spawner.cost_usd
+    review: FixReview | None = None
+    failed: str | None = None
+    if kept:  # only a verified fix leaves its code behind
+        minutes = settings.run_max_minutes - (monotonic() - spawner.started) / 60
+        work = _review_fix(report, kept.pop(), spawner, board, tuple(secrets))
+        try:
+            review = asyncio.run(_within(work, max(minutes, 0.0)))
+            spent += review.report.cost_usd
+        except (LLMError, SandboxError, OSError) as error:
+            failed = redact(str(error) or type(error).__name__, secrets)
+            spent += spawner.cost_usd - before_review
+    text = render(review.report) if review is not None else ""
+    if text:
+        typer.echo(f"\n{_printable(text)}")
+    cost = cost_text(spent, spawner.unpriced)
     typer.echo(f"\ncost {cost}; run: {settings.runs_dir / run_id}", err=True)
+    if review is not None:
+        run = settings.runs_dir / run_id
+        try:
+            (run / "review.md").write_text(text, encoding="utf-8", errors="replace")
+            (run / "review.json").write_text(
+                review.report.model_dump_json(indent=2), encoding="utf-8", errors="replace"
+            )
+        except OSError as error:
+            typer.echo(
+                f"Warning: the review was not saved: {redact(str(error), secrets)}", err=True
+            )
+    if failed is not None:
+        _fail(f"the patch is saved, but the review failed, so no PR was opened: {failed}")
     if report.stage != "VERIFIED":
         raise typer.Exit(1)
-    if open_pr:
+    if review is not None:
         assert github is not None and issue_number is not None
+        if not review.passed:
+            why = "found something important" if review.report.blocking else "is incomplete"
+            typer.echo(f"No PR opened: the review {why}.")
+            raise typer.Exit(1)
 
         async def publish() -> str:
             async with GitHub(github, settings.github_token) as client_:
@@ -269,9 +309,15 @@ def fix(
             return pr.url
 
         try:
-            typer.echo(f"Draft PR: {asyncio.run(publish())}")
+            url = asyncio.run(publish())
         except GitHubError as error:
             _fail(redact(str(error), secrets))
+        typer.echo(f"Draft PR: {url}")
+        try:
+            pr_opened(board, tracer, url)
+        except OSError as error:  # the PR exists: don't report the run as failed
+            why = redact(str(error), secrets)
+            typer.echo(f"Warning: the run's state was not saved: {why}", err=True)
 
 
 def _check_resumable(runs_dir: Path, run_id: str) -> None:
@@ -314,10 +360,33 @@ async def _fix(
     exclude: list[Path],
     web: TavilyClient | None = None,
     plugins: Plugins = NO_PLUGINS,
+    keep: list[DockerSandbox] | None = None,
 ) -> FixReport:
+    """With `keep`, a verified fix also leaves an untouched copy of the code there, for the
+    caller to review on and close."""
     sandbox = await DockerSandbox.create(repo, policy, exclude=exclude)
+    verified = False
     try:
-        return await fix_issue(issue, sandbox, spawner, board, web=web, plugins=plugins)
+        if keep is not None:
+            keep.append(await sandbox.snapshot())  # before any agent can change it
+        report = await fix_issue(issue, sandbox, spawner, board, web=web, plugins=plugins)
+        verified = report.stage == "VERIFIED"
+        return report
+    finally:
+        await sandbox.close()
+        if keep and not verified:
+            await keep.pop().close()
+
+
+async def _review_fix(
+    report: FixReport,
+    sandbox: DockerSandbox,
+    spawner: Spawner,
+    board: Blackboard,
+    secrets: tuple[str, ...],
+) -> FixReview:
+    try:
+        return await review_fix(report, sandbox, spawner, board, secrets=secrets)
     finally:
         await sandbox.close()
 

@@ -91,7 +91,7 @@ async def verify(
     failing_lint: tuple[str, ...] = ()
     if not unreadable:
         changes, failing_lint = await tidy(base, changes, files_before)
-    diff, lines, files = _diff(files_before, changes)
+    diff, lines, files = unified(files_before, changes)
 
     def attempt(reason: str = "") -> Attempt:
         return Attempt(
@@ -197,8 +197,10 @@ def _lines(text: str) -> list[str]:
     return [line for line in re.split(r"(?<=\n)", text) if line]
 
 
-def _diff(before: Mapping[str, str], changes: Mapping[str, str]) -> tuple[str, int, int]:
+def unified(before: Mapping[str, str], changes: Mapping[str, str]) -> tuple[str, int, int]:
+    """The diff of `changes` over `before`, with its changed line and file counts."""
     chunks: list[str] = []
+    empty: list[str] = []  # last: git can't read a plain diff that follows these headers
     changed_lines = changed_files = 0
     for path, content in sorted(changes.items()):
         lines = list(
@@ -210,6 +212,16 @@ def _diff(before: Mapping[str, str], changes: Mapping[str, str]) -> tuple[str, i
             )
         )
         if not lines:
+            if path in before:
+                continue
+            # A new empty file has no lines to differ, but it is published all the same.
+            changed_files += 1
+            empty += [
+                f"diff --git a/{path} b/{path}\n",
+                "new file mode 100644\n",
+                "--- /dev/null\n",
+                f"+++ b/{path}\n",
+            ]
             continue
         changed_files += 1
         changed_lines += sum(line.startswith(("+", "-")) for line in lines[2:])  # skip headers
@@ -217,4 +229,4 @@ def _diff(before: Mapping[str, str], changes: Mapping[str, str]) -> tuple[str, i
             line if line.endswith("\n") else f"{line}\n\\ No newline at end of file\n"
             for line in lines
         ]
-    return "".join(chunks), changed_lines, changed_files
+    return "".join(chunks + empty), changed_lines, changed_files

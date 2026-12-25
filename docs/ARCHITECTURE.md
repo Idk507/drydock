@@ -81,14 +81,18 @@ INTAKE → TRIAGED → EXPLORED → LOCALIZED → REPRODUCED → FIXING → VERI
    │         │         │          │                        │
    └─────────┴─────────┴──────────┴──▶ NEEDS_INFO          └──▶ NO_VALID_FIX
 
-planned: VERIFIED → REVIEWED → PR_OPENED
+with --open-pr: VERIFIED → REVIEWED → PR_OPENED
+                              └──▶ NO_VALID_FIX (blocking review)
 ```
 
 - Every transition is written to `runs/<run_id>/state.json`. A run stopped after reproducing the bug
   (`REPRODUCED` or `FIXING`) can **resume**.
 - Budgets (turns, $) are per agent, plus a whole-run limit on $, tokens and time.
-- `REVIEWED` and `PR_OPENED` are declared in `blackboard.py` but no run reaches them yet:
-  `--open-pr` opens the draft PR without advancing the state.
+- `REVIEWED` and `PR_OPENED` are reached only with `drydock fix --open-pr`, which runs `review_pr`
+  (default depth) on the patch and its test first. An important finding ends the run at
+  `NO_VALID_FIX`, even if the review is incomplete; an incomplete review with nothing important
+  leaves it at `VERIFIED`. Neither opens a PR. The review reads a copy of the code taken before the
+  fix stage, not the live checkout.
 
 ## 4. Fan-out / fan-in patterns
 
