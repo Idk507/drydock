@@ -2,6 +2,7 @@
 
 Pushing happens only when asked for (`push=True`); otherwise the run writes nothing to GitHub.
 Attempts are counted and saved before any work, so a crash or a repeated event can't loop.
+A push GitHub refuses is not counted, up to a small limit of its own per pull request.
 """
 
 import asyncio
@@ -34,6 +35,7 @@ from drydock.sandbox.docker_provider import DockerSandbox
 from drydock.sandbox.policy import SandboxPolicy
 
 MAX_ATTEMPTS = 3  # per pull request; one per head commit
+MAX_PUSH_FAILURES = 2  # per pull request; refused pushes that don't count as attempts
 MAX_REMEMBERED = 1_000
 MAX_UNPACKED_BYTES = 200_000_000
 MAX_UNPACKED_FILES = 20_000
@@ -55,6 +57,7 @@ class _PullRecord(BaseModel):
     stopped: bool = False
     heads: list[str] = Field(default_factory=list)
     attempts: dict[str, int] = Field(default_factory=dict)
+    push_failures: int = 0
 
 
 class _Record(BaseModel):
@@ -103,6 +106,19 @@ class StewardState:
         pull = record.pulls[key]
         pull.attempts[mode] = max(0, pull.attempts.get(mode, 0) - 1)
         self._save(record)
+
+    def push_failed(self, key: str, head_sha: str) -> bool:
+        """Give back an attempt whose push failed, and let its commit be tried again. False once
+        that has happened `MAX_PUSH_FAILURES` times: each retry pays for the model again."""
+        record = self._load()
+        pull = record.pulls[key]
+        if pull.push_failures >= MAX_PUSH_FAILURES:
+            return False
+        pull.push_failures += 1
+        pull.attempts["push"] = max(0, pull.attempts.get("push", 0) - 1)
+        pull.heads = [tag for tag in pull.heads if tag != f"push:{head_sha}"]
+        self._save(record)
+        return True
 
     def seen(self, delivery: str) -> bool:
         return delivery in self._load().deliveries
@@ -221,6 +237,14 @@ async def steward_pr(
         )
     except PushCancelled as error:
         return StewardResult(outcome="SKIPPED", reason=str(error), report=report)
+    except GitHubError as error:
+        counted = (
+            "this attempt was not counted"
+            if state.push_failed(key, pull.head_sha)
+            else f"this attempt was counted: {MAX_PUSH_FAILURES} failed pushes already were not"
+        )
+        why = f"{error} (the verified fix was not pushed; {counted})"
+        raise GitHubError(why, error.status) from error
     body = pushed_comment(commit, report.fix, report.failing, secrets)
     try:
         await github.comment(number, body)
