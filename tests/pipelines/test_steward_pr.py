@@ -370,3 +370,21 @@ async def test_a_refused_push_is_not_counted_but_only_so_often(tmp_path: Path) -
     state = StewardState(tmp_path / "state.json")
     assert [state.claim("o/r#4", str(n), "push") for n in range(2)] == ["", ""]
     assert "used up" in state.claim("o/r#4", "more", "push")
+
+
+class LostReply(Fake):
+    """The push may land, but the answer to it is a 502."""
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            return httpx.Response(502, json={"message": "Bad gateway"})
+        return super().__call__(request)
+
+
+async def test_an_unconfirmed_push_keeps_its_attempt(tmp_path: Path) -> None:
+    fake = LostReply()
+
+    with pytest.raises(GitHubError, match="may or may not have been pushed"):
+        await run(fake, tmp_path)
+
+    assert (await run(fake, tmp_path)).reason == "this commit was already tried"

@@ -36,6 +36,7 @@ from drydock.sandbox.policy import SandboxPolicy
 
 MAX_ATTEMPTS = 3  # per pull request; one per head commit
 MAX_PUSH_FAILURES = 2  # per pull request; refused pushes that don't count as attempts
+REFUSED = frozenset({401, 403, 404, 409, 422})  # GitHub said no: the branch did not move
 MAX_REMEMBERED = 1_000
 MAX_UNPACKED_BYTES = 200_000_000
 MAX_UNPACKED_FILES = 20_000
@@ -238,6 +239,9 @@ async def steward_pr(
     except PushCancelled as error:
         return StewardResult(outcome="SKIPPED", reason=str(error), report=report)
     except GitHubError as error:
+        if error.status not in REFUSED:  # a timeout or 502 can hide a push that happened
+            why = f"{error} (the fix may or may not have been pushed: check the branch)"
+            raise GitHubError(why, error.status) from error
         counted = (
             "this attempt was not counted"
             if state.push_failed(key, pull.head_sha)
