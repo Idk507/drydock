@@ -109,3 +109,39 @@ def test_git_can_apply_a_new_empty_file_next_to_an_edit(tmp_path: Path) -> None:
 
     assert (tmp_path / "a" / "__init__.py").read_bytes() == b""
     assert (tmp_path / "z.py").read_text() == "new\n"
+
+
+@pytest.mark.parametrize("stage", ["reproduction", "suite"])
+@pytest.mark.parametrize(("lost", "accepted"), [(1, True), (2, False)])
+async def test_a_run_without_results_is_tried_once_more(
+    monkeypatch: pytest.MonkeyPatch, stage: str, lost: int, accepted: bool
+) -> None:
+    repro = "tests/test_x.py::test_bug"
+    left = lost
+
+    async def run_suite(base: object, changes: object, *paths: str) -> SuiteResult | None:
+        nonlocal left
+        canary = tuple(
+            f"{p}::test_canary_{p[:-3].rsplit('_', 1)[1]}" for p in paths if "canary" in p
+        )
+        if left and bool(paths) == (stage == "reproduction"):
+            left -= 1
+            return None
+        return SuiteResult(code=0, passed=(repro,), failed=canary)
+
+    class Empty:
+        async def list_files(self) -> list[str]:
+            return []
+
+        async def read_bytes(self, path: str) -> bytes:
+            raise SandboxError(path)
+
+    monkeypatch.setattr(verify_module, "run_suite", run_suite)
+    baseline = Baseline(passed=frozenset(), repro_failed=frozenset({repro}))
+
+    attempt = await verify_module.verify(
+        cast(ExecSandbox, Empty()), "minimal", {"new.py": "x = 1\n"}, "tests/test_x.py", baseline
+    )
+
+    assert attempt.ok is accepted
+    assert accepted or "ran out of time" in attempt.reason
