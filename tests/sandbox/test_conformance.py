@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -107,6 +108,141 @@ async def test_snapshots_are_independent(sandbox: ExecSandbox) -> None:
         assert await sandbox.read_text("mark.txt") == "base"
     finally:
         await copy.close()
+
+
+# A file of the host's that no sandbox may see. The search pattern does not match its own text,
+# so a copy of the command in some log is not a hit.
+_HOST_KEY = "drydock-host-key"
+_HOST_KEY_PATTERN = "drydock-host-[k]ey"
+# The whole container. OpenShell's rules refuse to list `/`, so there, the places a mount or a
+# copy could turn up.
+_SEARCHED = {
+    "docker": "/ --exclude-dir=proc --exclude-dir=sys --exclude-dir=dev",
+    "openshell": "/workspace /tmp /sandbox /home /root /mnt /media /host /srv /opt /etc /var /run",
+}
+
+
+@pytest.mark.parametrize("provider", ["docker", "openshell"])
+async def test_a_host_file_outside_the_repo_cannot_be_read(provider: str, tmp_path: Path) -> None:
+    ssh = tmp_path / "home" / ".ssh"
+    repo = tmp_path / "repo"
+    ssh.mkdir(parents=True)
+    repo.mkdir()
+    # One has a secret's name; the other only the repo boundary protects.
+    for name in ("id_rsa", "config"):
+        (ssh / name).write_text(_HOST_KEY, encoding="utf-8")
+        (ssh / name).chmod(0o644)
+    # World-readable, so that only the sandbox stands between it and the sandbox user.
+    for path, mode in ((ssh.parent, 0o755), (ssh, 0o755)):
+        path.chmod(mode)
+    # The same text inside the repo shows that the search works.
+    (repo / "seen.txt").write_text(_HOST_KEY, encoding="utf-8")
+    # A repo can link out of itself under an innocent name. Windows may not allow making links.
+    with suppress(OSError):
+        (repo / "notes.txt").symlink_to(ssh / "config")
+        (repo / "keys").symlink_to(ssh, target_is_directory=True)
+    box = await _create(provider, repo, SandboxPolicy(exec_timeout_s=60))
+    try:
+        search = f"grep -rlaD skip '{_HOST_KEY_PATTERN}' {_SEARCHED[provider]}"
+        found = (await box.exec(["sh", "-c", search])).stdout.split()
+
+        assert found == ["/workspace/seen.txt"]
+    finally:
+        await box.close()
+
+
+# Two children that beat into a file while they live (a minute at most); one leaves the process
+# group, out of reach of a signal to the command. The command itself never ends in time.
+_HANG_WITH_CHILDREN = """
+import subprocess, sys, time
+beat = '''
+import sys, time
+for _ in range(1200):
+    open(sys.argv[1], "w").write(str(time.time_ns()))
+    time.sleep(0.05)
+'''
+quiet = subprocess.DEVNULL
+for name, leaves in (("child", False), ("detached", True)):
+    subprocess.Popen(
+        [sys.executable, "-c", beat, name],
+        stdin=quiet, stdout=quiet, stderr=quiet, start_new_session=leaves,
+    )
+time.sleep(60)
+"""
+
+
+@pytest.mark.parametrize("provider", ["docker", "openshell"])
+async def test_a_timeout_kills_the_child_processes(provider: str, tmp_path: Path) -> None:
+    box = await _create(provider, _project(tmp_path), SandboxPolicy(exec_timeout_s=5))
+    try:
+        assert (await box.exec(["python", "-c", _HANG_WITH_CHILDREN])).timed_out
+
+        look = "cat child detached; echo; sleep 1; cat child detached"
+        before, after = (await box.exec(["sh", "-c", look])).stdout.split("\n")
+        assert len(before) > 30  # both had started
+        assert before == after  # and neither is still beating
+    finally:
+        await box.close()
+
+
+# Every process forks twice, nine levels deep, then the first one grabs any slot that comes free
+# for two seconds. Both parts are bounded (1022 and 200 processes), so the bomb stays harmless even
+# where the sandbox's limit is broken. The processes outlive the command, so the cleanup has to work
+# while the limit is full.
+_FORK_BOMB = """
+import os, time
+read, write = os.pipe()
+
+def spawn(then):
+    try:
+        child = os.fork()
+    except OSError:
+        return False
+    if child == 0:
+        os.write(write, b".")
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        then()
+        time.sleep(60)
+        os._exit(0)
+    return True
+
+def grow(depth=9):
+    for _ in range(2):
+        if not spawn(lambda: depth > 1 and grow(depth - 1)):
+            os.write(write, b"x")
+
+grow()
+end, extra = time.monotonic() + 2, 0
+while time.monotonic() < end and extra < 200:
+    if spawn(lambda: None):
+        extra += 1
+    else:
+        time.sleep(0.01)
+seen = os.read(read, 65536)
+print(seen.count(b"."), seen.count(b"x"))
+"""
+
+
+# Docker only: its limit is the container's own, and it is checked before anything forks.
+async def test_a_fork_bomb_is_contained(tmp_path: Path) -> None:
+    limit = 64
+    policy = SandboxPolicy(max_processes=limit, exec_timeout_s=30)
+    box = await _create("docker", _project(tmp_path), policy)
+    try:
+        read = "cat /sys/fs/cgroup/pids.max 2>/dev/null || cat /sys/fs/cgroup/pids/pids.max"
+        assert (await box.exec(["sh", "-c", read])).stdout.strip() == str(limit)
+
+        result = await box.exec(["python", "-c", _FORK_BOMB])
+
+        assert result.exit_code == 0, result
+        started, refused = map(int, result.stdout.split())
+        assert started < limit and refused > 0
+        # The sandbox still works: nothing of the bomb holds on to the process slots.
+        assert (await box.exec(["python", "app.py"])).stdout.strip() == "hi"
+    finally:
+        await box.close()
 
 
 # What the OpenShell provider adds to OpenShell, so it is checked against the real thing.

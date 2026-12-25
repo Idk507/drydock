@@ -91,9 +91,10 @@ make. A snapshot is a `tar` of `/workspace` into a second sandbox; `/tmp` is not
 ## 5. Tests every backend must pass
 
 `tests/sandbox/test_conformance.py` covers today: running code in the repo, secrets not copied, no
-network, read-only root filesystem, non-root user, write and read, independent snapshots. Each case
-runs on Docker and on OpenShell, and more cases cover what the OpenShell provider enforces itself. The list
-below is the target; the allowlist, fork bomb and timeout items are not in that file.
+network, read-only root filesystem, non-root user, write and read, independent snapshots, a host
+file outside the repo, a timeout that leaves no child process, and a fork bomb (Docker only). The
+other cases run on Docker and on OpenShell, and more cases cover what the OpenShell provider
+enforces itself. The list below is the target; the allowlist item is not in that file.
 
 1. Can read/write inside `/workspace`.
 2. Cannot read a denied path (e.g. a fake `~/.ssh/id_rsa` planted on the host).

@@ -15,7 +15,13 @@ from drydock.core.messages import FrozenModel, ToolCall
 from drydock.core.tools import ToolRegistry, tool
 from drydock.sandbox import docker_provider
 from drydock.sandbox.base import SandboxError
-from drydock.sandbox.docker_provider import DockerSandbox, RawResult, pack_repo, run_arguments
+from drydock.sandbox.docker_provider import (
+    _RUN_AND_CLEAN,
+    DockerSandbox,
+    RawResult,
+    pack_repo,
+    run_arguments,
+)
 from drydock.sandbox.local_unsafe import LocalUnsafeSandbox
 from drydock.sandbox.policy import SandboxPolicy
 
@@ -111,6 +117,10 @@ async def test_exec_passes_arguments_without_a_shell() -> None:
     assert docker.calls[0][0] == [
         "exec",
         "c1",
+        "sh",
+        "-c",
+        _RUN_AND_CLEAN,
+        "sh",
         "timeout",
         "--signal=KILL",
         "5",
@@ -284,7 +294,8 @@ async def test_reads_wait_for_a_running_command() -> None:
     async def docker(
         args: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
     ) -> RawResult:
-        log.append(args[2] if args[2] != "sh" else "kill")
+        kind = "timeout" if "timeout" in args else args[2]
+        log.append("kill" if args[-1].startswith("kill") else kind)
         await asyncio.sleep(0.01)
         return RawResult(0, b"", b"")
 
@@ -295,10 +306,10 @@ async def test_reads_wait_for_a_running_command() -> None:
     assert log == ["timeout", "kill", "head"]
 
 
-def test_the_first_process_reaps_and_expires() -> None:
-    command = run_arguments("c1", SandboxPolicy(lifetime_s=90))[-3:]
+def test_the_first_process_reaps_and_expires_without_forking() -> None:
+    command = run_arguments("c1", SandboxPolicy(lifetime_s=90))[-4:]
 
-    assert command[:2] == ["sh", "-c"] and "+ 90" in command[2]
+    assert command == ["env", "--ignore-signal=CHLD", "sleep", "90"]
 
 
 async def test_binaries_and_executable_files_stay_executable(tmp_path: Path) -> None:
