@@ -6,9 +6,10 @@ from typing import cast
 
 import pytest
 
+from drydock.core.diff import parse_diff
 from drydock.pipelines import verify as verify_module
 from drydock.pipelines.proof import SuiteResult
-from drydock.pipelines.verify import BOM, Baseline, _diff, _like
+from drydock.pipelines.verify import BOM, Baseline, _like, unified
 from drydock.sandbox.base import ExecSandbox, SandboxError
 
 PAGE_BREAK, LINE_SEP = chr(12), chr(0x2028)  # str.splitlines breaks on both; git does not
@@ -41,7 +42,7 @@ def git_apply(root: Path, diff: str) -> None:
 )
 def test_the_patch_applies(tmp_path: Path, original: str, written: str) -> None:
     after = _like(original, written)
-    diff, lines, files = _diff({"app.py": original}, {"app.py": after})
+    diff, lines, files = unified({"app.py": original}, {"app.py": after})
     (tmp_path / "app.py").write_bytes(original.encode("utf-8"))
 
     git_apply(tmp_path, diff)
@@ -52,7 +53,7 @@ def test_the_patch_applies(tmp_path: Path, original: str, written: str) -> None:
 
 
 def test_a_new_file_patch_applies(tmp_path: Path) -> None:
-    diff, _, _ = _diff({}, {"pkg/new.py": "x = 1\n"})
+    diff, _, _ = unified({}, {"pkg/new.py": "x = 1\n"})
 
     git_apply(tmp_path, diff)
 
@@ -87,3 +88,24 @@ async def test_the_reproduction_must_pass_in_the_full_suite(
     )
 
     assert attempt.ok is accepted
+
+
+def test_a_new_empty_file_is_still_in_the_diff() -> None:
+    diff, lines, files = unified({}, {"pkg/__init__.py": "", "pkg/new.py": "x = 1\n"})
+
+    assert sorted((f.path, f.status) for f in parse_diff(diff)) == [
+        ("pkg/__init__.py", "added"),
+        ("pkg/new.py", "added"),
+    ]
+    assert (lines, files) == (1, 2)
+
+
+def test_git_can_apply_a_new_empty_file_next_to_an_edit(tmp_path: Path) -> None:
+    (tmp_path / "z.py").write_bytes(b"old\n")
+    diff, _, files = unified({"z.py": "old\n"}, {"a/__init__.py": "", "z.py": "new\n"})
+    assert files == 2
+
+    git_apply(tmp_path, diff)
+
+    assert (tmp_path / "a" / "__init__.py").read_bytes() == b""
+    assert (tmp_path / "z.py").read_text() == "new\n"

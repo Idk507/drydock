@@ -167,8 +167,9 @@ uv run drydock fix --repo C:\path\to\project --issue-file bug.md --plugin C:\pat
 ```
 
 - Your repository is not changed: the fix is saved as a diff.
-- `--open-pr` pushes to a new `drydock/...` branch and opens a draft PR (`--base`, default `main`).
-  Your CI will run that code.
+- `--open-pr` first reviews the patch and its test, as `drydock ship` does. An important finding or
+  an incomplete review means no PR: you get the patch and the findings. Otherwise it pushes to a new
+  `drydock/...` branch and opens a draft PR (`--base`, default `main`). Your CI will run that code.
 - `--web` sends the fixers' library questions to Tavily (needs `TAVILY_API_KEY`).
 - `--resume` continues a run that stopped after reproducing the bug.
 - Read the test and the diff yourself: test code runs in the same process as the proof.
