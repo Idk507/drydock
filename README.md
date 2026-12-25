@@ -63,7 +63,7 @@ they are not benchmarks.
 | `fix --web`, `fix --resume` | Each run live once on a toy project | Both VERIFIED |
 | `ship` | Run against real GitHub with a live model: it opened and reviewed [PR 44](https://github.com/Idk507/drydock/pull/44) | One run on a docs change: no findings |
 | `fix --open-pr` draft PRs | Run once against real GitHub | Correct fix; CI failed on lint, addressed since and not rerun live |
-| `steward`, `steward-serve` | `steward --push` pushed a correct fix on a test PR; the server is tested with fakes only | One run; CI failed on formatting, addressed since and not rerun live |
+| `steward`, `steward-serve` | `steward --push` pushed a correct fix on a test PR; the server is tested with fakes only | Two pushed fixes on real PRs; the second is lint-clean. The small model is hit-or-miss: other live runs found no accepted fix |
 | `approvals` | Fakes only; observe mode | None |
 | `mcp-serve` | Driven by the MCP SDK client over stdio | One VERIFIED `fix_issue` |
 | Plugins (JavaScript example) | Run with a live model on a seeded JavaScript bug | VERIFIED on the third run |
