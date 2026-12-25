@@ -15,6 +15,7 @@ from pathlib import Path
 from shutil import copy
 from tempfile import TemporaryDirectory
 
+from drydock.core.programs import find_program
 from drydock.sandbox.base import SandboxError
 
 BASE_IMAGE = "drydock-sandbox"
@@ -71,12 +72,20 @@ def checked(requirements: str) -> str:
 
 
 async def _run(argv: tuple[str, ...], cwd: Path) -> str:
+    missing = f"{argv[0]} is not installed or not on PATH"
+    program = find_program(argv[0])
+    if program is None:
+        raise SandboxError(missing)
     try:
         process = await asyncio.create_subprocess_exec(
-            *argv, cwd=cwd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            program,
+            *argv[1:],
+            cwd=cwd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
     except FileNotFoundError as error:
-        raise SandboxError(f"{argv[0]} is not installed or not on PATH") from error
+        raise SandboxError(missing) from error
     try:
         async with asyncio.timeout(TIMEOUT_S):
             out, err = await process.communicate()

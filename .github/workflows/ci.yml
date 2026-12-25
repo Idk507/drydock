@@ -23,7 +23,7 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 20
 
     steps:
       # Actions are pinned to commit SHAs because a tag can be moved.
@@ -61,6 +61,11 @@ jobs:
           BASE_REF: origin/${{ github.base_ref }}
         run: uv run python scripts/check_secrets.py --range "$BASE_REF..HEAD"
         shell: bash
+
+      # Without the image the Docker sandbox tests skip. The Windows runner has no Linux containers.
+      - name: Build the sandbox image
+        if: runner.os == 'Linux'
+        run: docker build -t drydock-sandbox -f docker/sandbox.Dockerfile docker
 
       - name: Test
         run: uv run pytest -q

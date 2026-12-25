@@ -40,6 +40,7 @@ from pydantic import (
 from drydock.agents.fixer import HINTS
 from drydock.config import ConfigError, Settings
 from drydock.core.hooks import default_hooks
+from drydock.core.programs import find_program
 from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.trace import Tracer, new_run_id, redact
 from drydock.eval.report import check_report_path, new_eval_run, save_report
@@ -121,9 +122,12 @@ def select_subset(instances: Sequence[Instance], size: int = SUBSET_SIZE) -> lis
 async def _git(*args: str) -> tuple[int, str]:
     """git on the host, on the user's clone and our own copies of it. No repository code runs:
     a clone brings no hooks or configuration with it."""
+    program = find_program("git")
+    if program is None:
+        raise SandboxError("git was not found")
     try:
         process = await asyncio.create_subprocess_exec(
-            "git",
+            program,
             "-c",
             "core.autocrlf=false",
             "-c",

@@ -1,3 +1,4 @@
+import json
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -68,6 +69,30 @@ def test_log_level_setting_filters_structlog(
         log.error("error")
 
     assert [entry["event"] for entry in logs] == kept
+
+
+def test_logs_are_json_without_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    settings_env(tmp_path, monkeypatch)
+    secret = "not-a-real-webhook-secret"  # secret-scan: allow
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", secret)
+
+    _Run("owner/name", "image", push=False)
+    log = structlog.get_logger("drydock.test")
+    try:
+        raise ValueError(f"boom {secret}")
+    except ValueError:
+        log.exception(f"failed {secret}", nested={"list": [secret]}, other=ValueError(secret))
+
+    out, err = capsys.readouterr()
+    record = json.loads(err)
+    assert out == ""
+    assert record["level"] == "error"
+    assert record["event"].startswith("failed ")
+    assert "boom" in record["exception"]
+    assert record["timestamp"]
+    assert secret not in err
 
 
 class EchoingRefusal(Fake):
