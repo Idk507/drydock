@@ -8,6 +8,7 @@ import ipaddress
 import logging
 import sys
 from contextlib import suppress
+from itertools import count
 from pathlib import Path
 from typing import Annotated, Never
 
@@ -100,8 +101,8 @@ class _Run:
 
     async def steward(
         self, number: int, *, head_sha: str = "", log: str = "", check_run_id: int = 0
-    ) -> tuple[StewardResult, str]:
-        """One run with its own budget, and what it cost. Any patch is saved."""
+    ) -> tuple[StewardResult, str, Path | None]:
+        """One run with its own budget, what it cost, and where its patch was saved."""
         spawner = self.spawner.fresh()
         async with (
             asyncio.timeout(self.settings.run_max_minutes * 60 + GRACE_S),
@@ -124,13 +125,14 @@ class _Run:
                     secrets=self.secrets,
                 )
             except PushFailed as error:  # the fix is paid for: don't lose it
-                saved = _save_patch(self.run_dir, number, error.report)
+                kept = _save_patch(self.run_dir, number, error.report)
                 cost = cost_text(spawner.cost_usd, spawner.unpriced)
-                why = f"{error}\nPatch saved to: {saved}\ncost {cost}"
+                why = f"{error}\nPatch saved to: {kept}\ncost {cost}"
                 raise GitHubError(why, error.status) from error
+        saved = None
         if result.report is not None and result.report.fix is not None:
-            _save_patch(self.folder, number, result.report)
-        return result, cost_text(spawner.cost_usd, spawner.unpriced)
+            saved = _save_patch(self.folder, number, result.report)
+        return result, cost_text(spawner.cost_usd, spawner.unpriced), saved
 
 
 def steward(
@@ -150,7 +152,7 @@ def steward(
         _fail(f"can't read the log file: {error}")
     run = _Run(github, image, push=push)
     try:
-        result, cost = asyncio.run(run.steward(pr, log=log))
+        result, cost, saved = asyncio.run(run.steward(pr, log=log))
     except (LLMError, GitHubError, SandboxError, ValidationError, OSError, TimeoutError) as error:
         _fail(redact(str(error) or "the run took too long", run.secrets))
     reason = redact(result.reason, run.secrets)
@@ -162,7 +164,7 @@ def steward(
         typer.echo(f"pushed {result.commit}; undo with: git revert {result.commit}")
     if result.report is not None and result.report.fix is not None:
         typer.echo(_printable(redact(result.report.fix.diff, run.secrets)))
-        typer.echo(f"Patch saved to: {run.folder / f'pr-{pr}.patch'}")
+        typer.echo(f"Patch saved to: {saved}")
     typer.echo(f"cost {cost}", err=True)
     if result.outcome == "NOT_FIXED":
         raise typer.Exit(1)
@@ -197,7 +199,7 @@ def steward_serve(
             return await hub.permission(user)
 
     async def job(event: CiFailed) -> None:
-        result, cost = await run.steward(
+        result, cost, saved = await run.steward(
             event.number,
             head_sha=event.head_sha,
             log=event.log,
@@ -209,6 +211,7 @@ def steward_serve(
             outcome=result.outcome,
             reason=redact(result.reason, run.secrets),
             commit=result.commit,
+            patch=str(saved or ""),
             cost=cost,
         )
 
@@ -241,12 +244,18 @@ def _is_loopback(host: str) -> bool:
 
 
 def _save_patch(folder: Path, number: int, report: CiReport) -> Path:
-    """The report's fix, as a file `git apply` takes."""
+    """The report's fix, as a file `git apply` takes. An earlier one is never written over."""
     assert report.fix is not None
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / f"pr-{number}.patch"
-    path.write_text(report.fix.diff, encoding="utf-8", errors="replace", newline="\n")
-    return path
+    for n in count(1):
+        path = folder / (f"pr-{number}.patch" if n == 1 else f"pr-{number}-{n}.patch")
+        try:
+            with path.open("x", encoding="utf-8", errors="replace", newline="\n") as file:
+                file.write(report.fix.diff)
+            return path
+        except FileExistsError:
+            continue
+    raise AssertionError("unreachable")
 
 
 def _printable(text: str) -> str:

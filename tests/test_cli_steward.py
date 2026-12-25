@@ -15,14 +15,15 @@ from typer.testing import CliRunner, Result
 
 from drydock import cli_steward
 from drydock.cli_steward import _Run, register_steward
-from drydock.integrations.github_api import GitHub
+from drydock.core.agent import SUBMIT_TOOL
+from drydock.integrations.github_api import GitHub, GitHubError
 from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines.steward_pr import Checkout, unpack_archive
 from drydock.sandbox.base import ExecSandbox
 from drydock.sandbox.policy import SandboxPolicy
 
 from .eval.test_end_to_end import HostSandbox
-from .pipelines.test_steward_pr import BROKEN, Fake, fixer
+from .pipelines.test_steward_pr import BROKEN, FIXED, Fake, fixer
 
 TOKEN = "not-a-real-token"  # secret-scan: allow
 
@@ -106,15 +107,18 @@ class EchoingRefusal(Fake):
         return super().__call__(request)
 
 
-def steward_on_host(
+def wire_to_host(
     fake: Fake, client: FakeLLMClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> Result:
+) -> list[str]:
+    """Fake GitHub and model, sandboxes on the host. Returns the images they were asked for."""
     settings_env(tmp_path, monkeypatch)
     monkeypatch.setenv("GITHUB_TOKEN", TOKEN)
+    images: list[str] = []
 
     def checkout_on_host(github: GitHub, policy: SandboxPolicy) -> Checkout:
         @asynccontextmanager
         async def checkout(sha: str) -> AsyncIterator[ExecSandbox]:
+            images.append(policy.image)
             folder = Path(mkdtemp(dir=tmp_path))
             unpack_archive(await github.archive(sha), folder)
             sandbox = HostSandbox(folder, Path(mkdtemp(dir=tmp_path)))
@@ -131,10 +135,20 @@ def steward_on_host(
     monkeypatch.setattr(cli_steward, "create_client", lambda settings: client)
     monkeypatch.setattr(cli_steward, "GitHub", github_client)
     monkeypatch.setattr(cli_steward, "docker_checkout", checkout_on_host)
+    return images
+
+
+def invoke_steward(*extra: str) -> Result:
     app = typer.Typer()
     register_steward(app)
+    return CliRunner().invoke(app, ["steward", "--github", "o/r", "--pr", "4", "--push", *extra])
 
-    return CliRunner().invoke(app, ["steward", "--github", "o/r", "--pr", "4", "--push"])
+
+def steward_on_host(
+    fake: Fake, client: FakeLLMClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Result:
+    wire_to_host(fake, client, tmp_path, monkeypatch)
+    return invoke_steward()
 
 
 def test_a_refused_push_keeps_the_patch_and_tells_the_cost(
@@ -159,3 +173,27 @@ def test_each_rejected_fixer_says_why(tmp_path: Path, monkeypatch: pytest.Monkey
     assert ": the reproduction test does not pass" in result.output
     verdicts = re.findall(r"^fixer (\S+): \S", result.output, re.MULTILINE)
     assert verdicts == ["minimal", "root-cause", "alternative"]
+
+
+async def test_a_later_patch_does_not_replace_an_earlier_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = "def double(n):\n    return 2 * n\n"
+    script = [
+        call
+        for content in (FIXED, other)
+        for _ in range(3)
+        for call in (
+            FakeLLMClient.tool_call("fs.write", path="app.py", content=content),
+            FakeLLMClient.tool_call(SUBMIT_TOOL, rationale="it added one"),
+        )
+    ]
+    wire_to_host(EchoingRefusal(), FakeLLMClient(script), tmp_path, monkeypatch)
+    run = _Run("o/r", "image", push=True)  # one for the whole server, as `steward-serve` has
+
+    for _ in range(2):  # a refused push lets the same commit be tried again
+        with pytest.raises(GitHubError, match="Patch saved to"):
+            await run.steward(4)
+
+    patches = [p.read_text(encoding="utf-8") for p in (tmp_path / "runs").glob("*/pr-4*.patch")]
+    assert sorted("return 2 * n" in text for text in patches) == [False, True]
