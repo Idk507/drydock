@@ -56,7 +56,7 @@ Each provider translates the policy to its native form.
 | **Docker** | Windows via Docker Desktop (WSL2 engine) | repo copied into a tmpfs workspace, `--network none` (an allowlist is refused; an egress proxy is planned), `--user`, `--cpus`, `--memory`, `--pids-limit`, `--cap-drop ALL`, `--read-only` rootfs | 2.1 (baseline) |
 | **NVIDIA OpenShell** | Linux, so run inside **WSL2** on Windows | `openshell` CLI (`wsl -d Ubuntu --exec` on Windows); Landlock `hard_requirement`, uid 1000, no network rules (an allowlist is refused), see 3.1 | 2.2 |
 | **Microsoft Execution Containers (MXC)** (planned) | Native Windows 11 (also macOS/Linux process containers) | JSON policy across containment / process / filesystem / network / UI; backends: process container (AppContainer), session container, WSL container, MicroVM (experimental); modes: enforcement / learning / permissive | 2.3 |
-| LocalUnsafe | host | none; reads for `ask` (needs `--i-know-this-is-unsafe`) and tests | 1 |
+| LocalUnsafe | host | none; lists the files the Docker provider copies, and tests | 1 |
 
 ### 3.1 OpenShell provider (`sandbox/openshell_provider.py`)
 

@@ -50,7 +50,7 @@ src/drydock/
     base.py              # Sandbox / ExecSandbox protocols
     docker_provider.py
     image.py             # builds a project's test image
-    local_unsafe.py      # `ask` (behind a flag) and tests
+    local_unsafe.py      # file listing for the Docker copy, and tests
   tools/                 # tools agents can call
     fs.py  search.py  shell.py  git.py
     deps.py              # read pinned versions from uv.lock / requirements / pyproject / package-lock

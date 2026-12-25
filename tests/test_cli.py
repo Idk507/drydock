@@ -22,6 +22,8 @@ from drydock.pipelines.fix_issue import FixReport
 from drydock.pipelines.review_pr import ReviewReport
 from drydock.pipelines.triage_issue import TriageResult
 from drydock.sandbox.base import SandboxError
+from drydock.sandbox.local_unsafe import LocalUnsafeSandbox
+from drydock.sandbox.policy import SandboxPolicy
 
 runner = CliRunner()
 
@@ -43,6 +45,26 @@ def use(monkeypatch: pytest.MonkeyPatch, client: FakeLLMClient) -> None:
     monkeypatch.setattr(cli, "create_client", lambda settings: client)
 
 
+class _AskBox(LocalUnsafeSandbox):
+    """Stands in for the container: reads the temporary repo and remembers being closed."""
+
+    closed = False
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def contain(monkeypatch: pytest.MonkeyPatch) -> list[tuple[_AskBox, SandboxPolicy]]:
+    made: list[tuple[_AskBox, SandboxPolicy]] = []
+
+    async def create(repo: Path, policy: SandboxPolicy, **kwargs: object) -> _AskBox:
+        made.append((_AskBox(repo), policy))
+        return made[-1][0]
+
+    monkeypatch.setattr(cli.DockerSandbox, "create", create)
+    return made
+
+
 def test_answers_with_tools_and_writes_a_trace(
     repo: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -53,10 +75,9 @@ def test_answers_with_tools_and_writes_a_trace(
         ]
     )
     use(monkeypatch, client)
+    made = contain(monkeypatch)
 
-    result = runner.invoke(
-        cli.app, ["ask", "--repo", str(repo), "--i-know-this-is-unsafe", "Where is answer?"]
-    )
+    result = runner.invoke(cli.app, ["ask", "--repo", str(repo), "Where is answer?"])
 
     assert result.exit_code == 0, result.output
     assert "It is in app.py:1." in result.output
@@ -65,36 +86,49 @@ def test_answers_with_tools_and_writes_a_trace(
     assert grep_result is not None and "app.py:1: def answer():" in grep_result.content
     (trace,) = (tmp_path / "runs").glob("*/trace.jsonl")
     assert [e["kind"] for e in read_trace(trace)][-2:] == ["agent_end", "cost"]
+    ((box, policy),) = made
+    assert (box.closed, policy.image, policy.network) == (True, "drydock-sandbox", "none")
 
 
-def test_refuses_without_the_unsafe_flag(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    use(monkeypatch, FakeLLMClient([]))
+def test_ask_uses_the_chosen_image(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    use(monkeypatch, FakeLLMClient([FakeLLMClient.reply("yes")]))
+    made = contain(monkeypatch)
+
+    result = runner.invoke(cli.app, ["ask", "--repo", str(repo), "--image", "mine:1", "q"])
+
+    assert result.exit_code == 0, result.output
+    assert made[0][1].image == "mine:1"
+
+
+def test_ask_without_docker_fails_cleanly(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def create(*args: object, **kwargs: object) -> _AskBox:
+        raise SandboxError("docker could not start the container: not running")
+
+    use(monkeypatch, FakeLLMClient([]))  # a model call would fail the test
+    monkeypatch.setattr(cli.DockerSandbox, "create", create)
 
     result = runner.invoke(cli.app, ["ask", "--repo", str(repo), "q"])
 
-    assert result.exit_code == 2
-    assert "--i-know-this-is-unsafe" in result.output
+    assert result.exit_code == 2 and "not running" in result.output
 
 
 def test_a_failed_run_exits_1(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     use(monkeypatch, FakeLLMClient([LLMError("bad key", provider="fake")]))
+    made = contain(monkeypatch)
 
-    result = runner.invoke(cli.app, ["ask", "--repo", str(repo), "--i-know-this-is-unsafe", "q"])
+    result = runner.invoke(cli.app, ["ask", "--repo", str(repo), "q"])
 
     assert result.exit_code == 1
     assert "No answer (error): bad key" in result.output
+    assert made[0][0].closed
 
 
 def test_bad_repo_and_bad_tier(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     use(monkeypatch, FakeLLMClient([]))
+    monkeypatch.setattr(cli.DockerSandbox, "create", None)  # would fail if reached
 
-    missing = runner.invoke(
-        cli.app, ["ask", "--repo", str(repo / "nope"), "--i-know-this-is-unsafe", "q"]
-    )
-    tier = runner.invoke(
-        cli.app,
-        ["ask", "--repo", str(repo), "--i-know-this-is-unsafe", "--tier", "huge", "q"],
-    )
+    missing = runner.invoke(cli.app, ["ask", "--repo", str(repo / "nope"), "q"])
+    tier = runner.invoke(cli.app, ["ask", "--repo", str(repo), "--tier", "huge", "q"])
 
     assert (missing.exit_code, tier.exit_code) == (2, 2)
     assert "not a directory" in missing.output
