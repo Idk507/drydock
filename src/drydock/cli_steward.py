@@ -155,6 +155,9 @@ def steward(
         _fail(redact(str(error) or "the run took too long", run.secrets))
     reason = redact(result.reason, run.secrets)
     typer.echo(_printable(f"{result.outcome}: {reason}" if reason else result.outcome))
+    for attempt in result.report.attempts if result.report else ():
+        verdict = "accepted" if attempt.ok else _printable(redact(attempt.reason, run.secrets))
+        typer.echo(f"fixer {attempt.hint}: {verdict}")
     if result.commit:
         typer.echo(f"pushed {result.commit}; undo with: git revert {result.commit}")
     if result.report is not None and result.report.fix is not None:

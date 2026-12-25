@@ -1,4 +1,5 @@
 import json
+import re
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -10,17 +11,18 @@ import structlog
 import typer
 from pydantic import SecretStr
 from structlog.testing import capture_logs
-from typer.testing import CliRunner
+from typer.testing import CliRunner, Result
 
 from drydock import cli_steward
 from drydock.cli_steward import _Run, register_steward
 from drydock.integrations.github_api import GitHub
+from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines.steward_pr import Checkout, unpack_archive
 from drydock.sandbox.base import ExecSandbox
 from drydock.sandbox.policy import SandboxPolicy
 
 from .eval.test_end_to_end import HostSandbox
-from .pipelines.test_steward_pr import Fake, fixer
+from .pipelines.test_steward_pr import BROKEN, Fake, fixer
 
 TOKEN = "not-a-real-token"  # secret-scan: allow
 
@@ -104,12 +106,11 @@ class EchoingRefusal(Fake):
         return super().__call__(request)
 
 
-def test_a_refused_push_keeps_the_patch_and_tells_the_cost(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def steward_on_host(
+    fake: Fake, client: FakeLLMClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Result:
     settings_env(tmp_path, monkeypatch)
     monkeypatch.setenv("GITHUB_TOKEN", TOKEN)
-    fake = EchoingRefusal()
 
     def checkout_on_host(github: GitHub, policy: SandboxPolicy) -> Checkout:
         @asynccontextmanager
@@ -127,13 +128,19 @@ def test_a_refused_push_keeps_the_patch_and_tells_the_cost(
     def github_client(repo: str, token: SecretStr | None = None) -> GitHub:
         return GitHub(repo, token, transport=httpx.MockTransport(fake))
 
-    monkeypatch.setattr(cli_steward, "create_client", lambda settings: fixer())
+    monkeypatch.setattr(cli_steward, "create_client", lambda settings: client)
     monkeypatch.setattr(cli_steward, "GitHub", github_client)
     monkeypatch.setattr(cli_steward, "docker_checkout", checkout_on_host)
     app = typer.Typer()
     register_steward(app)
 
-    result = CliRunner().invoke(app, ["steward", "--github", "o/r", "--pr", "4", "--push"])
+    return CliRunner().invoke(app, ["steward", "--github", "o/r", "--pr", "4", "--push"])
+
+
+def test_a_refused_push_keeps_the_patch_and_tells_the_cost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result = steward_on_host(EchoingRefusal(), fixer(), tmp_path, monkeypatch)
 
     assert result.exit_code == 2, result.output
     [patch] = (tmp_path / "runs").glob("*/pr-4.patch")
@@ -142,3 +149,13 @@ def test_a_refused_push_keeps_the_patch_and_tells_the_cost(
     assert f"Patch saved to: {patch}" in result.stderr
     assert "cost " in result.stderr
     assert TOKEN not in result.output
+
+
+def test_each_rejected_fixer_says_why(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    result = steward_on_host(Fake(), fixer(BROKEN + "# no change\n"), tmp_path, monkeypatch)
+
+    assert result.exit_code == 1, result.output
+    # The fixers share one scripted model, so which of them gets to edit varies.
+    assert ": the reproduction test does not pass" in result.output
+    verdicts = re.findall(r"^fixer (\S+): \S", result.output, re.MULTILINE)
+    assert verdicts == ["minimal", "root-cause", "alternative"]
