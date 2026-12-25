@@ -87,6 +87,8 @@ entry in `runs/steward/state.json`.
 
 - Only Python with pytest. Lint, type or build failures end as "nothing fails here".
 - The sandbox has only the packages in its image; a project with other dependencies can't be judged.
+  Without `--image`, the image `sandbox-image` built for the base branch's `uv.lock` is used if
+  there is one (images built with `--base` or `--tag` must be named).
 - The code comes from GitHub's archive, which leaves out `export-ignore` paths and submodules.
 - Merge conflicts and review comments are not handled.
 - A pull request with 1,000 or more comments is skipped: a recent stop might not be among those read.

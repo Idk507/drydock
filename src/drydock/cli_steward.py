@@ -7,8 +7,11 @@ import asyncio
 import ipaddress
 import logging
 import sys
-from contextlib import suppress
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager, suppress
+from itertools import count
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated, Never
 
 import structlog
@@ -27,16 +30,22 @@ from drydock.llm.factory import create_client
 from drydock.llm.pricing import cost_text
 from drydock.pipelines.fix_ci import CiReport
 from drydock.pipelines.steward_pr import (
+    Checkout,
     PushFailed,
     StewardResult,
     StewardState,
     docker_checkout,
     steward_pr,
 )
-from drydock.sandbox.base import SandboxError
+from drydock.sandbox.base import ExecSandbox, SandboxError
+from drydock.sandbox.image import BASE_IMAGE, built_image
 from drydock.sandbox.policy import SandboxPolicy
 
 GRACE_S = 120.0
+_IMAGE_HELP = (
+    "Sandbox image [default: the one `sandbox-image` built for the base branch, if any, "
+    "else drydock-sandbox]"
+)
 
 
 def _configure_logging(level: str, secrets: tuple[str, ...]) -> None:
@@ -67,7 +76,9 @@ class _Run:
         try:
             self.settings = Settings()
             client = create_client(self.settings)
-            self.policy = SandboxPolicy(image=image, exec_timeout_s=600, lifetime_s=4 * 3600)
+            self.policy = SandboxPolicy(
+                image=image or BASE_IMAGE, exec_timeout_s=600, lifetime_s=4 * 3600
+            )
             GitHub(repo)  # refuses a bad name before anything starts
         except (ConfigError, ValidationError, GitHubError) as error:
             _fail(str(error))
@@ -75,6 +86,7 @@ class _Run:
             _fail("--push needs GITHUB_TOKEN")
         self.repo = repo
         self.push = push
+        self.find_image = not image  # none was given
         self.secrets = tuple(
             value.get_secret_value()
             for name in type(self.settings).model_fields
@@ -98,10 +110,31 @@ class _Run:
             hooks=default_hooks(tracer),
         )
 
+    def _checkout(self, github: GitHub, number: int, warn: Callable[[str], None]) -> Checkout:
+        """`docker_checkout`, in the base branch's dependency image if one is already built."""
+
+        @asynccontextmanager
+        async def checkout(sha: str) -> AsyncIterator[ExecSandbox]:
+            policy = self.policy
+            if self.find_image:
+                image = await _deps_image(github, number, warn)
+                policy = policy.model_copy(update={"image": image})
+            async with docker_checkout(github, policy)(sha) as sandbox:
+                yield sandbox
+
+        return checkout
+
     async def steward(
-        self, number: int, *, head_sha: str = "", log: str = "", check_run_id: int = 0
-    ) -> tuple[StewardResult, str]:
-        """One run with its own budget, and what it cost. Any patch is saved."""
+        self,
+        number: int,
+        *,
+        head_sha: str = "",
+        log: str = "",
+        check_run_id: int = 0,
+        warn: Callable[[str], None] | None = None,
+    ) -> tuple[StewardResult, str, Path | None]:
+        """One run with its own budget, what it cost, and where its patch was saved."""
+        warn = warn or (lambda why: structlog.get_logger("drydock.steward").warning(why))
         spawner = self.spawner.fresh()
         async with (
             asyncio.timeout(self.settings.run_max_minutes * 60 + GRACE_S),
@@ -115,7 +148,7 @@ class _Run:
                 result = await steward_pr(
                     github,
                     number,
-                    checkout=docker_checkout(github, self.policy),
+                    checkout=self._checkout(github, number, warn),
                     spawner=spawner,
                     state=self.state,
                     push=self.push,
@@ -124,13 +157,14 @@ class _Run:
                     secrets=self.secrets,
                 )
             except PushFailed as error:  # the fix is paid for: don't lose it
-                saved = _save_patch(self.run_dir, number, error.report)
+                kept = _save_patch(self.run_dir, number, error.report)
                 cost = cost_text(spawner.cost_usd, spawner.unpriced)
-                why = f"{error}\nPatch saved to: {saved}\ncost {cost}"
+                why = f"{error}\nPatch saved to: {kept}\ncost {cost}"
                 raise GitHubError(why, error.status) from error
+        saved = None
         if result.report is not None and result.report.fix is not None:
-            _save_patch(self.folder, number, result.report)
-        return result, cost_text(spawner.cost_usd, spawner.unpriced)
+            saved = _save_patch(self.folder, number, result.report)
+        return result, cost_text(spawner.cost_usd, spawner.unpriced), saved
 
 
 def steward(
@@ -140,7 +174,7 @@ def steward(
         bool, typer.Option("--push", help="Push the fix to the PR's branch and comment")
     ] = False,
     log_file: Annotated[Path | None, typer.Option("--log-file", help="The CI output")] = None,
-    image: Annotated[str, typer.Option(help="Sandbox image")] = "drydock-sandbox",
+    image: Annotated[str, typer.Option(help=_IMAGE_HELP)] = "",
 ) -> None:
     """Fix a pull request's failing tests in a sandbox. Without --push nothing is written to
     GitHub: the patch is only saved."""
@@ -150,7 +184,8 @@ def steward(
         _fail(f"can't read the log file: {error}")
     run = _Run(github, image, push=push)
     try:
-        result, cost = asyncio.run(run.steward(pr, log=log))
+        work = run.steward(pr, log=log, warn=lambda why: typer.echo(why, err=True))
+        result, cost, saved = asyncio.run(work)
     except (LLMError, GitHubError, SandboxError, ValidationError, OSError, TimeoutError) as error:
         _fail(redact(str(error) or "the run took too long", run.secrets))
     reason = redact(result.reason, run.secrets)
@@ -162,7 +197,7 @@ def steward(
         typer.echo(f"pushed {result.commit}; undo with: git revert {result.commit}")
     if result.report is not None and result.report.fix is not None:
         typer.echo(_printable(redact(result.report.fix.diff, run.secrets)))
-        typer.echo(f"Patch saved to: {run.folder / f'pr-{pr}.patch'}")
+        typer.echo(f"Patch saved to: {saved}")
     typer.echo(f"cost {cost}", err=True)
     if result.outcome == "NOT_FIXED":
         raise typer.Exit(1)
@@ -175,7 +210,7 @@ def steward_serve(
     ] = False,
     host: Annotated[str, typer.Option(help="Address to listen on")] = "127.0.0.1",
     port: Annotated[int, typer.Option(min=1, max=65535)] = 8787,
-    image: Annotated[str, typer.Option(help="Sandbox image")] = "drydock-sandbox",
+    image: Annotated[str, typer.Option(help=_IMAGE_HELP)] = "",
 ) -> None:
     """Receive GitHub webhooks and fix failing CI on pull requests. See docs/GITHUB_APP.md."""
     try:
@@ -197,7 +232,7 @@ def steward_serve(
             return await hub.permission(user)
 
     async def job(event: CiFailed) -> None:
-        result, cost = await run.steward(
+        result, cost, saved = await run.steward(
             event.number,
             head_sha=event.head_sha,
             log=event.log,
@@ -209,6 +244,7 @@ def steward_serve(
             outcome=result.outcome,
             reason=redact(result.reason, run.secrets),
             commit=result.commit,
+            patch=str(saved or ""),
             cost=cost,
         )
 
@@ -240,13 +276,45 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
+async def _deps_image(github: GitHub, number: int, warn: Callable[[str], None]) -> str:
+    """The image already built for the base branch's dependencies, else the plain one. Only the
+    base branch's files are read: the pull request's own are not trusted. Nothing is built."""
+    base = "the base branch"
+    try:
+        base = (await github.pull_state(number)).base_ref
+        with TemporaryDirectory(prefix="drydock-base-") as folder:
+            for name in ("pyproject.toml", "uv.lock"):
+                text = await github.file_at(name, base)
+                if text is None:  # not a uv project: there is no such image
+                    return BASE_IMAGE
+                (Path(folder) / name).write_text(text, encoding="utf-8", newline="")
+            if image := await built_image(Path(folder)):
+                return image
+        why = "no dependency image is built for it"
+    except (GitHubError, SandboxError, OSError, TimeoutError) as error:
+        why = f"its dependency image could not be looked up ({error})"
+    warn(
+        _printable(
+            f"Using {BASE_IMAGE}, without the project's dependencies: {why}. To build one, run "
+            f"`uv run drydock sandbox-image --repo <a checkout of {base} you trust>`."
+        )
+    )
+    return BASE_IMAGE
+
+
 def _save_patch(folder: Path, number: int, report: CiReport) -> Path:
-    """The report's fix, as a file `git apply` takes."""
+    """The report's fix, as a file `git apply` takes. An earlier one is never written over."""
     assert report.fix is not None
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / f"pr-{number}.patch"
-    path.write_text(report.fix.diff, encoding="utf-8", errors="replace", newline="\n")
-    return path
+    for n in count(1):
+        path = folder / (f"pr-{number}.patch" if n == 1 else f"pr-{number}-{n}.patch")
+        try:
+            with path.open("x", encoding="utf-8", errors="replace", newline="\n") as file:
+                file.write(report.fix.diff)
+            return path
+        except FileExistsError:
+            continue
+    raise AssertionError("unreachable")
 
 
 def _printable(text: str) -> str:

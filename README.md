@@ -234,7 +234,8 @@ uv run drydock steward-serve --github owner/name
 ```
 
 The sandbox has no network, so tests that import third-party packages need an image that holds
-them. Build one for a uv project from a checkout you trust, then pass it as `--image`:
+them. Build one for a uv project from a checkout you trust. `fix-ci` takes it as `--image`;
+`steward` finds the one built for the PR's base branch by itself, and never builds one:
 
 ```powershell
 git -C C:\path\to\checkout switch main
