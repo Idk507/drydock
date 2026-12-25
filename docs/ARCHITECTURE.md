@@ -215,7 +215,7 @@ Design rules:
 | Claude Ship | Drydock |
 |---|---|
 | Code Review (multi-angle, adversarial verification, severity-ranked inline comments, Quick/Standard/Deep) | `ReviewPR` pipeline, `--depth quick|standard|deep` |
-| PR Steward (fix CI failures, conflicts, review comments; comment what changed + how to undo; `@claude stop`; never approves/merges) | `StewardPR` pipeline, `@drydock` / `@drydock stop` |
+| PR Steward (fix CI failures, conflicts, review comments; comment what changed + how to undo; `@claude stop`; never approves/merges) | `StewardPR` pipeline: failing pytest CI only (no conflicts or review comments); the only comment command is `@drydock stop` |
 | Claude Approvals (policy file in repo, observe mode first, classifiers) | `.drydock/approvals.yml`, `observe: true` default |
 | `/ship` command | `drydock ship` (local branch → PR → review, then prints the steward commands) |
 | *(not in Ship)* issue → repro → fix | `FixIssue` pipeline, Drydock's core addition |

@@ -61,12 +61,13 @@ As built: `uv run drydock fix --repo C:\path\to\checkout --github owner/name --i
 **7.2** `pipelines/review_pr.py` with `--depth quick|standard|deep`, severity-ranked inline comments
 **7.3** labeled review set (20 diffs with known bugs) → precision/recall numbers
 ✅ Done when: review runs on any PR URL and posts only CONFIRMED findings; you have a precision number.
+Measured once on 26 cases, 20 with a planted bug: 19/20 caught, 1 false alarm, so precision 95% (19/20) and recall 95% (19/20).
 
 ## Phase 8: Steward, Approvals, `ship`
 **8.1** `integrations/webhook_server.py` (FastAPI; check_run, issue_comment, pull_request events) + GitHub App setup doc
 **8.2** `agents/steward.py` + `pipelines/steward_pr.py` (CI failure → fix → push → "what changed / how to undo"; `@drydock stop`)
 **8.3** `agents/approvals.py` + `.drydock/approvals.yml` schema + observe mode → GitHub check run
-**8.4** `drydock ship` command (local branch → push → PR → review → steward loop)
+**8.4** `drydock ship` command (local branch → push → PR → review → prints the steward commands; no steward loop)
 ✅ Done when: break CI on a test PR → Steward fixes it unattended; Approvals check shows the policy decision in observe mode.
 
 ## Phase 9: Evaluation, observability, polish

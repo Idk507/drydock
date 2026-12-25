@@ -59,7 +59,7 @@ they are not benchmarks.
 | `triage` | Run with a live model on three local issues; GitHub side fakes only | Planted injection ignored |
 | `fix-ci` | Run with a live model | One run, VERIFIED |
 | `fix`, `eval` | Run with a live model on the planted bugs | 9/10 VERIFIED with the default 3 fixers, 10/10 with 1 (2026-12-24, one run each; [chart](#fan-out-ablation)) |
-| `review`, `eval-review` | Run with a live model on the 26 cases | 19/20 bugs caught, 1 false alarm, 1 incomplete (one run; a checker tweak in it was removed afterwards) |
+| `review`, `eval-review` | Run with a live model on the 26 cases | 19/20 bugs caught, 1 false alarm (precision 95%, recall 95%), 1 incomplete (one run; a checker tweak in it was removed afterwards) |
 | `fix --web`, `fix --resume` | Each run live once on a toy project | Both VERIFIED |
 | `ship` | Run against real GitHub with a live model: it opened and reviewed [PR 44](https://github.com/Idk507/drydock/pull/44) | One run on a docs change: no findings |
 | `fix --open-pr` draft PRs | Run once against real GitHub | Correct fix; CI failed on lint, addressed since and not rerun live |
@@ -199,7 +199,7 @@ uv run drydock review --repo C:\path\to\checkout --github owner/name --pr 7 --po
 
 ```powershell
 uv run drydock ship --repo C:\path\to\checkout           # dry run: shows what would be sent
-uv run drydock ship --repo C:\path\to\checkout --push    # push, open a draft PR, review it
+uv run drydock ship --repo C:\path\to\checkout --push    # push, open a draft PR, review it, print the steward commands
 ```
 
 It refuses the base branch, uncommitted changes, and commits that carry keys or credential files.
