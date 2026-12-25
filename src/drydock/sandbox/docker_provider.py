@@ -20,6 +20,7 @@ from typing import NamedTuple
 from uuid import uuid4
 
 from drydock.core.deadline import in_turn
+from drydock.core.programs import find_program
 from drydock.sandbox.base import (
     SKIPPED_DIRS,
     ExecResult,
@@ -60,15 +61,20 @@ async def run_program(
     argv: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
 ) -> RawResult:
     """Run a program, no shell. Output beyond `limit` bytes per stream is read and thrown away."""
+    missing = f"the {argv[0]} command was not found; is it installed?"
+    program = find_program(argv[0])
+    if program is None:
+        raise SandboxError(missing)
     try:
         process = await asyncio.create_subprocess_exec(
-            *argv,
+            program,
+            *argv[1:],
             stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
     except FileNotFoundError:
-        raise SandboxError(f"the {argv[0]} command was not found; is it installed?") from None
+        raise SandboxError(missing) from None
     truncated = False
 
     async def drain(stream: asyncio.StreamReader | None) -> bytes:
