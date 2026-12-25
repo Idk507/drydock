@@ -16,6 +16,8 @@ from drydock.integrations.tavily_client import TavilyClient
 from drydock.sandbox.base import Sandbox
 from drydock.tools.deps import deps_tool
 
+MAX_VERSIONS = 10
+
 
 class SearchArgs(FrozenModel):
     query: str = Field(min_length=3, max_length=400)
@@ -45,6 +47,10 @@ def research_tool(
     )
     async def research(args: ResearchArgs) -> str:
         found: set[str] = set()
+        versions: dict[str, None] = {}  # an ordered set
+
+        def seen(version: str) -> None:
+            versions[version] = None
 
         @tool("web.search", "Search the web.", timeout_s=60)
         async def search(query: SearchArgs) -> str:
@@ -58,22 +64,26 @@ def research_tool(
         result = await spawner.spawn(
             DOCS_RESEARCHER,
             spawner.tracer.redact(args.question),
-            tools=ToolRegistry([search, *([deps_tool(repo)] if repo else [])]),
+            tools=ToolRegistry([search, *([deps_tool(repo, seen)] if repo else [])]),
             output_type=DocsBrief,
         )
         spent(result.cost_usd)
         if result.output is None:
             raise RuntimeError(f"no answer: {result.summary}")
-        return fenced("docs-brief", checked(result.output, found).model_dump_json())
+        brief = checked(result.output, found, tuple(versions)[:MAX_VERSIONS])
+        return fenced("docs-brief", brief.model_dump_json())
 
     return research
 
 
-def checked(brief: DocsBrief, found: set[str]) -> DocsBrief:
-    """Drop citations no search returned; a brief left without any is low confidence."""
+def checked(brief: DocsBrief, found: set[str], versions: tuple[str, ...] = ()) -> DocsBrief:
+    """Drop citations no search returned; a brief left without any is low confidence.
+    `versions_checked` is what was looked up, whatever the model put there."""
     cited = tuple(c for c in brief.citations if c.url in found)
     if not brief.citations:  # some models write the links into the answer instead
         named = sorted(url for url in found if url in brief.answer)
         cited = tuple(Citation(url=url, snippet="") for url in named[:5])
     confidence = brief.confidence if cited else "low"
-    return brief.model_copy(update={"citations": cited, "confidence": confidence})
+    return brief.model_copy(
+        update={"citations": cited, "confidence": confidence, "versions_checked": versions}
+    )
