@@ -1,6 +1,7 @@
 """Tests for `drydock ask`, with the scripted fake model. No network, no real `.env`."""
 
 import asyncio
+import subprocess
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -14,6 +15,7 @@ from drydock.core.subagent import MeteredSpawner
 from drydock.core.trace import read_trace
 from drydock.eval.run import CaseResult
 from drydock.eval.seeded_bugs import SeededBug
+from drydock.integrations.github_api import PullRequest
 from drydock.llm.client import LLMError
 from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines.fix_issue import FixReport
@@ -343,6 +345,82 @@ def test_review_refuses_an_unknown_depth(repo: Path, monkeypatch: pytest.MonkeyP
     )
 
     assert result.exit_code == 2
+
+
+@pytest.mark.parametrize(
+    "target",
+    [["https://github.com/o/r/pull/7/files"], ["--github", "o/r", "--pr", "7"]],
+    ids=["url", "number"],
+)
+def test_review_fetches_the_pr_head_and_leaves_the_checkout_alone(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, target: list[str]
+) -> None:
+    def git(where: Path, *args: str) -> str:
+        command = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args]
+        return subprocess.run(command, cwd=where, check=True, capture_output=True).stdout.decode()
+
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "one")
+    bare = tmp_path / "remote.git"
+    git(tmp_path, "clone", "-q", "--bare", repo.as_posix(), bare.as_posix())
+    author = tmp_path / "author"
+    git(tmp_path, "clone", "-q", bare.as_posix(), author.as_posix())
+    (author / "new.py").write_bytes(b"x = 1\n")
+    git(author, "add", "-A")
+    git(author, "commit", "-qm", "two")
+    git(author, "push", "-q", "origin", "HEAD:refs/pull/7/head")
+    head = git(author, "rev-parse", "HEAD").strip()
+    (repo / "app.py").write_text("uncommitted\n", encoding="utf-8")
+    monkeypatch.chdir(repo)
+    state = ("status", "--porcelain"), ("rev-parse", "HEAD"), ("branch", "-a"), ("for-each-ref",)
+    before = [git(repo, *args) for args in state]
+
+    use(monkeypatch, FakeLLMClient([]))
+    hub = AsyncMock()
+    hub.__aenter__.return_value = hub
+    hub.pull.return_value = PullRequest(number=7, url="u", head_sha=head, base="main")
+    hub.pull_diff.return_value = "--- a/x\n+++ b/x\n"
+    names: list[str] = []
+    monkeypatch.setattr(cli, "GitHub", lambda name, token: names.append(name) or hub)
+    monkeypatch.setattr(cli, "_clone_url", lambda slug: bare.as_posix())
+    seen: dict[str, bytes] = {}
+
+    def create(tree: Path, *args: object, **kwargs: object) -> AsyncMock:
+        seen.update({p.name: p.read_bytes() for p in tree.iterdir()})
+        return AsyncMock()
+
+    monkeypatch.setattr(cli.DockerSandbox, "create", AsyncMock(side_effect=create))
+    monkeypatch.setattr(cli, "review_pr", AsyncMock(return_value=ReviewReport()))
+
+    result = runner.invoke(cli.app, ["review", *target])
+
+    assert result.exit_code == 0, result.output
+    assert names == ["o/r"]
+    assert seen["new.py"] == b"x = 1\n"
+    assert seen["app.py"].startswith(b"def answer")
+    assert [git(repo, *args) for args in state] == before
+    hub.review.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["https://example.invalid/o/r/pull/7"], "not a pull request URL"),
+        (["https://github.com/o/r/pull/7", "--pr", "8"], "not both"),
+        (["https://github.com/o/r/pull/7", "--diff-file", "x"], "give either"),
+        (["--diff-file", "x"], "needs --repo"),
+    ],
+)
+def test_review_refuses_a_bad_target(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, args: list[str], message: str
+) -> None:
+    use(monkeypatch, FakeLLMClient([]))
+
+    result = runner.invoke(cli.app, ["review", *args])
+
+    assert result.exit_code == 2
+    assert message in result.output
 
 
 @pytest.mark.parametrize("apply", [False, True])
