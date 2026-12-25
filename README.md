@@ -150,11 +150,12 @@ are sent to that provider.
 ### Ask about a repository
 
 ```powershell
-uv run drydock ask --repo . --i-know-this-is-unsafe "Where is the agent loop implemented?"
+uv run drydock ask --repo . "Where is the agent loop implemented?"
 ```
 
-It reads files directly on your machine, with no sandbox, hence the flag. It changes nothing, and
-refuses files that conventionally hold secrets. Also: `--tier`, `--max-turns`, `--max-usd`.
+The repository is copied into the Docker sandbox and read there, so Docker must be running. It
+changes nothing, and files that conventionally hold secrets are not copied. Also: `--image`,
+`--tier`, `--max-turns`, `--max-usd`.
 
 ### Reproduce and fix a bug
 
