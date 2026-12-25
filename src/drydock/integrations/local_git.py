@@ -15,6 +15,7 @@ import gzip
 import os
 import re
 import subprocess
+import threading
 from functools import cached_property
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -24,6 +25,9 @@ from drydock.core.programs import find_program
 PUSH_TIMEOUT_S = 600.0
 READ_TIMEOUT_S = 120.0
 GITHUB = "https://github.com/"
+# A PR head's tar, held in memory. Room for the most `unpack_archive` takes, plus tar headers;
+# without it a few kilobytes of repeated blobs archive to gigabytes.
+MAX_TAR_BYTES = 250_000_000
 
 _GITHUB_URL = re.compile(
     r"(?:https://(?:[^/@]+@)?github\.com/|ssh://git@github\.com/|git@github\.com:)"
@@ -240,6 +244,29 @@ class Checkout:
         overrides: tuple[tuple[str, str], ...] = (),
         protocols: str = "",
     ) -> subprocess.CompletedProcess[bytes]:
+        command, env = self._command(args, overrides, protocols)
+        try:
+            return subprocess.run(
+                command,
+                cwd=self.root,
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                env=env,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise GitError(f"git {args[0]} took too long") from None
+        except OSError as error:
+            raise GitError(f"can't run git: {error}") from None
+
+    def _command(
+        self,
+        args: tuple[str, ...],
+        overrides: tuple[tuple[str, str], ...] = (),
+        protocols: str = "",
+    ) -> tuple[list[str], dict[str, str]]:
+        """The command line and environment to run git with."""
         env = {**self._environment(), "GIT_TERMINAL_PROMPT": "0"}
         if args[:1] != ("push",):
             env.update(_NO_FETCH)
@@ -260,20 +287,7 @@ class Checkout:
             "core.quotePath=false",
             *args,
         ]
-        try:
-            return subprocess.run(
-                command,
-                cwd=self.root,
-                capture_output=True,
-                stdin=subprocess.DEVNULL,
-                env=env,
-                timeout=timeout,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            raise GitError(f"git {args[0]} took too long") from None
-        except OSError as error:
-            raise GitError(f"can't run git: {error}") from None
+        return command, env
 
 
 class _Scratch(Checkout):
@@ -281,12 +295,46 @@ class _Scratch(Checkout):
 
     def _environment(self) -> dict[str, str]:
         # Tracing would print the request headers, the token among them.
-        return {
+        env = {
             name: value
             for name, value in os.environ.items()
             if not name.upper().startswith(("GIT_TRACE", "GIT_CURL_VERBOSE"))
             and name.upper() not in _ELSEWHERE
         }
+        # Trace2 can also be switched on in the user's settings; only these override that.
+        return env | {"GIT_TRACE2": "0", "GIT_TRACE2_EVENT": "0", "GIT_TRACE2_PERF": "0"}
+
+    def archive(self, sha: str) -> bytes:
+        """As `Checkout.archive`, but stopped at `MAX_TAR_BYTES`: the content is a stranger's."""
+        command, env = self._command(
+            ("archive", "--format=tar", "--prefix=repo/", sha, "--"), self._overrides()
+        )
+        tar = bytearray()
+        try:
+            with subprocess.Popen(
+                command,
+                cwd=self.root,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=env,
+            ) as process:
+                assert process.stdout is not None
+                timer = threading.Timer(READ_TIMEOUT_S, process.kill)
+                timer.start()
+                try:
+                    while chunk := process.stdout.read(1 << 20):
+                        tar += chunk
+                        if len(tar) > MAX_TAR_BYTES:
+                            process.kill()
+                            raise GitError("the pull request's files are too large to review")
+                finally:
+                    timer.cancel()
+        except OSError as error:
+            raise GitError(f"can't run git: {error}") from None
+        if process.returncode != 0:  # also when the timer killed it
+            raise GitError("git archive failed")
+        return gzip.compress(tar, mtime=0)
 
     def fetch_pull(self, url: str, number: int, token: str) -> str:
         """Fetch the head of pull request `number` from `url` and return its commit id."""
@@ -300,6 +348,8 @@ class _Scratch(Checkout):
             ("maintenance.auto", "false"),
             # A rejected token must not reach a credential helper, which might store or erase it.
             ("credential.helper", ""),
+            # git would send the extra header on to wherever a redirect points.
+            ("http.followRedirects", "false"),
         ]
         hidden = [token] if token else []
         if token and url.startswith(GITHUB):

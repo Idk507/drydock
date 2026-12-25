@@ -100,6 +100,32 @@ def test_the_archive_is_the_head_exactly_and_runs_nothing_the_pr_selects(
     assert got["w.txt"] == b"w\n"
 
 
+def test_a_head_that_unpacks_huge_is_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A few hundred bytes to fetch, far more to archive: one blob under many names does this.
+    url, head = pull_request(tmp_path, {"zeros.bin": bytes(3_000_000)})
+    monkeypatch.setattr(local_git, "MAX_TAR_BYTES", 1_000_000, raising=False)
+
+    with pytest.raises(GitError, match="too large"):
+        pull_head_archive(url, 7, head)
+
+
+def test_trace2_settings_of_the_user_record_nothing_of_the_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Trace2 can write settings and variables to a file, the token header among them.
+    url, head = pull_request(tmp_path, {"b.txt": b"b\n"})
+    settings, log = tmp_path / "gitconfig", tmp_path / "trace2.log"
+    for name in ("normalTarget", "eventTarget", "perfTarget"):
+        git(tmp_path, "config", "--file", settings.as_posix(), f"trace2.{name}", log.as_posix())
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(settings))
+
+    pull_head_archive(url, 7, head)
+
+    assert not log.exists()
+
+
 def test_an_inherited_git_dir_is_not_written_to(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -150,8 +176,10 @@ def test_the_token_is_only_in_the_environment_and_never_in_an_error(
     assert TOKEN not in str(error.value) and encoded not in str(error.value)
     (command, env) = next(c for c in calls if "fetch" in c[0])
     assert not any(TOKEN in part or encoded in part for part in command)
-    assert not any(name.startswith("GIT_TRACE") for name in env)
+    assert all(value == "0" for name, value in env.items() if name.startswith("GIT_TRACE"))
     assert env["GIT_ALLOW_PROTOCOL"] == "https:ssh"
     keys = {env[k]: env[k.replace("KEY", "VALUE")] for k in env if k.startswith("GIT_CONFIG_KEY_")}
     assert keys["http.https://github.com/.extraHeader"] == f"Authorization: Basic {encoded}"
     assert keys["credential.helper"] == ""
+    # git sends the extra header on to wherever a redirect points.
+    assert keys["http.followRedirects"] == "false"
