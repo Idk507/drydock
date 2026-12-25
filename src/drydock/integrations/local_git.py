@@ -1,9 +1,13 @@
 """git on the user's own checkout, for `drydock ship`: reads, and one plain push.
 
 This is the only place Drydock runs git on the host. Commands are argument lists (no shell),
-hooks run as usual, and no token is passed in: the push uses the user's own git credentials.
+hooks run as usual on the push, and no token is passed in: it uses the user's own git credentials.
+
+Reads run no program the repository's own config names (fsmonitor, filters, signature checks).
+The user's global and system settings are theirs and still apply.
 """
 
+import gzip
 import os
 import re
 import subprocess
@@ -19,6 +23,7 @@ _GITHUB_URL = re.compile(
 _CREDENTIALS = re.compile(r"(?<=://)[^/\s]*@")
 # The user's settings must not change what is read: no external or converted diffs.
 _PLAIN = ("--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/")
+_NO_PROGRAMS = (("core.fsmonitor", "false"), ("log.showSignature", "false"))  # the latter runs gpg
 
 
 class GitError(Exception):
@@ -55,14 +60,16 @@ class Checkout:
 
     def dirty(self) -> bool:
         """Whether the checkout has changes or untracked (not ignored) files: review sees them."""
-        return bool(self._git("status", "--porcelain").strip())
+        # Looking inside a submodule would run git under that submodule's own config.
+        return bool(self._git("status", "--porcelain", "--ignore-submodules=dirty").strip())
 
     def archive(self, sha: str) -> bytes:
         """The committed files of `sha` as a tar.gz under one folder: nothing from the checkout."""
-        done = self._run(("archive", "--format=tar.gz", "--prefix=repo/", sha, "--"), 120)
+        # Compressed here: for tar.gz, git runs whatever `tar.tar.gz.command` says.
+        done = self._run(("archive", "--format=tar", "--prefix=repo/", sha, "--"), 120)
         if done.returncode != 0:
             raise GitError("git archive failed")
-        return done.stdout
+        return gzip.compress(done.stdout, mtime=0)
 
     def diff(self, base: str, head: str) -> str:
         """What `head` changes since it left `base`, as a pull request shows it."""
@@ -95,6 +102,7 @@ class Checkout:
             remote,
             f"{sha}:refs/heads/{branch}",
             timeout=PUSH_TIMEOUT_S,
+            read_only=False,  # the user's hooks must see the configuration as it is
         )
 
     def _history(self, base: str, head: str) -> tuple[str, ...]:
@@ -106,14 +114,56 @@ class Checkout:
         done = self._run(args, READ_TIMEOUT_S)
         return done.stdout.decode("utf-8", "replace").strip() if done.returncode == 0 else ""
 
-    def _git(self, *args: str, timeout: float = READ_TIMEOUT_S) -> str:
-        done = self._run(args, timeout)
+    def _git(self, *args: str, timeout: float = READ_TIMEOUT_S, read_only: bool = True) -> str:
+        done = self._run(args, timeout, read_only=read_only)
         if done.returncode != 0:
             detail = _CREDENTIALS.sub("", done.stderr.decode("utf-8", "replace")).strip()
             raise GitError(f"git {args[0]} failed: {detail[-1500:]}")
         return done.stdout.decode("utf-8", "replace")
 
-    def _run(self, args: tuple[str, ...], timeout: float) -> subprocess.CompletedProcess[bytes]:
+    def _run(
+        self, args: tuple[str, ...], timeout: float, *, read_only: bool = True
+    ) -> subprocess.CompletedProcess[bytes]:
+        overrides = self._overrides() if read_only else ()
+        return self._exec(args, timeout, overrides)
+
+    def _overrides(self) -> tuple[tuple[str, str], ...]:
+        """Settings that switch off the programs this repository's config names for reads."""
+        listed = self._exec(
+            ("config", "--null", "--show-scope", "--name-only", "--get-regexp", r"^filter\."),
+            READ_TIMEOUT_S,
+        )
+        if listed.returncode not in (0, 1):  # 1: there are none
+            raise GitError("can't read the git configuration")
+        fields = listed.stdout.decode("utf-8", "surrogateescape").split("\0")
+        drivers = {
+            key.rpartition(".")[0]
+            for scope, key in zip(fields[::2], fields[1::2], strict=False)
+            if scope in ("local", "worktree")
+        }
+        off = tuple(
+            (f"{driver}.{name}", value)
+            for driver in sorted(drivers)
+            for name, value in (
+                ("clean", ""),
+                ("smudge", ""),
+                ("process", ""),
+                ("required", "false"),
+            )
+        )
+        return _NO_PROGRAMS + off
+
+    def _exec(
+        self, args: tuple[str, ...], timeout: float, overrides: tuple[tuple[str, str], ...] = ()
+    ) -> subprocess.CompletedProcess[bytes]:
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        # Passed in the environment because `-c` can't express a filter name holding "=".
+        if overrides:
+            first = int(env.get("GIT_CONFIG_COUNT") or 0)
+            for number, (key, value) in enumerate(overrides, first):
+                env[f"GIT_CONFIG_KEY_{number}"] = key
+                env[f"GIT_CONFIG_VALUE_{number}"] = value
+            env["GIT_CONFIG_COUNT"] = str(first + len(overrides))
         command = [
             "git",
             "--no-optional-locks",
@@ -128,7 +178,7 @@ class Checkout:
                 cwd=self.root,
                 capture_output=True,
                 stdin=subprocess.DEVNULL,
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                env=env,
                 timeout=timeout,
                 check=False,
             )
