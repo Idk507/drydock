@@ -70,9 +70,9 @@ uv run drydock review --repo $env:TEMP\demo-review --diff-file $env:TEMP\demo-re
 Each finding has to survive a second agent that tries to disprove it. The command exits 1 when it
 finds something important, as it should here.
 
-To review a real pull request instead, use `--github owner/name --pr N` with `--repo` pointing at a
-checkout that has the change. A private repository needs `GITHUB_TOKEN`; without one GitHub answers
-404.
+To review a real pull request instead, pass its URL (or `--github owner/name --pr N`); its head is
+fetched into a temporary folder. A private repository needs `GITHUB_TOKEN`; without one GitHub
+answers 404.
 
 ## 4. The evidence (30 s)
 

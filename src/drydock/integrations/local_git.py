@@ -1,24 +1,29 @@
-"""git on the user's own checkout, for `drydock ship`: reads, and one plain push.
+"""git on the host: reads and one plain push on the user's own checkout for `drydock ship`, and a
+fetch of a pull request's head into a throwaway repository for `drydock review`.
 
 This is the only place Drydock runs git on the host. Commands are argument lists (no shell),
-hooks run as usual on the push, and no token is passed in: it uses the user's own git credentials.
+hooks run as usual on the push, and no token is passed in there: it uses the user's own git
+credentials. The fetch takes a token, in the environment only.
 
 Reads run no program the repository's own config names (fsmonitor, filters, signature checks,
 a submodule's diff) and fetch nothing, so a partial clone must already hold what is read.
 The user's filters in global and system settings are theirs and still apply.
 """
 
+import base64
 import gzip
 import os
 import re
 import subprocess
 from functools import cached_property
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from drydock.core.programs import find_program
 
 PUSH_TIMEOUT_S = 600.0
 READ_TIMEOUT_S = 120.0
+GITHUB = "https://github.com/"
 
 _GITHUB_URL = re.compile(
     r"(?:https://(?:[^/@]+@)?github\.com/|ssh://git@github\.com/|git@github\.com:)"
@@ -55,6 +60,21 @@ _PARTIAL_CLONE = ("extensions.partialclone", ".promisor", ".partialclonefilter")
 _FETCH_FIRST = (
     "\nThis is a partial clone and Drydock fetches nothing while reading. Get the missing "
     "objects first: git fetch --refetch --no-filter"
+)
+
+
+# A pull request's own .gitattributes must not leave files out of the archive, rewrite them, or
+# pick one of the user's filters (git-lfs would contact whatever server the PR names).
+_AS_COMMITTED = "* -export-ignore -export-subst -filter -text -ident !working-tree-encoding\n"
+# Set when Drydock is started from a git hook, and would point git at the user's repository.
+_ELSEWHERE = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
 )
 
 
@@ -210,12 +230,21 @@ class Checkout:
         )
         return _NO_PROGRAMS + off
 
+    def _environment(self) -> dict[str, str]:
+        return dict(os.environ)
+
     def _exec(
-        self, args: tuple[str, ...], timeout: float, overrides: tuple[tuple[str, str], ...] = ()
+        self,
+        args: tuple[str, ...],
+        timeout: float,
+        overrides: tuple[tuple[str, str], ...] = (),
+        protocols: str = "",
     ) -> subprocess.CompletedProcess[bytes]:
-        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        env = {**self._environment(), "GIT_TERMINAL_PROMPT": "0"}
         if args[:1] != ("push",):
             env.update(_NO_FETCH)
+        if protocols:  # the one deliberate fetch
+            env["GIT_ALLOW_PROTOCOL"] = protocols
         # Passed in the environment because `-c` can't express a filter name holding "=".
         if overrides:
             first = int(env.get("GIT_CONFIG_COUNT") or 0)
@@ -245,3 +274,66 @@ class Checkout:
             raise GitError(f"git {args[0]} took too long") from None
         except OSError as error:
             raise GitError(f"can't run git: {error}") from None
+
+
+class _Scratch(Checkout):
+    """An empty bare repository of our own: no hooks, no config and no attributes but ours."""
+
+    def _environment(self) -> dict[str, str]:
+        # Tracing would print the request headers, the token among them.
+        return {
+            name: value
+            for name, value in os.environ.items()
+            if not name.upper().startswith(("GIT_TRACE", "GIT_CURL_VERBOSE"))
+            and name.upper() not in _ELSEWHERE
+        }
+
+    def fetch_pull(self, url: str, number: int, token: str) -> str:
+        """Fetch the head of pull request `number` from `url` and return its commit id."""
+        self._git("init", "--quiet", "--bare", "--template=")
+        (self.root / "info").mkdir(exist_ok=True)
+        (self.root / "info" / "attributes").write_text(_AS_COMMITTED, encoding="utf-8")
+        settings = [
+            *_NO_PROGRAMS,
+            ("core.hooksPath", _NOT_A_PROGRAM),
+            ("gc.auto", "0"),
+            ("maintenance.auto", "false"),
+            # A rejected token must not reach a credential helper, which might store or erase it.
+            ("credential.helper", ""),
+        ]
+        hidden = [token] if token else []
+        if token and url.startswith(GITHUB):
+            basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+            hidden.append(basic)
+            # Only github.com gets it, and it is in no argument, file or saved setting.
+            settings.append((f"http.{GITHUB}.extraHeader", f"Authorization: Basic {basic}"))
+        done = self._exec(
+            (
+                "fetch",
+                "--quiet",
+                "--depth=1",
+                "--no-tags",
+                "--no-recurse-submodules",
+                url,
+                f"+refs/pull/{number}/head:refs/drydock/head",
+            ),
+            PUSH_TIMEOUT_S,
+            tuple(settings),
+            protocols="https:ssh" if url.startswith("https://") else "file",
+        )
+        if done.returncode != 0:
+            detail = _CREDENTIALS.sub("", done.stderr.decode("utf-8", "replace")).strip()
+            for value in hidden:
+                detail = detail.replace(value, "[redacted]")
+            raise GitError(f"git fetch failed: {detail[-1500:]}")
+        return self.commit("refs/drydock/head")
+
+
+def pull_head_archive(url: str, number: int, sha: str, token: str = "") -> bytes:
+    """The files of pull request `number`'s head, which must be `sha`, as `Checkout.archive` gives
+    them. Fetched into a temporary folder: no checkout of the user's is read or changed."""
+    with TemporaryDirectory(prefix="drydock-fetch-", ignore_cleanup_errors=True) as folder:
+        scratch = _Scratch(Path(folder))
+        if scratch.fetch_pull(url, number, token) != sha:
+            raise GitError(f"pull request #{number} moved while it was being read; run again")
+        return scratch.archive(sha)

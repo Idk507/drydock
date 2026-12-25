@@ -188,8 +188,13 @@ failing tests pass and nothing else breaks. It can't edit tests or configuration
 ```powershell
 git diff main... --output change.diff
 uv run drydock review --repo . --diff-file change.diff
-uv run drydock review --repo C:\path\to\checkout --github owner/name --pr 7 --post
+uv run drydock review https://github.com/owner/name/pull/7
+uv run drydock review --github owner/name --pr 7 --post
 ```
+
+- For a pull request, its head commit is fetched into a temporary folder; your checkout is not
+  touched and nothing from the PR runs on your machine. A private repository needs `GITHUB_TOKEN`.
+  With `--repo`, that checkout is reviewed instead.
 
 - A second agent tries to disprove each finding; only what survives is reported.
 - `--depth quick` runs one reviewer; `deep` lets the checker run code in the sandbox.
