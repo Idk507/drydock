@@ -19,7 +19,7 @@ from drydock.eval.seeded_bugs import HIDDEN_TEST, SeededBug
 from drydock.integrations.tavily_client import TavilyClient
 from drydock.llm.client import LLMError
 from drydock.llm.pricing import cost_text
-from drydock.pipelines.fix_issue import fix_issue
+from drydock.pipelines.fix_issue import FixReport, fix_issue
 from drydock.pipelines.verify import run_suite
 from drydock.sandbox.base import ExecSandbox, SandboxError
 
@@ -97,7 +97,7 @@ async def evaluate_case(
             reached=tuple(board.passed),
         )
 
-    reason = report.reason
+    reason = why_stopped(report)
     resolved = False
     if report.fix is not None:
         fixed = workdir / f"{case.name}-fixed"
@@ -123,6 +123,18 @@ async def evaluate_case(
         tokens=sum(metered.used_tokens),
         reached=tuple(board.passed),
     )
+
+
+def why_stopped(report: FixReport) -> str:
+    """The run's reason and, when no patch passed, why each attempt was rejected."""
+    if report.fix is not None or not report.attempts:
+        return report.reason
+    rejected: list[str] = []
+    for attempt in report.attempts:
+        # A reason can quote test names from the repository or an error: one short printable line.
+        why = " ".join(attempt.reason.split())
+        rejected.append(f"{attempt.hint}: {''.join(c for c in why if c.isprintable())[:100]}")
+    return f"{report.reason} ({'; '.join(rejected)})"
 
 
 async def evaluate(

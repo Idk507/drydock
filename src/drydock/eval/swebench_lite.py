@@ -51,6 +51,7 @@ from drydock.eval.run import (
     SandboxFactory,
     git_apply,
     summary,
+    why_stopped,
 )
 from drydock.llm.client import LLMError
 from drydock.llm.factory import create_client
@@ -330,7 +331,7 @@ async def evaluate_instance(
                     )
                 finally:
                     await sandbox.close()
-                stage, reason = report.stage, report.reason
+                stage, reason = report.stage, why_stopped(report)
                 diff = report.fix.diff if report.fix else None
             if diff is not None:
                 resolved, why = await grade(instance, clone, diff, create, work)

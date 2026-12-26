@@ -133,6 +133,8 @@ async def test_an_unsolved_case_is_not(tmp_path: Path) -> None:
     [result] = await evaluate([case], create, Spawner(client), tmp_path / "runs", tmp_path / "w")
 
     assert (result.resolved, result.stage) == (False, "NO_VALID_FIX")
+    for hint in ("minimal", "root-cause", "alternative"):
+        assert f"{hint}: the reproduction test does not pass" in result.reason
     assert list(scratch.iterdir()) == []
 
 
