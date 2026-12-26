@@ -18,6 +18,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from drydock.agents.steward import is_stop_command, may_command, pushed_comment
+from drydock.config import SandboxBackend
 from drydock.core.messages import FrozenModel
 from drydock.core.subagent import Spawner
 from drydock.core.trace import key_like, redact
@@ -31,8 +32,8 @@ from drydock.integrations.github_api import (
 )
 from drydock.pipelines.fix_ci import CiReport, fix_ci
 from drydock.sandbox.base import ExecSandbox, SandboxError, relative_parts
-from drydock.sandbox.docker_provider import DockerSandbox
 from drydock.sandbox.policy import SandboxPolicy
+from drydock.sandbox.select import create_sandbox
 
 MAX_ATTEMPTS = 3  # per pull request; one per head commit
 MAX_PUSH_FAILURES = 2  # per pull request; refused pushes that don't count as attempts
@@ -299,15 +300,17 @@ def unpack_archive(data: bytes, destination: Path) -> None:
         raise SandboxError(f"can't read the archive: {error}") from None
 
 
-def docker_checkout(github: GitHub, policy: SandboxPolicy) -> Checkout:
-    """The commit, downloaded from GitHub and copied into a locked-down container."""
+def sandbox_checkout(
+    github: GitHub, policy: SandboxPolicy, *, backend: SandboxBackend = "docker"
+) -> Checkout:
+    """The commit, downloaded from GitHub and copied into a locked-down sandbox."""
 
     @asynccontextmanager
     async def checkout(sha: str) -> AsyncIterator[ExecSandbox]:
         data = await github.archive(sha)
         with TemporaryDirectory(prefix="drydock-steward-") as folder:
             await asyncio.to_thread(unpack_archive, data, Path(folder))
-            sandbox = await DockerSandbox.create(Path(folder), policy)
+            sandbox = await create_sandbox(Path(folder), policy, backend=backend)
             try:
                 yield sandbox
             finally:

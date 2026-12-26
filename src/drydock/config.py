@@ -64,6 +64,7 @@ LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 LLMProvider = Literal["anthropic", "openai", "huggingface", "nebius", "nvidia", "openai_compatible"]
 LLMProtocol = Literal["anthropic", "openai"]
+SandboxBackend = Literal["docker", "openshell"]
 # Agents ask for a tier, not a model id (docs/AGENTS.md); settings map tiers to ids.
 ModelTier = Literal["fast", "standard", "strong"]
 MODEL_TIERS: tuple[ModelTier, ...] = ("fast", "standard", "strong")
@@ -198,6 +199,8 @@ class Settings(BaseSettings):
     # Claude's safety classifiers can decline a request; with this on, the API re-runs a declined
     # request on another model server-side (only for models that support it).
     anthropic_fallbacks: bool = Field(default=True, validation_alias="DRYDOCK_ANTHROPIC_FALLBACKS")
+    # What runs a target repository's code. `openshell` is opt-in: it can't cap disk use.
+    sandbox: SandboxBackend = Field(default="docker", validation_alias="DRYDOCK_SANDBOX")
     runs_dir: Path = Field(default=Path("runs"), validation_alias="DRYDOCK_RUNS_DIR")
     log_level: LogLevel = Field(default="INFO", validation_alias="DRYDOCK_LOG_LEVEL")
     # A ceiling for one whole run, on top of each agent's own budget.
@@ -228,9 +231,9 @@ class Settings(BaseSettings):
         # Accept `debug` as well as `DEBUG`.
         return value.upper() if isinstance(value, str) else value
 
-    @field_validator("llm_provider", mode="before")
+    @field_validator("llm_provider", "sandbox", mode="before")
     @classmethod
-    def _lower_provider(cls, value: object) -> object:
+    def _lower_name(cls, value: object) -> object:
         # Accept `OpenAI` as well as `openai`.
         return value.lower() if isinstance(value, str) else value
 

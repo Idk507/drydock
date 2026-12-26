@@ -34,7 +34,7 @@ from drydock.pipelines.steward_pr import (
     PushFailed,
     StewardResult,
     StewardState,
-    docker_checkout,
+    sandbox_checkout,
     steward_pr,
 )
 from drydock.sandbox.base import ExecSandbox, SandboxError
@@ -111,7 +111,7 @@ class _Run:
         )
 
     def _checkout(self, github: GitHub, number: int, warn: Callable[[str], None]) -> Checkout:
-        """`docker_checkout`, in the base branch's dependency image if one is already built."""
+        """`sandbox_checkout`, in the base branch's dependency image if one is already built."""
 
         @asynccontextmanager
         async def checkout(sha: str) -> AsyncIterator[ExecSandbox]:
@@ -119,7 +119,9 @@ class _Run:
             if self.find_image:
                 image = await _deps_image(github, number, warn)
                 policy = policy.model_copy(update={"image": image})
-            async with docker_checkout(github, policy)(sha) as sandbox:
+            async with sandbox_checkout(github, policy, backend=self.settings.sandbox)(
+                sha
+            ) as sandbox:
                 yield sandbox
 
         return checkout

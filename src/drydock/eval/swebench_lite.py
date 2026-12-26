@@ -415,7 +415,8 @@ def docker_images(template: str, timeout_s: float) -> ImageFactory:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m drydock.eval.swebench_lite",
-        description="Run `fix` on a SWE-bench-Lite subset. Calls your model many times.",
+        description="Run `fix` on a SWE-bench-Lite subset. Calls your model many times. "
+        "Always uses the Docker sandbox.",
     )
     parser.add_argument("dataset", type=Path, help="SWE-bench-Lite as JSONL")
     parser.add_argument("--repos", type=Path, required=True, help="folder of owner__name clones")
@@ -453,6 +454,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not args.gold:
             # Only a model run reads the settings, and so `.env`.
             settings = Settings()
+            if settings.sandbox != "docker":
+                raise ValueError(
+                    "SWE-bench runs need per-instance dependency images and a disk limit: "
+                    "they only run with DRYDOCK_SANDBOX=docker"
+                )
             values = (getattr(settings, name) for name in type(settings).model_fields)
             secrets = [v.get_secret_value() for v in values if isinstance(v, SecretStr)]
             tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)

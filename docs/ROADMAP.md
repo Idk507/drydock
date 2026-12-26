@@ -22,9 +22,9 @@ Rule: **one file per step, one session ≈ 2–4 files**. Each session ends with
 ## Phase 2: Sandbox layer
 **2.1** `sandbox/policy.py` → `sandbox/base.py` → `sandbox/docker_provider.py` → `tests/sandbox/test_conformance.py`
 **2.2** `sandbox/openshell_provider.py` (WSL2) + conformance run
-**2.3** `sandbox/mxc_provider.py` (native Windows) + conformance run + `drydock sandbox learn`
+**2.3** ~~`sandbox/mxc_provider.py`~~ dropped on 2026-12-26: OpenShell is used instead
 **2.4** `tools/shell.py`, `tools/tests.py`, `tools/git.py` (all sandbox-routed); remove LocalUnsafe from default path
-✅ Done when: the conformance suite passes on Docker and at least one of OpenShell/MXC; agent can run `pytest` in a sandbox.
+✅ Done when: the conformance suite passes on Docker and OpenShell; agent can run `pytest` in a sandbox.
 
 ## Phase 3: Multi-agent orchestration
 **3.1** `core/subagent.py` → `core/blackboard.py`
@@ -138,3 +138,4 @@ web-research ablation: research on vs off)
 | 2026-12-25 | 2.1 (conformance) | sandbox/docker_provider.py | On Linux CI the cleanup `docker exec` could not start with every process slot taken. The command's own shell now kills leftovers; the second `exec` stays as a backstop. |
 | 2026-12-25 | 8 (steward) | cli_steward.py, sandbox/image.py | Without `--image`, `steward` uses the dependency image already built for the base branch; a saved patch is never overwritten. |
 | 2026-12-25 | 9.2 (first live run) | eval/swebench_lite.py (no change) | Three SWE-bench-Lite cases (flask-4992, seaborn-3010, pylint-5859) with our own images: the reference patches all pass, `nemotron-3-nano-omni` resolved 0 of 3 (flask: no patch passed; seaborn: reproducer hit its 300k-token budget; pylint: reply hit the output limit). Images need Python 3.11+ because grading uses `python -P`. Not comparable with published scores. |
+| 2026-12-26 | 2.2 (selection) | sandbox/select.py, config.py, commands | `DRYDOCK_SANDBOX=openshell` opts every repository command into OpenShell; Docker stays the default. A warning says disk is not capped. MXC dropped. SWE-bench runs refuse it. Verified: 17 OpenShell conformance tests through the selector, and two dependency images started and imported. No agent run. |

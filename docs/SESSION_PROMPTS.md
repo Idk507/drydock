@@ -50,10 +50,10 @@ to start if a policy rule can't be enforced. Then tests/sandbox/test_conformance
 I'm on Windows with Docker Desktop: handle Windows paths for bind mounts.
 ```
 
-## Session 2.2 / 2.3: OpenShell and MXC
+## Session 2.2: OpenShell (2.3, MXC, was dropped)
 
 ```
-Session 2.2 (or 2.3). First, read the current upstream docs/samples for <NVIDIA OpenShell | Microsoft MXC>
+Session 2.2. First, read the current upstream docs/samples for NVIDIA OpenShell
 and summarise for me: install steps on my machine (Windows; OpenShell via WSL2), how a policy is expressed,
 and how to exec a command and get stdout/exit code. Only then propose the provider file. Map our
 SandboxPolicy onto it and list any rules it cannot enforce.

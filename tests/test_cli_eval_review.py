@@ -46,7 +46,7 @@ def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Setup]:
         async def close(self) -> None:
             state.closed += 1
 
-    async def create(source: Path, policy: SandboxPolicy) -> Box:
+    async def create(source: Path, policy: SandboxPolicy, **kwargs: object) -> Box:
         state.images.append(policy.image)
         return Box()
 

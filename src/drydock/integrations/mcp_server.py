@@ -37,8 +37,8 @@ from drydock.llm.factory import create_client
 from drydock.llm.pricing import cost_text
 from drydock.pipelines.fix_issue import FixReport, fix_issue
 from drydock.sandbox.base import ExecSandbox, SandboxError
-from drydock.sandbox.docker_provider import DockerSandbox
 from drydock.sandbox.policy import SandboxPolicy
+from drydock.sandbox.select import create_sandbox
 
 GRACE_S = 120.0  # past the run limit, for test runs between agents to end
 PROGRESS_EVERY_S = 10.0
@@ -58,17 +58,13 @@ class McpFixResult(FrozenModel):
     run_dir: str  # holds the trace, and the whole patch as fix.patch
 
 
-async def _docker(repo: Path, policy: SandboxPolicy, exclude: Sequence[Path]) -> ExecSandbox:
-    return await DockerSandbox.create(repo, policy, exclude=exclude)
-
-
 def build_server(
     roots: Sequence[Path],
     *,
     image: str = "drydock-sandbox",
     settings_factory: Callable[[], Settings] = Settings,
     client_factory: Callable[[Settings], LLMClient] = create_client,
-    sandbox_factory: SandboxFactory = _docker,  # for tests; no caller can choose it
+    sandbox_factory: SandboxFactory | None = None,  # for tests; no caller can choose it
     progress_every_s: float = PROGRESS_EVERY_S,
 ) -> MCPServer:
     allowed = tuple(root.resolve() for root in roots)
@@ -88,7 +84,7 @@ def build_server(
     @server.tool(name="fix_issue")
     async def fix_issue_tool(repo: str, issue: str, ctx: Context) -> McpFixResult:
         """Reproduce a bug in a local repository with a failing test and propose a verified
-        patch, working inside a Docker sandbox. `repo` is the repository's absolute path and
+        patch, working inside a sandbox. `repo` is the repository's absolute path and
         `issue` the bug report. Can take many minutes. The repository is not changed."""
         path = _checked_repo(repo, allowed)
         if not issue.strip() or len(issue) > MAX_ISSUE_CHARS:
@@ -142,7 +138,7 @@ async def _run(
     settings: Settings,
     client: LLMClient,
     image: str,
-    sandbox_factory: SandboxFactory,
+    sandbox_factory: SandboxFactory | None,
     progress_every_s: float,
 ) -> McpFixResult:
     values = (getattr(settings, name) for name in type(settings).model_fields)
@@ -170,7 +166,14 @@ async def _run(
 
         async def work() -> FixReport:
             async with asyncio.timeout(seconds + GRACE_S):
-                sandbox = await sandbox_factory(repo, policy, [settings.runs_dir])
+                exclude = [settings.runs_dir]
+                sandbox = (
+                    await sandbox_factory(repo, policy, exclude)
+                    if sandbox_factory
+                    else await create_sandbox(
+                        repo, policy, backend=settings.sandbox, exclude=exclude
+                    )
+                )
                 try:
                     return await fix_issue(issue, sandbox, spawner, board)
                 finally:
