@@ -67,7 +67,7 @@ Written and run against `openshell` 0.1.7, Docker compute driver, Windows 11 wit
 | filesystem | Landlock: only `/workspace`, `/tmp`, `/dev/null` writable; the policy is read back | `/dev/shm` is not writable (it is under Docker), so `multiprocessing` locks fail |
 | `cpus` | `--cpu`, confirmed in the cgroup | None |
 | `memory_mb` | `--memory` is half: OpenShell adds as much swap. The sum is confirmed in the cgroup | Only half is RAM |
-| `max_processes` | `RLIMIT_NPROC` on each command (OpenShell's own cap is 2048) | The kernel counts uid 1000 across the host, so the sandbox gets less, sometimes much less; `create` refuses if nothing is left |
+| `max_processes` | `RLIMIT_NPROC` on each command, set to `max_processes` above what uid 1000 already runs (OpenShell's own cap is 2048) | Looser than Docker: the number is shared, so a command can take what others free while it runs |
 | `lifetime_s` | Main process `sleep`, `--no-keep` | None seen |
 | `exec_timeout_s` | `timeout -s KILL` inside (the CLI's `--timeout` leaves the process running) | None seen |
 | leftover processes | Killed one by one after each command (OpenShell refuses `kill -1`) until several passes find nothing and no pid was handed out; else the sandbox is deleted | A fork chain costs the sandbox |
