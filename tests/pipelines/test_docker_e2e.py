@@ -20,7 +20,7 @@ from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines.fix_ci import fix_ci
 from drydock.pipelines.fix_issue import fix_issue
 from drydock.pipelines.review_pr import review_pr
-from drydock.pipelines.steward_pr import StewardState, docker_checkout, steward_pr
+from drydock.pipelines.steward_pr import StewardState, sandbox_checkout, steward_pr
 from drydock.sandbox.docker_provider import DockerSandbox
 from drydock.sandbox.policy import SandboxPolicy
 
@@ -178,7 +178,7 @@ async def test_steward(tmp_path: Path) -> None:
         result = await steward_pr(
             github,
             4,
-            checkout=docker_checkout(github, POLICY),
+            checkout=sandbox_checkout(github, POLICY),
             spawner=Spawner(Writer(FIXED)),
             state=StewardState(tmp_path / "state.json"),
             push=True,

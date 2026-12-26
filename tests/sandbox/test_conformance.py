@@ -16,10 +16,11 @@ from pathlib import Path
 
 import pytest
 
+from drydock.config import SandboxBackend
 from drydock.sandbox.base import ExecSandbox, SandboxError
-from drydock.sandbox.docker_provider import DockerSandbox
-from drydock.sandbox.openshell_provider import DISTRO, OpenShellSandbox
+from drydock.sandbox.openshell_provider import DISTRO
 from drydock.sandbox.policy import SandboxPolicy
+from drydock.sandbox.select import create_sandbox
 
 
 def _succeeds(*argv: str) -> bool:
@@ -49,9 +50,8 @@ needs_docker = pytest.mark.skipif(
 async def _create(provider: str, repo: Path, policy: SandboxPolicy) -> ExecSandbox:
     if not _ready(provider):
         pytest.skip(f"{provider} or the image is not available")
-    if provider == "docker":
-        return await DockerSandbox.create(repo, policy)
-    return await OpenShellSandbox.create(repo, policy, accept_disk_gap=True)
+    backend: SandboxBackend = "docker" if provider == "docker" else "openshell"
+    return await create_sandbox(repo, policy, backend=backend)
 
 
 def _project(folder: Path) -> Path:

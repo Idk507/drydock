@@ -18,6 +18,7 @@ from drydock.integrations.local_git import Checkout
 from drydock.llm.client import LLMError
 from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines.review_pr import ReviewFinding, ReviewReport
+from drydock.sandbox.docker_provider import DockerSandbox
 from drydock.sandbox.policy import SandboxPolicy
 
 from .pipelines.test_ship import commit, git, remote_head, work  # noqa: F401
@@ -107,7 +108,7 @@ def setup(
         async def close(self) -> None:
             pass
 
-    async def create(folder: Path, policy: SandboxPolicy) -> Box:
+    async def create(folder: Path, policy: SandboxPolicy, **kwargs: object) -> Box:
         state.reviewed_files = contents(folder)
         return Box()
 
@@ -117,7 +118,7 @@ def setup(
         return state.report
 
     monkeypatch.setattr(cli_ship, "GitHub", github)
-    monkeypatch.setattr(cli_ship.DockerSandbox, "create", create)
+    monkeypatch.setattr(DockerSandbox, "create", create)
     monkeypatch.setattr(cli_ship, "review_pr", review)
     commit(work, "a.py", "x = 2\n", "feat: two")
     return state

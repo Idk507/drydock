@@ -26,8 +26,8 @@ from drydock.pipelines.review_pr import ReviewReport, render, review_pr, scrubbe
 from drydock.pipelines.ship import ShipError, Shipped, ShipPlan, plan_ship, publish, steward_hint
 from drydock.pipelines.steward_pr import unpack_archive
 from drydock.sandbox.base import SandboxError
-from drydock.sandbox.docker_provider import DockerSandbox
 from drydock.sandbox.policy import SandboxPolicy
+from drydock.sandbox.select import create_sandbox
 
 GRACE_S = 120.0
 
@@ -152,7 +152,7 @@ async def _review(
         # The reviewers see the commit being shipped, not whatever else is in the checkout.
         unpack_archive(checkout.archive(plan.head), Path(folder))
         async with asyncio.timeout(settings.run_max_minutes * 60 + GRACE_S):
-            sandbox = await DockerSandbox.create(Path(folder), policy)
+            sandbox = await create_sandbox(Path(folder), policy, backend=settings.sandbox)
             try:
                 report = await review_pr(plan.diff, sandbox, spawner, secrets=secrets)
             finally:

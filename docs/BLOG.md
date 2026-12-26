@@ -37,5 +37,5 @@ fixer already solves them all, and three cost about a third more tokens. Harder 
 
 ## What isn't proven
 
-No SWE-bench-Lite numbers and no MXC sandbox. The OpenShell sandbox is built, but no command can
-select it and it has no hard disk cap. Several GitHub paths have only been run against fakes. The status table in the README keeps track.
+No SWE-bench-Lite numbers. The OpenShell sandbox is opt-in, has no hard disk cap, and no agent
+run has used it yet. MXC was dropped in its favour. Several GitHub paths have only been run against fakes. The status table in the README keeps track.

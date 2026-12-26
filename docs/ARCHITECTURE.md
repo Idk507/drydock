@@ -14,11 +14,11 @@
 ├──────────────────────────────────────────────────────────────────────┤
 │ Adapters:    LLM (Anthropic | OpenAI-compat) · Tavily · GitHub · MCP │
 ├──────────────────────────────────────────────────────────────────────┤
-│ Sandbox:     SandboxProvider → Docker | OpenShell | MXC | LocalUnsafe│
+│ Sandbox:     SandboxProvider → Docker | OpenShell | LocalUnsafe│
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-MXC is planned, not built. The OpenShell provider is built, but no command selects it.
+Docker is the default; `DRYDOCK_SANDBOX=openshell` opts into OpenShell. MXC was dropped.
 
 ## 2. Package layout
 
@@ -70,8 +70,7 @@ src/drydock/
   approvals.yml
 ```
 
-**Planned, not built:** `sandbox/mxc_provider.py`,
-`tools/github.py`, `tools/web.py`, `agents/pr_author.py`, and `.drydock/` `settings.yaml`,
+**Planned, not built:** `tools/github.py`, `tools/web.py`, `agents/pr_author.py`, and `.drydock/` `settings.yaml`,
 `hooks.yaml`, `sandbox.yaml`, `skills/` and `agents/`.
 
 ## 3. Run state machine (FixIssue pipeline)

@@ -21,7 +21,7 @@ from pydantic import SecretStr, ValidationError
 from drydock.agents.fixer import HINTS
 from drydock.cli_ship import register_ship
 from drydock.cli_steward import register_steward
-from drydock.config import ConfigError, ModelTier, Settings
+from drydock.config import ConfigError, ModelTier, SandboxBackend, Settings
 from drydock.core.agent import AgentSpec, Answer
 from drydock.core.blackboard import Blackboard
 from drydock.core.hooks import default_hooks
@@ -53,6 +53,7 @@ from drydock.sandbox.base import SandboxError
 from drydock.sandbox.docker_provider import DockerSandbox
 from drydock.sandbox.image import BASE_IMAGE, build_image
 from drydock.sandbox.policy import SandboxPolicy
+from drydock.sandbox.select import create_sandbox
 from drydock.tools.fs import fs_tools
 from drydock.tools.search import search_tools
 
@@ -127,7 +128,15 @@ def ask(
     try:
         # The run's own traces must not be searchable: they would contain the query.
         result = asyncio.run(
-            _ask(question, repo, policy, spawner, spec, exclude=[settings.runs_dir])
+            _ask(
+                question,
+                repo,
+                policy,
+                spawner,
+                spec,
+                exclude=[settings.runs_dir],
+                backend=settings.sandbox,
+            )
         )
     except (LLMError, SandboxError, OSError) as error:
         _fail(redact(str(error), secrets))
@@ -142,8 +151,9 @@ async def _ask(
     spec: AgentSpec,
     *,
     exclude: list[Path],
+    backend: SandboxBackend,
 ) -> AgentResult[Answer]:
-    sandbox = await DockerSandbox.create(repo, policy, exclude=exclude)
+    sandbox = await create_sandbox(repo, policy, backend=backend, exclude=exclude)
     try:
         tools = ToolRegistry([*fs_tools(sandbox), *search_tools(sandbox)])
         return await spawner.spawn(spec, question, tools=tools, output_type=Answer)
@@ -252,6 +262,7 @@ def fix(
                         web=search,
                         plugins=plugins,
                         keep=kept,
+                        backend=settings.sandbox,
                     ),
                     settings.run_max_minutes,
                 )
@@ -387,10 +398,11 @@ async def _fix(
     web: TavilyClient | None = None,
     plugins: Plugins = NO_PLUGINS,
     keep: list[DockerSandbox] | None = None,
+    backend: SandboxBackend,
 ) -> FixReport:
     """With `keep`, a verified fix also leaves an untouched copy of the code there, for the
     caller to review on and close."""
-    sandbox = await DockerSandbox.create(repo, policy, exclude=exclude)
+    sandbox = await create_sandbox(repo, policy, backend=backend, exclude=exclude)
     verified = False
     try:
         if keep is not None:
@@ -464,7 +476,14 @@ def fix_ci_command(
         spawner = _metered(client, tracer, settings)
         report = asyncio.run(
             _within(
-                _fix_ci(redact(log, secrets), repo, policy, spawner, [settings.runs_dir]),
+                _fix_ci(
+                    redact(log, secrets),
+                    repo,
+                    policy,
+                    spawner,
+                    [settings.runs_dir],
+                    settings.sandbox,
+                ),
                 settings.run_max_minutes,
             )
         )
@@ -492,9 +511,14 @@ def fix_ci_command(
 
 
 async def _fix_ci(
-    log: str, repo: Path, policy: SandboxPolicy, spawner: Spawner, exclude: list[Path]
+    log: str,
+    repo: Path,
+    policy: SandboxPolicy,
+    spawner: Spawner,
+    exclude: list[Path],
+    backend: SandboxBackend,
 ) -> CiReport:
-    sandbox = await DockerSandbox.create(repo, policy, exclude=exclude)
+    sandbox = await create_sandbox(repo, policy, backend=backend, exclude=exclude)
     try:
         return await fix_ci(sandbox, spawner, log=log)
     finally:
@@ -582,6 +606,7 @@ def review(
                         earlier,
                         [settings.runs_dir],
                         tuple(secrets),
+                        settings.sandbox,
                     ),
                     settings.run_max_minutes,
                 )
@@ -624,8 +649,9 @@ async def _review(
     previous: ReviewReport | None,
     exclude: list[Path],
     secrets: tuple[str, ...],
+    backend: SandboxBackend,
 ) -> ReviewReport:
-    sandbox = await DockerSandbox.create(repo, policy, exclude=exclude)
+    sandbox = await create_sandbox(repo, policy, backend=backend, exclude=exclude)
     try:
         return await review_pr(
             diff, sandbox, spawner, depth=depth, previous=previous, secrets=secrets
@@ -802,6 +828,7 @@ def eval_command(
                     Path(workdir),
                     hints=tuple(HINTS)[:fixers],
                     web=search,
+                    backend=settings.sandbox,
                 )
             )
     except OSError as error:
@@ -822,9 +849,10 @@ async def _eval(
     *,
     hints: tuple[str, ...],
     web: WebFactory | None,
+    backend: SandboxBackend,
 ) -> list[CaseResult]:
     async def create(source: Path) -> DockerSandbox:
-        return await DockerSandbox.create(source, policy)
+        return await create_sandbox(source, policy, backend=backend)
 
     return await evaluate(cases, create, spawner, runs_dir, workdir, hints=hints, web=web)
 
@@ -876,7 +904,7 @@ async def _eval_review(
     settings: Settings,
 ) -> list[ReviewResult]:
     async def create(source: Path) -> DockerSandbox:
-        return await DockerSandbox.create(source, policy)
+        return await create_sandbox(source, policy, backend=settings.sandbox)
 
     return await evaluate_reviews(
         cases,

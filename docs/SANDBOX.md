@@ -1,8 +1,8 @@
 # Sandbox layer
 
 Agents run untrusted, model-generated commands (`pip install`, `pytest`, arbitrary scripts) against an untrusted repo.
-Everything goes through one interface. **The Docker and OpenShell backends are built**; MXC is deferred.
-The CLI and pipelines still create Docker sandboxes only: nothing selects a backend yet.
+Everything goes through one interface. **The Docker and OpenShell backends are built.** Docker is the
+default; OpenShell is opt-in (see 3.2). MXC is dropped: OpenShell is used instead.
 
 ## 1. Interface
 
@@ -43,7 +43,7 @@ process:
   max_cpu: 2
   max_memory_mb: 4096
   max_procs: 256
-mode: enforce                # enforce | learn | permissive   (mirrors MXC's operating modes)
+mode: enforce                # enforce | learn | permissive
 ```
 
 Each provider translates the policy to its native form.
@@ -55,7 +55,6 @@ Each provider translates the policy to its native form.
 |---|---|---|---|
 | **Docker** | Windows via Docker Desktop (WSL2 engine) | repo copied into a tmpfs workspace, `--network none` (an allowlist is refused; an egress proxy is planned), `--user`, `--cpus`, `--memory`, `--pids-limit`, `--cap-drop ALL`, `--read-only` rootfs | 2.1 (baseline) |
 | **NVIDIA OpenShell** | Linux, so run inside **WSL2** on Windows | `openshell` CLI (`wsl -d Ubuntu --exec` on Windows); Landlock `hard_requirement`, uid 1000, no network rules (an allowlist is refused), see 3.1 | 2.2 |
-| **Microsoft Execution Containers (MXC)** (planned) | Native Windows 11 (also macOS/Linux process containers) | JSON policy across containment / process / filesystem / network / UI; backends: process container (AppContainer), session container, WSL container, MicroVM (experimental); modes: enforcement / learning / permissive | 2.3 |
 | LocalUnsafe | host | none; lists the files the Docker provider copies, and tests | 1 |
 
 ### 3.1 OpenShell provider (`sandbox/openshell_provider.py`)
@@ -77,16 +76,30 @@ Written and run against `openshell` 0.1.7, Docker compute driver, Windows 11 wit
 A hard disk cap would need a gateway change (`allow_driver_config`), which the provider does not
 make. A snapshot is a `tar` of `/workspace` into a second sandbox; `/tmp` is not carried over.
 
-> ⚠️ OpenShell and MXC are new (2026) and their APIs change. When implementing 2.2 / 2.3, have Claude Code read the
-> current docs and samples first (github.com/microsoft/mxc, docs.nvidia.com/openshell) and write the provider against
-> what's actually there. Treat the mappings above as the design intent, not exact field names.
+### 3.2 Choosing a backend
 
-## 4. Why three backends is a resume story (planned)
+Set `DRYDOCK_SANDBOX=openshell` (environment or Drydock's `.env`; the default is `docker`). Every
+command that runs a repository then uses it, through `sandbox/select.py`, and prints a warning
+that disk use is not capped. Setting it is what accepts that gap. Nothing falls back to Docker.
+
+```powershell
+$env:DRYDOCK_SANDBOX="openshell"
+```
+
+- The image must be in the Docker engine that WSL sees. A project's dependency image
+  (`sandbox-image`) may not work: two started and imported their packages (2026-12-26), no
+  project suite has been run in one. If one fails to start, the error says so.
+  It is never swapped for the base image.
+- `sandbox-image` still builds with Docker on the host.
+- `python -m drydock.eval.swebench_lite` is Docker only: a model run refuses `openshell`.
+
+> OpenShell is new (2026) and its API changes. Check docs.nvidia.com/openshell before changing
+> the provider.
+
+## 4. Why two backends is a resume story (planned)
 
 - **Docker** shows you can do isolation with plain primitives.
 - **OpenShell** shows *out-of-process* policy enforcement (the agent can't talk its way out).
-- **MXC** shows OS-native containment on Windows, plus **learn mode**: run once in `learn`, collect the activity
-  report, auto-generate a tight policy for that repo. That's a feature you can demo (`drydock sandbox learn`).
 
 ## 5. Tests every backend must pass
 

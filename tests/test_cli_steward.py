@@ -118,7 +118,7 @@ def wire_to_host(
     monkeypatch.setenv("GITHUB_TOKEN", TOKEN)
     images: list[str] = []
 
-    def checkout_on_host(github: GitHub, policy: SandboxPolicy) -> Checkout:
+    def checkout_on_host(github: GitHub, policy: SandboxPolicy, *, backend: str) -> Checkout:
         @asynccontextmanager
         async def checkout(sha: str) -> AsyncIterator[ExecSandbox]:
             images.append(policy.image)
@@ -137,7 +137,7 @@ def wire_to_host(
 
     monkeypatch.setattr(cli_steward, "create_client", lambda settings: client)
     monkeypatch.setattr(cli_steward, "GitHub", github_client)
-    monkeypatch.setattr(cli_steward, "docker_checkout", checkout_on_host)
+    monkeypatch.setattr(cli_steward, "sandbox_checkout", checkout_on_host)
     return images
 
 
