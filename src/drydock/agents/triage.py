@@ -30,5 +30,9 @@ enough to attempt a failing test: what was done, what happened, what was expecte
 set is_actionable to false and say what is missing. Look at the code only as far as needed to
 name the affected area.
 
+For type: code that crashes or gives a wrong result is a bug, even if fixing it means adding a
+missing case or the report asks you to check documentation. A feature is something the code was
+never meant to do.
+
 {UNTRUSTED}""",
 )
