@@ -13,6 +13,11 @@ from drydock.tools.fs import fs_tools
 from drydock.tools.search import search_tools
 from drydock.tools.shell import shell_tools
 
+_NO_CHANGE_NOTE = (
+    "Note: you already tried this once and submitted, but no file was changed. Only changes made "
+    "with fs.edit or fs.write are kept: make the fix with one of them before you submit."
+)
+
 
 async def run_fixers(
     base: ExecSandbox,
@@ -43,8 +48,16 @@ async def run_fixers(
             ]
             added = plugins.fixers.get(hint)
             spec = fixer_spec(hint, added.approach, added.skills) if added else fixer_spec(hint)
-            result = await spawner.spawn(spec, task, tools=ToolRegistry(tools), output_type=Patch)
+            registry = ToolRegistry(tools)
+            result = await spawner.spawn(spec, task, tools=registry, output_type=Patch)
             spent(result.cost_usd)  # counted even if checking the patch fails
+            # "Done" with nothing written: one more try. A fixer stopped by a limit or a model
+            # error has no output, so it is not asked again.
+            if result.output is not None and not changes:
+                spawner.tracer.event("fixer_retry", agent=spec.name, reason="no file was changed")
+                again = f"{task}\n\n{_NO_CHANGE_NOTE}"
+                result = await spawner.spawn(spec, again, tools=registry, output_type=Patch)
+                spent(result.cost_usd)
             if stopped is not None:
                 stopped.append(result.stop_reason)
         finally:

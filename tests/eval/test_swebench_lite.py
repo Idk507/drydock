@@ -168,6 +168,8 @@ async def test_an_instance_is_resolved_only_by_the_dataset_tests(
 
     assert (result.resolved, result.stage) == (resolved, stage), result.reason
     assert saved == [1]
+    if stage == "NO_VALID_FIX":
+        assert "minimal: " in result.reason  # why each attempt was rejected
     assert git(repos / "me__calc", "status", "--porcelain") == ""  # the clone was only read
     seen = str(model.requests)
     assert "not for the agents" not in seen and "test_five" not in seen

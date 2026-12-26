@@ -3,6 +3,7 @@
 import json
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -383,6 +384,56 @@ async def test_the_smallest_accepted_patch_wins(tmp_path: Path) -> None:
 
     assert report.fix is not None and report.fix.hint == "root-cause"
     assert [a.ok for a in report.attempts] == [True, True]
+
+
+class Priced(Spawner):
+    """Every child costs a dollar."""
+
+    async def spawn(self, *args: Any, **kwargs: Any) -> Any:
+        result = await super().spawn(*args, **kwargs)
+        return result.model_copy(update={"cost_usd": 1.0})
+
+
+async def fix_with_model(tmp_path: Path, client: FakeLLMClient) -> FixReport:
+    return await fix_issue(
+        "add(1, 1) returns 0",
+        Suite(),
+        Priced(client),
+        Blackboard.open(tmp_path, "r"),
+        strategies=("symbols",),
+        hints=("minimal",),
+    )
+
+
+async def test_a_fixer_that_changed_nothing_is_asked_once_more(tmp_path: Path) -> None:
+    client = FakeLLMClient([*script(), submit(rationale="done"), *patched(GOOD)])
+
+    report = await fix_with_model(tmp_path, client)
+
+    assert report.stage == "VERIFIED" and report.fix is not None
+    assert report.fix.rationale == "use plus"
+    first, again = (str(r.messages) for r in client.requests[-3:-1])
+    assert "no file was changed" not in first and "no file was changed" in again
+    # Triage, explorer, localizer, reproducer, judge and both fixer runs.
+    assert report.cost_usd == 7.0
+
+
+async def test_a_fixer_is_not_asked_a_third_time(tmp_path: Path) -> None:
+    client = FakeLLMClient([*script(), submit(rationale="done"), submit(rationale="done")])
+
+    report = await fix_with_model(tmp_path, client)
+
+    assert report.stage == "NO_VALID_FIX" and client.remaining == 0
+    assert report.attempts[0].reason == "no source file was changed"
+
+
+async def test_a_fixer_that_failed_with_a_model_error_is_not_asked_again(tmp_path: Path) -> None:
+    error = LLMError("down", provider="fake", status_code=401)
+    client = FakeLLMClient([*script(), error, *patched(GOOD)])
+
+    report = await fix_with_model(tmp_path, client)
+
+    assert report.fix is None and client.remaining == 2
 
 
 @pytest.mark.parametrize(
