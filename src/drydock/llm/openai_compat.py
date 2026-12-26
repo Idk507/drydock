@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import openai
-from openai import AsyncOpenAI
+from openai import DEFAULT_MAX_RETRIES, AsyncOpenAI
 
 from drydock.config import LLMEndpoint, ModelTier
 from drydock.core.messages import Message, ToolCall, Usage, thaw_json
@@ -240,7 +240,13 @@ class OpenAICompatClient:
         if sdk is None:
             # Local servers need no key but the SDK insists on one. The placeholder also stops
             # the SDK picking up OPENAI_API_KEY and sending it to someone else's server.
-            sdk = AsyncOpenAI(api_key=self._key or "not-needed", base_url=endpoint.base_url)
+            sdk = AsyncOpenAI(
+                api_key=self._key or "not-needed",
+                base_url=endpoint.base_url,
+                # Gemini's free tier allows few requests a minute and names no wait, so the
+                # SDK's two quick retries give up too soon. Ten span about a minute.
+                max_retries=10 if endpoint.provider == "gemini" else DEFAULT_MAX_RETRIES,
+            )
         self._sdk = sdk
 
     async def complete(

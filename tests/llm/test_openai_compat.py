@@ -254,3 +254,10 @@ def test_gemini_gets_its_thought_signature_back() -> None:
 
     assert sent["messages"][0]["tool_calls"][0]["extra_content"] == SIGNED
     assert "extra_content" not in elsewhere["messages"][0]["tool_calls"][0]
+
+
+@pytest.mark.parametrize(("provider", "retries"), [("gemini", 10), ("nvidia", 2)])
+def test_gemini_waits_out_its_per_minute_limit(provider: str, retries: int) -> None:
+    client = OpenAICompatClient(ENDPOINT.model_copy(update={"provider": provider}))
+
+    assert client._sdk.max_retries == retries
