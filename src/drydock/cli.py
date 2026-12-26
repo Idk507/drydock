@@ -44,7 +44,7 @@ from drydock.llm.pricing import cost_text
 from drydock.pipelines.approvals import Decision, assess_pull, report_check
 from drydock.pipelines.fix_ci import CiReport, fix_ci
 from drydock.pipelines.fix_issue import RESUMABLE, FixReport, fix_issue
-from drydock.pipelines.publish import issue_text, open_fix_pr, post_review
+from drydock.pipelines.publish import describe_fix, issue_text, open_fix_pr, post_review
 from drydock.pipelines.review_fix import FixReview, pr_opened, review_fix
 from drydock.pipelines.review_pr import Depth, ReviewReport, render, review_pr, scrubbed
 from drydock.pipelines.steward_pr import unpack_archive
@@ -289,6 +289,11 @@ def fix(
             except (LLMError, SandboxError, OSError) as error:
                 failed = redact(str(error) or type(error).__name__, secrets)
                 spent += spawner.cost_usd - before_review
+        description = None
+        if review is not None and review.passed and report.stage == "VERIFIED":
+            # On the same loop as the fix, and before the cost is shown.
+            description, usd = runner.run(describe_fix(issue, report, spawner, secrets=secrets))
+            spent += usd
     text = render(review.report) if review is not None else ""
     if text:
         typer.echo(f"\n{_printable(text)}")
@@ -325,6 +330,7 @@ def fix(
                     base=base,
                     run_id=run_id,
                     secrets=secrets,
+                    description=description,
                 )
             return pr.url
 

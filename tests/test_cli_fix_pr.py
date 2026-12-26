@@ -10,6 +10,7 @@ from tests.fix_pr_fakes import BLOCKING, CLEAN, CONFIRMED, FOUND, NOTHING, Repo,
 from typer.testing import CliRunner, Result
 
 from drydock import cli
+from drydock.agents.pr_author import PRDescription
 from drydock.core.blackboard import Blackboard, Stage
 from drydock.core.trace import read_trace
 from drydock.integrations.github_api import GitHubError, Issue, PullRequest
@@ -134,6 +135,11 @@ def test_the_review_cost_is_part_of_the_run_cost(
         return ReviewReport(cost_usd=0.25)
 
     monkeypatch.setattr(review_fix, "review_pr", review)
+
+    async def author(*args: object, **kwargs: object) -> tuple[None, float]:
+        return None, 0.0
+
+    monkeypatch.setattr(cli, "describe_fix", author)
 
     result, _ = fix(tmp_path, monkeypatch, FakeLLMClient([]))
 
@@ -322,3 +328,18 @@ def test_fix_and_review_share_one_event_loop(
 
     assert result.exit_code == 0, result.output
     assert len(loops) == 2 and loops[0] is loops[1]
+
+
+def test_the_pr_author_writes_the_text_and_its_cost_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def author(*args: object, **kwargs: object) -> tuple[PRDescription, float]:
+        return PRDescription(title="fix: the crash", body="Returns 1 now."), 0.125
+
+    monkeypatch.setattr(cli, "describe_fix", author)
+
+    result, hub = fix(tmp_path, monkeypatch, FakeLLMClient(CLEAN))
+
+    assert result.exit_code == 0, result.output
+    assert hub.open_draft_pr.await_args.kwargs["title"] == "fix: the crash"
+    assert f"cost {cost_text(0.625, True)}" in result.output, result.output
