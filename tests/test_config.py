@@ -22,6 +22,7 @@ ENV_NAMES = [
     "HF_TOKEN",
     "NEBIUS_API_KEY",
     "NVIDIA_API_KEY",
+    "GEMINI_API_KEY",
     "TAVILY_API_KEY",
     "GITHUB_TOKEN",
     "DRYDOCK_LLM_PROVIDER",
@@ -140,6 +141,12 @@ def set_tier_models(monkeypatch: pytest.MonkeyPatch) -> None:
         ("huggingface", "HF_TOKEN", "openai", "https://router.huggingface.co/v1"),
         ("nebius", "NEBIUS_API_KEY", "openai", "https://api.tokenfactory.nebius.com/v1/"),
         ("nvidia", "NVIDIA_API_KEY", "openai", "https://integrate.api.nvidia.com/v1"),
+        (
+            "gemini",
+            "GEMINI_API_KEY",
+            "openai",
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+        ),
     ],
 )
 def test_presets_resolve(
@@ -172,6 +179,7 @@ def test_every_preset_is_tested() -> None:
         "huggingface",
         "nebius",
         "nvidia",
+        "gemini",
         "openai_compatible",
     }
 

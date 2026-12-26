@@ -23,6 +23,7 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "HF_TOKEN",
         "NEBIUS_API_KEY",
         "NVIDIA_API_KEY",
+        "GEMINI_API_KEY",
         "DRYDOCK_LLM_PROVIDER",
         "DRYDOCK_LLM_BASE_URL",
         "DRYDOCK_LLM_API_KEY",

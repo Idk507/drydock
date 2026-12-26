@@ -138,8 +138,8 @@ git config core.hooksPath .githooks   # once per clone: blocks pushing secrets
 uv run drydock --help
 ```
 
-In `.env`, set `DRYDOCK_LLM_PROVIDER` (`anthropic`, `openai`, `huggingface`, `nebius`, `nvidia` or
-`openai_compatible`) and that provider's key. Providers other than Anthropic also need
+In `.env`, set `DRYDOCK_LLM_PROVIDER` (`anthropic`, `openai`, `huggingface`, `nebius`, `nvidia`,
+`gemini` or `openai_compatible`) and that provider's key. Providers other than Anthropic also need
 `DRYDOCK_MODEL_FAST`, `DRYDOCK_MODEL_STANDARD` and `DRYDOCK_MODEL_STRONG`. Code and issue text
 are sent to that provider.
 

@@ -89,6 +89,8 @@ class ToolCall(FrozenModel):
     # Stored read-only, nested values included. validate_default: a default isn't validated
     # otherwise, so an empty one would stay a plain, writable dict.
     arguments: Mapping[str, JsonValue] = Field(default_factory=dict, validate_default=True)
+    # Opaque; written and read only inside llm/. Gemini rejects a call sent back without it.
+    signature: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("arguments", mode="after")
     @classmethod
