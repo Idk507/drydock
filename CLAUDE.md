@@ -19,11 +19,11 @@ Read `docs/ROADMAP.md` to find the **current phase and session** before doing an
 - Package root: `src/drydock/`. Tests: `tests/` mirroring the package path.
 - Pydantic v2 models for every message crossing an agent boundary. No untyped dicts between agents.
 - Async by default (`asyncio`). Fan-out uses `asyncio.TaskGroup`.
-- Lint/format: `ruff`. Types: `mypy --strict` on `src/drydock/core` and `src/drydock/sandbox`.
+- Lint/format: `ruff`. Types: `mypy --strict` on `src/drydock`.
 - Logging: `structlog`, JSON. Every agent turn is appended to `runs/<run_id>/trace.jsonl`.
 - LLM access only through `drydock.llm.client.LLMClient`. Never import a vendor SDK elsewhere.
 - Shell/file execution against a target repo happens **only inside a sandbox** (`drydock.sandbox`). Never `subprocess`
-  into the target repo on the host. The exception is `LocalUnsafe` provider, test-only and gated by `--i-know-this-is-unsafe`.
+  into the target repo on the host. The exception is the `LocalUnsafe` provider: test-only, and no command uses it.
 - Secrets come from `.env` via `pydantic-settings`; never log them. A `PreToolUse` hook redacts tokens in traces.
 
 ## Architecture invariants
@@ -48,5 +48,4 @@ uv run drydock --help
 ## When unsure
 
 Ask one short question instead of guessing on: public API shapes, anything that touches a real GitHub repo, or sandbox
-policy relaxations. For MXC, OpenShell, Tavily and Nebius APIs, **check the current upstream docs/samples** (github.com/microsoft/mxc,
-docs.nvidia.com/openshell) instead of relying on memory: both are new and still changing.
+policy relaxations. For OpenShell, Tavily and Nebius APIs, **check the current upstream docs/samples** (docs.nvidia.com/openshell) instead of relying on memory: both are new and still changing.

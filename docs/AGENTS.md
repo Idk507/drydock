@@ -15,7 +15,7 @@ All outputs are Pydantic models. Agents marked **read-only** get no write/shell-
 | 7 | **Verifier** (reducer) | code, not LLM | runs the test suite in the sandbox | changes → `Attempt`; the smallest accepted one wins |
 | 8 | **Reviewer ×4** | standard | fs.read, fs.list, search.grep (read-only) | diff + angle → `Findings[{path, line, severity, claim, evidence}]` |
 | 9 | **Review Checker** (adversarial) | strong | read tools; shell.run, tests.run with `--depth deep` | Finding → `Check{verdict, basis, severity, reason}` |
-| 10 | **PR Author** (planned) | fast | not built: code in `pipelines/publish.py` opens the draft PR | Attempt → draft PR |
+| 10 | **PR Author** | fast | none | issue + verified diff + test result → `PRDescription{title, body}`; code in `pipelines/publish.py` defuses it and opens the draft PR, with its template if the agent fails |
 | 11 | **Steward** | code, then fixers | none of its own: reuses the `fix-ci` pipeline | failed CI check → commit + comment with undo instructions |
 | 12 | **Approvals** | code, optional strong model | none | PR + policy → whether a human is needed (observe only) |
 | 13 | **Docs Researcher** | fast | web.search, web.extract (Tavily), deps.version (read-only, no shell/write) | question + repo deps → `DocsBrief{answer, citations[{url, snippet}], versions_checked, confidence}` |
@@ -52,6 +52,7 @@ The defaults are set in code, on each `AgentSpec`:
 | fixer (3 in parallel) | 30 | 0.60 |
 | reviewer (4 in parallel) | 10 | 0.10 |
 | review checker | 10 | 0.15 |
+| pr-author | 3 | 0.05 |
 | docs_researcher | 6 | 0.05 |
 
 A run makes at most 8 web searches. The whole run is capped by `DRYDOCK_RUN_MAX_USD` (3.00),
