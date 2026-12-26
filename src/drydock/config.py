@@ -62,7 +62,9 @@ def resolve_env_file() -> Path | None:
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
-LLMProvider = Literal["anthropic", "openai", "huggingface", "nebius", "nvidia", "openai_compatible"]
+LLMProvider = Literal[
+    "anthropic", "openai", "huggingface", "nebius", "nvidia", "gemini", "openai_compatible"
+]
 LLMProtocol = Literal["anthropic", "openai"]
 SandboxBackend = Literal["docker", "openshell"]
 # Agents ask for a tier, not a model id (docs/AGENTS.md); settings map tiers to ids.
@@ -133,6 +135,14 @@ PRESETS: dict[LLMProvider, _Preset] = {
         key_env="NVIDIA_API_KEY",
         key_required=True,
     ),
+    # Google's OpenAI-compatible endpoint (ai.google.dev/gemini-api/docs/openai, 2026-12-26).
+    "gemini": _Preset(
+        protocol="openai",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        key_field="gemini_api_key",
+        key_env="GEMINI_API_KEY",
+        key_required=True,
+    ),
     # Groq, Together, Ollama, vLLM, LM Studio...: any server that speaks Chat Completions.
     # Local servers often need no key.
     "openai_compatible": _Preset(
@@ -184,6 +194,7 @@ class Settings(BaseSettings):
     hf_token: SecretStr | None = None
     nebius_api_key: SecretStr | None = None
     nvidia_api_key: SecretStr | None = None
+    gemini_api_key: SecretStr | None = None
     tavily_api_key: SecretStr | None = None
     github_token: SecretStr | None = None
     github_webhook_secret: SecretStr | None = None

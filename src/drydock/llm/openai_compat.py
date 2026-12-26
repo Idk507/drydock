@@ -50,7 +50,7 @@ def build_request(
     """Keyword arguments for `client.chat.completions.create(...)`."""
     request: dict[str, Any] = {
         "model": model,
-        "messages": [_convert_message(message) for message in messages],
+        "messages": [_convert_message(message, provider) for message in messages],
     }
     # OpenAI's newer models only take `max_completion_tokens`; many other servers only know
     # the older `max_tokens`.
@@ -74,7 +74,7 @@ def build_request(
     return request
 
 
-def _convert_message(message: Message) -> dict[str, Any]:
+def _convert_message(message: Message, provider: str) -> dict[str, Any]:
     if message.role == "tool":
         assert message.tool_result is not None  # guaranteed by Message
         content = message.tool_result.content
@@ -95,6 +95,10 @@ def _convert_message(message: Message) -> dict[str, Any]:
             }
             for call in message.tool_calls
         ]
+        if provider == "gemini":  # other servers may refuse a field they don't know
+            for sent, call in zip(converted["tool_calls"], message.tool_calls, strict=True):
+                if call.signature:
+                    sent["extra_content"] = {"google": {"thought_signature": call.signature}}
     elif message.text is None:
         converted["content"] = ""  # another provider's reply that held only its own blocks
     return converted
@@ -187,7 +191,15 @@ def _parse_tool_calls(
         if not call_id or call_id in seen:  # some local servers omit or repeat ids
             call_id = f"call_{uuid.uuid4().hex}"
         seen.add(call_id)
-        calls.append(ToolCall(id=call_id, name=names.get(name, name), arguments=arguments))
+        google = (raw.get("extra_content") or {}).get("google") or {}
+        calls.append(
+            ToolCall(
+                id=call_id,
+                name=names.get(name, name),
+                arguments=arguments,
+                signature=google.get("thought_signature"),
+            )
+        )
     return tuple(calls)
 
 

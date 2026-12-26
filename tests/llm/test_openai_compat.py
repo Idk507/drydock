@@ -238,3 +238,19 @@ def test_a_required_tool_is_forced_by_its_wire_name() -> None:
     )
 
     assert request["tool_choice"] == {"type": "function", "function": {"name": "fs__read"}}
+
+
+SIGNED = {"google": {"thought_signature": "opaque"}}
+
+
+def test_gemini_gets_its_thought_signature_back() -> None:
+    # Gemini 3 and later answer 400 to a tool result whose call lost its signature.
+    call = {"id": "c1", "function": {"name": "fs_read", "arguments": "{}"}, "extra_content": SIGNED}
+    reply = {"choices": [{"message": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]}
+    message = parse_response(reply, provider="gemini", model="m").message
+
+    sent = build_request([message], [], provider="gemini", model="m", max_tokens=9)
+    elsewhere = build_request([message], [], provider="nvidia", model="m", max_tokens=9)
+
+    assert sent["messages"][0]["tool_calls"][0]["extra_content"] == SIGNED
+    assert "extra_content" not in elsewhere["messages"][0]["tool_calls"][0]
