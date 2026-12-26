@@ -45,7 +45,7 @@ class FakeOpenShell:
         inner = args[args.index("--") + 1 :]
         if inner[0] == "timeout":
             return "run"
-        if inner[0] == "prlimit":
+        if inner[:2] == ["sh", "-c"] and inner[2] == openshell_provider._LIMIT:
             return "forks"
         if inner[0] == "du":
             return "du"
@@ -235,9 +235,11 @@ async def test_exec_is_limited_and_cleaned_up() -> None:
         "timeout",
         "--signal=KILL",
         "5",
-        "prlimit",
-        "--nproc=64:64",
-        "--",
+        "sh",
+        "-c",
+        openshell_provider._LIMIT,
+        "sh",
+        "64",
         "pytest",
         "; rm -rf /",
     ]

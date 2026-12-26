@@ -10,7 +10,8 @@ result back from the running sandbox:
 
 - memory: OpenShell allows as much swap as memory, so half of `memory_mb` is requested.
 - processes: its own cap is 2048, so commands also run under `RLIMIT_NPROC`. The kernel counts
-  that per user id across the host, so other uid 1000 processes use up part of the budget.
+  that per user id across the host, so each command's limit is `max_processes` on top of what
+  uid 1000 already runs when it starts.
 - lifetime: the sandbox's main process is a `sleep`; `--no-keep` deletes the sandbox when it ends.
 
 The disk size of the workspace and `/tmp` can't be capped. It is only checked after each command,
@@ -49,6 +50,29 @@ _CHUNK = 3_000_000  # `exec` refuses more than 4 MiB of stdin
 _TMP_MB = 256  # what the Docker provider gives /tmp
 _DELETE_AGAIN_S = (1.0, 4.0)  # after a failed create, in case the gateway finishes it late
 _EXEC = ["openshell", "sandbox", "exec"]
+
+# Runs "$@" able to start "$1" processes. RLIMIT_NPROC counts every process and thread of uid
+# 1000 on the host, the other sandboxes' too, so a search first finds how many already run: the
+# lowest limit under which a fork still works.
+_LIMIT = """
+most=$1
+shift
+top=$(prlimit --nproc --noheadings --output=HARD)
+[ "$top" = unlimited ] && top=4194304
+low=0
+high=$top
+while [ $((high - low)) -gt 1 ]; do
+  middle=$(((low + high) / 2))
+  if prlimit --nproc="$middle:$middle" -- sh -c 'true & wait $!' 2>/dev/null; then
+    high=$middle
+  else
+    low=$middle
+  fi
+done
+limit=$((high + most - 1))
+[ "$limit" -gt "$top" ] && limit=$top
+exec prlimit --nproc="$limit:$limit" -- "$@"
+"""
 
 # Prints the cgroup limits and the pid of the main `sleep`. It runs before any untrusted code.
 _PROBE = """
@@ -302,12 +326,11 @@ class OpenShellSandbox(DockerSandbox):
         if (await self._in_turn(forks, None, _CONTROL_TIMEOUT_S, 4_096)).exit_code != 0:
             raise SandboxError(
                 f"max_processes={self.policy.max_processes} leaves no room to start a process: "
-                "the host already runs that many as uid 1000"
+                "uid 1000 can't start any more on this host"
             )
 
     def _process_limit(self) -> list[str]:
-        limit = self.policy.max_processes
-        return ["prlimit", f"--nproc={limit}:{limit}", "--"]
+        return ["sh", "-c", _LIMIT, "sh", str(self.policy.max_processes)]
 
     def _command(
         self,

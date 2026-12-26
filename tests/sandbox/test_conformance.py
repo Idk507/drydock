@@ -284,11 +284,46 @@ async def test_openshell_limits_memory_and_time_and_kills_leftovers(
     memory, swap = (await openshell.exec(["sh", "-c", read])).stdout.split()
     assert int(memory) + int(swap) <= 256 * 1024 * 1024
     limits = await openshell.exec(["sh", "-c", "grep 'Max processes' /proc/self/limits"])
-    assert limits.stdout.split()[2:4] == ["256", "256"]
+    soft, hard = map(int, limits.stdout.split()[2:4])
+    assert soft == hard and soft >= 256  # the 256 it may start, over what already runs
 
     await openshell.exec(["sh", "-c", "setsid sleep 299 >/dev/null 2>&1 &"])
     look = "cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' ' '"
     assert "sleep 299" not in (await openshell.exec(["sh", "-c", look])).stdout
+
+
+# Forks until refused (200 at most, so it stays harmless where the limit is broken).
+_FORK_UNTIL_REFUSED = """
+import os, time
+made = 0
+while made < 200:
+    try:
+        pid = os.fork()
+    except OSError:
+        break
+    if pid == 0:
+        time.sleep(30)
+        os._exit(0)
+    made += 1
+print(made)
+"""
+
+
+async def test_openshell_gives_each_sandbox_its_own_process_allowance(tmp_path: Path) -> None:
+    # Every sandbox runs as uid 1000, and each supervisor holds dozens of its threads: a limit
+    # counted from zero leaves the second or third sandbox unable to start anything.
+    repo = _project(tmp_path)
+    boxes: list[ExecSandbox] = []
+    try:
+        for _ in range(3):
+            boxes.append(await _create("openshell", repo, SandboxPolicy(max_processes=64)))
+        for box in boxes:
+            assert (await box.exec(["python", "app.py"])).stdout.strip() == "hi"
+        started = int((await boxes[-1].exec(["python", "-c", _FORK_UNTIL_REFUSED])).stdout)
+        assert 20 <= started < 150  # it has room, and is still stopped
+    finally:
+        for box in boxes:
+            await box.close()
 
 
 async def test_openshell_stops_a_command_that_runs_too_long(tmp_path: Path) -> None:
