@@ -5,6 +5,7 @@ model ids, all of which `Settings.llm_endpoint()` supplies. These servers don't 
 same extras, so this client sends the smallest common request and reads the reply forgivingly.
 """
 
+import asyncio
 import json
 import uuid
 from collections.abc import Mapping, Sequence
@@ -223,6 +224,9 @@ def map_error(error: openai.OpenAIError, *, provider: str) -> LLMError:
     return LLMError(f"{provider} client error: {error}", provider=provider)
 
 
+GEMINI_CONCURRENCY = 2  # requests in flight at once; a free key allows a few per minute
+
+
 # --- The client ---
 
 
@@ -248,6 +252,9 @@ class OpenAICompatClient:
                 max_retries=10 if endpoint.provider == "gemini" else DEFAULT_MAX_RETRIES,
             )
         self._sdk = sdk
+        # Parallel agents (four explorers at triage) burst past a free Gemini key's per-minute
+        # limit and every retry lands together, so a few at a time go out instead.
+        self._gate = asyncio.Semaphore(GEMINI_CONCURRENCY) if self._provider == "gemini" else None
 
     async def complete(
         self,
@@ -269,7 +276,11 @@ class OpenAICompatClient:
         )
         try:
             # Not streamed: support for streamed tool calls and usage varies between servers.
-            completion = await self._sdk.chat.completions.create(**request)
+            if self._gate is None:
+                completion = await self._sdk.chat.completions.create(**request)
+            else:
+                async with self._gate:
+                    completion = await self._sdk.chat.completions.create(**request)
         except openai.OpenAIError as error:
             wrapped = map_error(error, provider=self._provider)
             # A server that echoes the key back must not leak it, here or via the chained error.

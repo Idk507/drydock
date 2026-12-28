@@ -1,5 +1,6 @@
 """Tests for drydock.llm.openai_compat. No network: a fake HTTP transport stands in."""
 
+import asyncio
 import json
 from typing import Any
 
@@ -261,3 +262,33 @@ def test_gemini_waits_out_its_per_minute_limit(provider: str, retries: int) -> N
     client = OpenAICompatClient(ENDPOINT.model_copy(update={"provider": provider}))
 
     assert client._sdk.max_retries == retries
+
+
+async def test_gemini_runs_at_most_two_requests_at_once() -> None:
+    # Parallel agents on a free key hit its per-minute limit; a small gate keeps them under it.
+    running = peak = 0
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.05)
+        running -= 1
+        return httpx2.Response(200, json=reply(content="ok"))
+
+    sdk = openai.AsyncOpenAI(
+        api_key=KEY,
+        base_url=ENDPOINT.base_url,
+        max_retries=0,
+        http_client=openai.DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
+    )
+    client = OpenAICompatClient(ENDPOINT.model_copy(update={"provider": "gemini"}), sdk=sdk)
+
+    await asyncio.gather(
+        *(
+            client.complete([Message(role="user", text="Hi")], model_tier="fast", max_tokens=8)
+            for _ in range(6)
+        )
+    )
+
+    assert peak == 2
