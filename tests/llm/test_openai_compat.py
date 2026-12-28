@@ -12,7 +12,12 @@ from pydantic import SecretStr
 from drydock.config import LLMEndpoint
 from drydock.core.messages import Message, ToolCall, ToolResult
 from drydock.llm.client import LLMClient, LLMError, LLMResponse, ToolDefinition
-from drydock.llm.openai_compat import OpenAICompatClient, build_request, parse_response
+from drydock.llm.openai_compat import (
+    OpenAICompatClient,
+    build_request,
+    map_error,
+    parse_response,
+)
 
 KEY = "test-not-a-real-key"
 ENDPOINT = LLMEndpoint(
@@ -292,3 +297,39 @@ async def test_gemini_runs_at_most_two_requests_at_once() -> None:
     )
 
     assert peak == 2
+
+
+def test_a_daily_quota_error_says_so_and_is_not_retried() -> None:
+    # Gemini's free tier allows 20 requests a day per model; waiting a minute won't help.
+    body = [
+        {
+            "error": {
+                "code": 429,
+                "message": "Quota exceeded: Generate content requests per day limit exceeded."
+                " Please retry in 13h40m.",
+                "details": [
+                    {
+                        "violations": [
+                            {"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}
+                        ]
+                    }
+                ],
+            }
+        }
+    ]
+    response = httpx2.Response(429, json=body, request=httpx2.Request("POST", "http://x"))
+    error = openai.RateLimitError("Error code: 429", response=response, body=body)
+
+    wrapped = map_error(error, provider="gemini")
+
+    assert wrapped.retryable is False
+    assert "per day" in str(wrapped)
+    assert "13h40m" in str(wrapped)
+
+
+def test_a_per_minute_limit_is_still_retryable() -> None:
+    body = {"error": {"message": "Too many requests per minute."}}
+    response = httpx2.Response(429, json=body, request=httpx2.Request("POST", "http://x"))
+    error = openai.RateLimitError("Error code: 429", response=response, body=body)
+
+    assert map_error(error, provider="gemini").retryable is True

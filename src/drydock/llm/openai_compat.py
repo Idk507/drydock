@@ -207,15 +207,28 @@ def _parse_tool_calls(
 # --- Errors ---
 
 
+def _detail(error: openai.APIStatusError) -> tuple[str, bool]:
+    """The server's own message (Gemini sends its error inside a list), and whether it is a
+    per-day quota."""
+    body = error.body[0] if isinstance(error.body, list) and error.body else error.body
+    inner = body.get("error") if isinstance(body, dict) else None
+    text = inner.get("message") if isinstance(inner, dict) else None
+    if not isinstance(text, str) or not text:
+        return error.message, False
+    return text[:400], "PerDay" in json.dumps(inner) or "per day" in text.lower()
+
+
 def map_error(error: openai.OpenAIError, *, provider: str) -> LLMError:
     """Wrap an SDK error. The SDK has already retried; `retryable` says if later may work."""
     if isinstance(error, openai.APIStatusError):
         status = error.status_code
+        message, per_day = _detail(error)
         return LLMError(
-            f"{provider} API error {status}: {error.message}",
+            f"{provider} API error {status}: {message}",
             provider=provider,
             status_code=status,
-            retryable=status in (408, 409, 429) or status >= 500,
+            # A per-day quota stays used up for hours, so waiting and retrying is wasted effort.
+            retryable=(status in (408, 409, 429) or status >= 500) and not per_day,
         )
     if isinstance(error, openai.APIConnectionError):  # includes timeouts
         return LLMError(
