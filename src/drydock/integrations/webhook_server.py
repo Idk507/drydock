@@ -18,9 +18,11 @@ from fastapi.responses import JSONResponse
 
 from drydock.agents.steward import (
     CiFailed,
+    IssueRequested,
     Job,
     StopRequested,
     TaskRequested,
+    Triggers,
     actions,
     may_command,
 )
@@ -50,8 +52,10 @@ def create_app(
     permission: Callable[[str], Awaitable[str]],
     run_job: Callable[[Job], Awaitable[None]],
     secrets: tuple[str, ...] = (),
+    triggers: Triggers | None = None,
 ) -> FastAPI:
-    """`secrets` are kept out of the log, along with the webhook secret."""
+    """`secrets` are kept out of the log, along with the webhook secret. With `triggers`, writers
+    can also start a fix from an issue."""
     if not secret:
         raise ValueError("a webhook secret is required")
     jobs: set[asyncio.Task[None]] = set()
@@ -60,6 +64,8 @@ def create_app(
     turn = asyncio.Lock()
 
     def queued_as(event: Job) -> tuple[int, str, str]:
+        if isinstance(event, IssueRequested):
+            return event.number, "", "issue"
         what = event.task if isinstance(event, TaskRequested) else "ci"
         return event.number, event.head_sha, what
 
@@ -78,7 +84,7 @@ def create_app(
                     detail=redact(str(error), [secret, *secrets])[:500],
                 )
             finally:
-                if isinstance(event, CiFailed):
+                if isinstance(event, (CiFailed, IssueRequested)):
                     waiting.discard(queued_as(event))
 
     @asynccontextmanager
@@ -113,17 +119,23 @@ def create_app(
         if state.seen(delivery):
             return JSONResponse({"result": ["duplicate"]})
 
+        async def may(user: str) -> bool:
+            try:
+                return may_command(await permission(user))
+            except GitHubError:
+                raise HTTPException(502, "can't check that user's access") from None
+
         results: list[str] = []
-        for action in actions(request.headers.get("x-github-event", ""), payload, repo):
-            if isinstance(action, StopRequested):
-                try:
-                    allowed = may_command(await permission(action.user))
-                except GitHubError:
-                    raise HTTPException(502, "can't check that user's access") from None
+        event = request.headers.get("x-github-event", "")
+        for action in actions(event, payload, repo, triggers):
+            if isinstance(action, IssueRequested) and not await may(action.user):
+                results.append("ignored: no write access")
+            elif isinstance(action, StopRequested):
+                allowed = await may(action.user)
                 if allowed:
                     state.stop(pull_key(repo, action.number))
                 results.append("stopped" if allowed else "ignored: no write access")
-            elif isinstance(action, (CiFailed, TaskRequested)):
+            elif isinstance(action, (CiFailed, TaskRequested, IssueRequested)):
                 commit = queued_as(action)
                 if commit in waiting:
                     results.append("already queued")

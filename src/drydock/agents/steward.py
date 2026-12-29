@@ -19,6 +19,7 @@ MAX_LISTED = 20
 _WRITERS = frozenset({"admin", "write"})
 # A whole line, so a quoted, indented or mid-sentence mention is not a command.
 _STOP = re.compile(r"@drydock[ \t]+stop[ \t]*[.!]?[ \t]*", re.IGNORECASE)
+_FIX = re.compile(r"@drydock[ \t]+fix[ \t]*[.!]?[ \t]*", re.IGNORECASE)
 # A fence and what follows it. A backtick after backticks makes it inline code instead.
 _FENCE = re.compile(r"[ ]{0,3}(`{3,}(?=[^`]*$)|~{3,})(.*)")
 
@@ -46,17 +47,43 @@ class TaskRequested(FrozenModel):
     task: Literal["reviews", "conflicts"]
 
 
+class Triggers(FrozenModel):
+    """What on an issue starts a fix, besides an `@drydock fix` comment."""
+
+    label: str = "drydock"
+    assignee: str = ""  # the bot account's login; empty turns assignment off
+
+
+class IssueRequested(FrozenModel):
+    """Start a fix for an issue. The title and body are untrusted."""
+
+    kind: Literal["issue"] = "issue"
+    number: int
+    user: str
+    title: str
+    body: str = ""
+    trigger: Literal["label", "assignment", "comment"]
+
+
 class Ignored(FrozenModel):
     kind: Literal["ignored"] = "ignored"
     reason: str
 
 
-Job = CiFailed | TaskRequested
+Job = CiFailed | TaskRequested | IssueRequested
 Action = Job | StopRequested | Ignored
 
 
 def is_stop_command(body: str) -> bool:
     """True if a line of the visible text, outside code blocks, is `@drydock stop`."""
+    return _has_line(body, _STOP)
+
+
+def is_fix_command(body: str) -> bool:
+    return _has_line(body, _FIX)
+
+
+def _has_line(body: str, command: re.Pattern[str]) -> bool:
     opened = ""  # the fence of the code block we are inside
     for line in without_hidden_comments(body).splitlines():
         fence = _FENCE.match(line)
@@ -66,7 +93,7 @@ def is_stop_command(body: str) -> bool:
                 opened = ""
         elif fence:
             opened = fence[1]
-        elif _STOP.fullmatch(line.rstrip()):
+        elif command.fullmatch(line.rstrip()):
             return True
     return False
 
@@ -75,15 +102,22 @@ def may_command(permission: str) -> bool:
     return permission in _WRITERS
 
 
-def actions(event: str, payload: Mapping[str, Any], repo: str) -> tuple[Action, ...]:
-    """What a verified webhook delivery asks for. Anything unexpected is ignored."""
+def actions(
+    event: str, payload: Mapping[str, Any], repo: str, triggers: Triggers | None = None
+) -> tuple[Action, ...]:
+    """What a verified webhook delivery asks for. Anything unexpected is ignored.
+    Without `triggers`, issues are left alone."""
     try:
         if str(payload["repository"]["full_name"]).casefold() != repo.casefold():
             return (Ignored(reason="another repository"),)
         if event == "check_run":
             return _check_run(payload)
         if event == "issue_comment":
+            if triggers is not None and "pull_request" not in payload["issue"]:
+                return (_issue_comment(payload),)
             return (_comment(payload),)
+        if event == "issues" and triggers is not None:
+            return (_issue_event(payload, triggers),)
         if event == "pull_request_review" and payload["action"] == "submitted":
             return (_task(payload, "reviews", payload["review"]),)
         if event == "pull_request_review_comment" and payload["action"] == "created":
@@ -144,6 +178,52 @@ def _comment(payload: Mapping[str, Any]) -> Action:
     if not is_stop_command(body):
         return Ignored(reason="no command")
     return StopRequested(number=payload["issue"]["number"], user=comment["user"]["login"])
+
+
+def _issue_comment(payload: Mapping[str, Any]) -> Action:
+    if payload["action"] != "created":
+        return Ignored(reason="not a new comment")
+    comment = payload["comment"]
+    body = comment.get("body") or ""
+    if comment["user"]["type"] == "Bot" or body.startswith(MARKER):
+        return Ignored(reason="from a bot or from Drydock")
+    number, user = payload["issue"]["number"], comment["user"]["login"]
+    if is_stop_command(body):
+        return StopRequested(number=number, user=user)
+    if not is_fix_command(body):
+        return Ignored(reason="no command")
+    return _requested(payload["issue"], user, "comment")
+
+
+def _issue_event(payload: Mapping[str, Any], triggers: Triggers) -> Action:
+    if payload["sender"]["type"] == "Bot":
+        return Ignored(reason="from a bot")
+    user = payload["sender"]["login"]
+    action = payload["action"]
+    if action == "labeled" and _same(payload["label"]["name"], triggers.label):
+        return _requested(payload["issue"], user, "label")
+    wanted = triggers.assignee
+    if action == "assigned" and wanted and _same(payload["assignee"]["login"], wanted):
+        return _requested(payload["issue"], user, "assignment")
+    return Ignored(reason="nothing to do")
+
+
+def _same(name: object, wanted: str) -> bool:
+    return str(name).casefold() == wanted.casefold()
+
+
+def _requested(
+    issue: Mapping[str, Any], user: str, trigger: Literal["label", "assignment", "comment"]
+) -> Action:
+    if issue.get("state", "open") != "open":
+        return Ignored(reason="the issue is closed")
+    return IssueRequested(
+        number=issue["number"],
+        user=user,
+        title=issue.get("title") or "",
+        body=issue.get("body") or "",
+        trigger=trigger,
+    )
 
 
 def pushed_comment(
