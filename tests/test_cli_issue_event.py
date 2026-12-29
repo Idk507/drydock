@@ -15,14 +15,16 @@ from drydock.pipelines.issue_fix import IssueResult
 from .test_cli_steward import settings_env
 
 
-def invoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, user: str) -> tuple[Result, AsyncMock]:
+def invoke(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, user: str, reason: str = ""
+) -> tuple[Result, AsyncMock]:
     settings_env(tmp_path, monkeypatch)
     monkeypatch.setenv("GITHUB_TOKEN", "not-a-real-token")  # secret-scan: allow
     hub = AsyncMock()
     hub.__aenter__.return_value = hub
     hub.permission.side_effect = lambda name: "write" if name == "amy" else "read"
     monkeypatch.setattr(cli_steward, "GitHub", lambda *args: hub)
-    fix = AsyncMock(return_value=(IssueResult(outcome="DRY_RUN"), "$0"))
+    fix = AsyncMock(return_value=(IssueResult(outcome="DRY_RUN", reason=reason), "$0"))
     monkeypatch.setattr(cli_steward._Run, "fix_issue", fix)
     person = {"login": user, "type": "User"}
     event = tmp_path / "event.json"
@@ -53,3 +55,11 @@ def test_others_do_not(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert result.exit_code == 0 and "no write access" in result.output, result.output
     assert fix.await_count == 0
+
+
+def test_test_output_cannot_give_actions_workflow_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, _ = invoke(tmp_path, monkeypatch, "amy", "failed\n::add-mask::x\r::error::y")
+
+    assert "failed" in result.output and "::" not in result.output, result.output

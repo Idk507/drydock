@@ -6,7 +6,7 @@ name: Drydock issue fix
 
 on:
   issues:
-    types: [labeled, assigned]
+    types: [labeled]
   issue_comment:
     types: [created]
 
@@ -15,17 +15,21 @@ permissions:
   issues: write
   pull-requests: write
 
-concurrency:
-  group: drydock-issue-${{ github.event.issue.number }}
-  cancel-in-progress: false
-
 jobs:
   fix:
-    # Saves a runner only. Drydock itself checks that the sender has write access.
+    # Drydock itself checks that the sender has write access. This keeps strangers' comments out
+    # of the concurrency group. A private organisation member can show as CONTRIBUTOR: they
+    # label the issue instead.
     if: >-
       !github.event.issue.pull_request && github.event.sender.type != 'Bot' &&
       (github.event.label.name == 'drydock' ||
-      contains(github.event.comment.body, '@drydock'))
+      (contains(github.event.comment.body, '@drydock') &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'),
+      github.event.comment.author_association)))
+    # On the job, not the workflow: a skipped job must not replace a run that is waiting.
+    concurrency:
+      group: drydock-issue-${{ github.event.issue.number }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -39,7 +43,7 @@ jobs:
       - run: uv sync --frozen
       - run: docker build -t drydock-sandbox -f docker/sandbox.Dockerfile docker
       # Keeps stops and attempt counts between jobs. A cache can be evicted.
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
           path: runs/steward
           key: drydock-issue-${{ github.event.issue.number }}-${{ github.run_id }}
@@ -49,3 +53,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DRYDOCK_LLM_PROVIDER: nvidia
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+      # A failed or cancelled run must still count as an attempt.
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: runs/steward
+          key: drydock-issue-${{ github.event.issue.number }}-${{ github.run_id }}-${{ github.run_attempt }}

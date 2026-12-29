@@ -11,7 +11,12 @@ from drydock.agents.steward import MARKER, IssueRequested
 from drydock.core.blackboard import Blackboard, Stage
 from drydock.core.subagent import MeteredSpawner
 from drydock.core.trace import Tracer
-from drydock.integrations.github_api import Comment, Issue, PullRequest
+from drydock.integrations.github_api import (
+    MAX_LISTED_ITEMS,
+    Comment,
+    Issue,
+    PullRequest,
+)
 from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines import issue_fix
 from drydock.pipelines.fix_issue import FixReport
@@ -138,6 +143,7 @@ async def test_attempts_are_limited(world: World) -> None:
 
     assert result.outcome == "SKIPPED" and "used up" in result.reason
     assert len(world.issues) == 3 and "used up" in world.posted()[-1]
+    assert "pull request" not in world.posted()[-1].split("_To stop")[0]
 
 
 async def test_a_failure_is_reported_without_raw_output(world: World) -> None:
@@ -147,6 +153,34 @@ async def test_a_failure_is_reported_without_raw_output(world: World) -> None:
 
     assert result.outcome == "NOT_FIXED"
     assert "no patch passed" in world.posted()[-1] and "hostile" not in world.posted()[-1]
+
+
+async def test_a_key_cut_by_the_length_limit_is_not_posted(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = "ghp_" + "a" * 36  # secret-scan: allow
+    reason = "x" * (issue_fix.MAX_REASON - 10) + " " + key
+
+    async def leaky(*args: object) -> FixReport:
+        board = args[3]
+        assert isinstance(board, Blackboard)
+        board.advance("TRIAGED")
+        return FixReport(stage="TRIAGED", reason=reason)
+
+    monkeypatch.setattr(issue_fix, "fix_issue", leaky)
+
+    await world.run(replies=[])
+
+    assert "ghp_" not in world.posted()[-1]
+
+
+async def test_a_comment_list_too_long_to_read_stops_the_run(world: World) -> None:
+    world.hub.comments.return_value = [Comment(body="+1")] * MAX_LISTED_ITEMS
+
+    result = await world.run(replies=[])
+
+    assert result.outcome == "SKIPPED" and "too many comments" in result.reason
+    assert not world.checkouts and not world.state.stopped("o/r#7")
 
 
 async def test_a_blocking_review_opens_nothing(world: World) -> None:

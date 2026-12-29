@@ -393,7 +393,10 @@ def issue_event(
             return "Stopped."
         result, cost = await run.fix_issue(action)
         typer.echo(f"cost {cost}", err=True)
-        return f"{result.outcome}: {result.url or redact(result.reason, run.secrets)}"
+        # One line: Actions obeys a printed line that starts with `::`, and the rest of a
+        # reason can be test output.
+        reason = redact(result.reason, run.secrets).splitlines()
+        return f"{result.outcome}: {result.url or next(iter(reason), '')}"
 
     try:
         typer.echo(_printable(asyncio.run(handle())))

@@ -16,7 +16,13 @@ from drydock.core.blackboard import Blackboard
 from drydock.core.messages import FrozenModel
 from drydock.core.subagent import Spawner
 from drydock.core.trace import new_run_id, redact
-from drydock.integrations.github_api import Comment, GitHub, GitHubError, Issue
+from drydock.integrations.github_api import (
+    MAX_LISTED_ITEMS,
+    Comment,
+    GitHub,
+    GitHubError,
+    Issue,
+)
 from drydock.integrations.safe_text import safe_markdown
 from drydock.pipelines.fix_issue import FixReport, fix_issue
 from drydock.pipelines.publish import describe_fix, issue_text, open_fix_pr
@@ -65,6 +71,11 @@ async def fix_from_issue(
     if await _stopped(github, comments):
         state.stop(key)
         return IssueResult(outcome="SKIPPED", reason=STOPPED)
+    # The oldest come first, so a recent stop could be among those not read.
+    if len(comments) >= MAX_LISTED_ITEMS:
+        return IssueResult(
+            outcome="SKIPPED", reason="too many comments to be sure nobody said stop"
+        )
     # The title and body as they were when the writer asked: an edit made since is not read.
     issue = Issue(number=number, title=request.title, body=request.body)
     text = issue_text(issue, [c for c in comments if not c.body.startswith(MARKER)])
@@ -72,7 +83,7 @@ async def fix_from_issue(
     if refused:
         # A label and an assignment often arrive together: only a typed command gets a reply.
         if request.trigger == "comment":
-            await say(f"**Drydock did not start:** {refused.replace('commit', 'issue text')}.")
+            await say(f"**Drydock did not start:** {_about_issue(refused)}.")
         return IssueResult(outcome="SKIPPED", reason=refused)
 
     run_id = new_run_id()
@@ -141,10 +152,15 @@ async def _stopped(github: GitHub, comments: tuple[Comment, ...]) -> bool:
 
 
 def _not_fixed(report: FixReport, secrets: tuple[str, ...]) -> str:
-    # The first line only: the rest of a reason can be raw test output.
-    first = next(iter(report.reason.splitlines()), "")[:MAX_REASON]
+    # The first line only: the rest of a reason can be raw test output. Redacted before it is
+    # cut, or part of a key would no longer look like one.
+    first = next(iter(redact(report.reason, secrets).splitlines()), "")[:MAX_REASON]
     advice = "Add what is missing in a comment, then comment `@drydock fix`."
     return f"**No fix** ({report.stage}): {safe_markdown(first, secrets)}\n\n{advice}"
+
+
+def _about_issue(refused: str) -> str:
+    return refused.replace("commit", "issue text").replace("pull request", "issue")
 
 
 def _save(folder: Path, report: FixReport, run_id: str) -> Path | None:
