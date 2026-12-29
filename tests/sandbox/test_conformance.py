@@ -156,9 +156,11 @@ async def test_a_host_file_outside_the_repo_cannot_be_read(provider: str, tmp_pa
 _HANG_WITH_CHILDREN = """
 import subprocess, sys, time
 beat = '''
-import sys, time
+import os, sys, time
+# Swapped in whole: a child killed mid-write must not leave an empty file.
 for _ in range(1200):
-    open(sys.argv[1], "w").write(str(time.time_ns()))
+    open(sys.argv[1] + ".new", "w").write(str(time.time_ns()))
+    os.replace(sys.argv[1] + ".new", sys.argv[1])
     time.sleep(0.05)
 '''
 quiet = subprocess.DEVNULL
