@@ -64,6 +64,9 @@ class _Stop(Exception):
 # A run stopped in one of these has a proven reproduction saved, so only fixing is left.
 RESUMABLE: tuple[Stage, ...] = ("REPRODUCED", "FIXING")
 
+# Tries the reproducer gets to write a test that passes the gate.
+REPRO_ATTEMPTS = 3
+
 # The agents' prompts and field names speak of bugs; this tells them how to read a feature.
 FEATURE_NOTE = (
     "This is a feature request, not a bug. Look for where the new behaviour belongs: read "
@@ -200,7 +203,8 @@ async def fix_issue(
         research = [research_tool(web, spawner, add, repo=base)] if web else []
         task = f"{context}\n\nLocalization:\n{localization.model_dump_json()}"
         feedback = ""
-        for last_try in (False, True):
+        learned_so_far: list[str] = []  # why each earlier test was rejected
+        for number in range(1, REPRO_ATTEMPTS + 1):
             tried = take(
                 await spawner.spawn(
                     spec.model_copy(update={"skills": skills}),
@@ -253,15 +257,27 @@ async def fix_issue(
                     what = "request" if feature else "bug"
                     why = f"{tried.test_path} fails, but not for this {what}: {judgement.reason}"
                     advice = (
-                        "Check each expected value by hand against what the report says, and "
-                        "test only that."
+                        "If any part of it checks behaviour the report did not ask for, remove "
+                        "that part. Check each expected value by hand against what the report "
+                        "says, and test only that."
                     )
-            if last_try:
+            if number == REPRO_ATTEMPTS:
                 raise _Stop(why)
             feedback = (
                 "\n\nYour last test was rejected. Write it again with tests.write. "
                 f"{advice}\n{fenced('output', why)}"
             )
+            if learned_so_far:
+                earlier = "\n\n".join(learned_so_far)
+                feedback += f"\nEarlier tests were rejected too:\n{fenced('notes', earlier)}"
+            learned_so_far.append(why)
+            if previous := written.get(tried.test_path):
+                previous = spawner.tracer.redact(previous)
+                explained = spawner.tracer.redact(tried.explanation)
+                feedback += (
+                    f"\nThe test you submitted:\n{fenced('test', previous)}\n"
+                    f"Your explanation of it:\n{fenced('explanation', explained)}"
+                )
         repro = tried
         await base.write_text(repro.test_path, content)
         board.put("repro", repro)
@@ -277,7 +293,9 @@ async def fix_issue(
                 board,
                 f"{context}{learned}",
                 localization,
-                repro.test_path,
+                repro,
+                content,
+                proof,
                 hints=hints,
                 max_parallel=max_parallel,
                 spent=add,
@@ -354,7 +372,9 @@ async def _fix_stage(
     board: Blackboard,
     context: str,
     localization: Localization,
-    test_path: str,
+    repro: Repro,
+    content: str,
+    proof: ExecResult,
     *,
     hints: tuple[str, ...],
     max_parallel: int,
@@ -366,12 +386,17 @@ async def _fix_stage(
 ) -> tuple[tuple[Attempt, ...], Attempt | None]:
     if board.stage != "FIXING":
         board.advance("FIXING")
+    test_path = repro.test_path
     baseline = await measure_baseline(base, test_path, runner)
     if baseline is None:
         raise _Stop("the existing tests did not report results, so no fix can be judged")
     task = (
         f"{context}\n\nLocalization:\n{localization.model_dump_json()}\n\n"
-        f"Reproduction test: {test_path}"
+        f"Reproduction test: {test_path}\n{fenced('test', spawner.tracer.redact(content))}\n"
+        "Why its author says it fails:\n"
+        f"{fenced('explanation', spawner.tracer.redact(repro.explanation))}\n"
+        "Its output on the unfixed code:\n"
+        f"{fenced('output', spawner.tracer.redact(format_result(proof))[-4000:])}"
     )
     stopped: list[str] = []
     cut_before = len(spawner.cut_short) if isinstance(spawner, MeteredSpawner) else 0
@@ -469,7 +494,9 @@ async def _resume(
                 board,
                 f"{context}{learned}",
                 localization,
-                repro.test_path,
+                repro,
+                saved.content,
+                proof,
                 hints=hints,
                 max_parallel=max_parallel,
                 spent=add,

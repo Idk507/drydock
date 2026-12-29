@@ -119,7 +119,7 @@ async def test_a_test_that_does_not_fail_properly_is_not_accepted(
 ) -> None:
     replies = script()[:-1]
     sandbox = MemorySandbox(pytest_exit=exit_code)
-    report, board = await run(tmp_path, sandbox, [*replies, *replies[3:]])  # one retry
+    report, board = await run(tmp_path, sandbox, [*replies, *replies[3:] * 2])  # two retries
 
     assert (report.stage, board.stage) == ("NEEDS_INFO", "NEEDS_INFO")
     assert "does not fail" in report.reason
@@ -147,7 +147,7 @@ async def test_an_existing_test_cannot_be_overwritten_or_claimed(tmp_path: Path)
 
     replies = script(repro_path="tests/test_app.py")[:-1]
 
-    report, _ = await run(tmp_path, sandbox, [*replies, *replies[3:]])  # one retry
+    report, _ = await run(tmp_path, sandbox, [*replies, *replies[3:] * 2])  # two retries
 
     assert report.stage == "NEEDS_INFO" and "not written with tests.write" in report.reason
     assert sandbox.files["tests/test_app.py"] == ""
@@ -197,7 +197,7 @@ async def test_a_claimed_but_unwritten_test_is_refused(tmp_path: Path) -> None:
     replies = script()[:-1]
     del replies[3]  # never calls tests.write
 
-    report, _ = await run(tmp_path, MemorySandbox(), [*replies, replies[3]])  # one retry
+    report, _ = await run(tmp_path, MemorySandbox(), [*replies, *replies[3:] * 2])  # two retries
 
     assert report.stage == "NEEDS_INFO" and "not written with tests.write" in report.reason
 
@@ -284,7 +284,7 @@ async def test_only_a_test_written_with_the_tool_can_be_claimed(
     replies[4] = submit(test_path=claimed, explanation="trust me")
     sandbox = MemorySandbox()
 
-    report, _ = await run(tmp_path, sandbox, [*replies[:-1], replies[4]])  # one retry
+    report, _ = await run(tmp_path, sandbox, [*replies[:-1], *replies[4:5] * 2])  # two retries
 
     assert report.stage == "NEEDS_INFO" and report.repro is None
     assert sandbox.ran_against == []
@@ -294,13 +294,20 @@ async def test_a_failure_for_another_reason_is_rejected(tmp_path: Path) -> None:
     replies = script()
     replies[-1] = submit(matches_issue=False, reason="it asserts False")
 
-    report, board = await run(tmp_path, MemorySandbox(), [*replies, *replies[3:]])  # one retry
+    report, board = await run(
+        tmp_path, MemorySandbox(), [*replies, *replies[3:] * 2]
+    )  # two retries
 
     assert (report.stage, board.stage) == ("NEEDS_INFO", "NEEDS_INFO")
     assert "asserts False" in report.reason and report.repro is None
 
 
 # --- Fixing and verifying ---
+
+
+def unchanged(times: int) -> list[LLMResponse]:
+    """Later rounds of a fixer that only submits again."""
+    return [submit(rationale="done")] * times
 
 
 def patched(content: str, rationale: str = "use plus") -> list[LLMResponse]:
@@ -398,7 +405,7 @@ async def test_a_verified_fix_is_a_diff_and_the_repo_is_untouched(tmp_path: Path
     ids=["wrong", "breaks-another", "too-big", "no-change"],
 )
 async def test_bad_patches_are_rejected(tmp_path: Path, content: str, why: str) -> None:
-    report, _ = await fix(tmp_path, ("minimal",), patched(content))
+    report, _ = await fix(tmp_path, ("minimal",), [*patched(content), *unchanged(3)])
 
     assert report.stage == "NO_VALID_FIX" and report.fix is None
     assert why in report.attempts[0].reason
@@ -445,13 +452,146 @@ async def test_a_fixer_that_changed_nothing_is_asked_once_more(tmp_path: Path) -
     assert report.cost_usd == 7.0
 
 
-async def test_a_fixer_is_not_asked_a_third_time(tmp_path: Path) -> None:
-    client = FakeLLMClient([*script(), submit(rationale="done"), submit(rationale="done")])
+async def test_a_fixer_that_never_changes_anything_stops_after_a_fresh_try(
+    tmp_path: Path,
+) -> None:
+    client = FakeLLMClient([*script(), *unchanged(4)])
 
     report = await fix_with_model(tmp_path, client)
 
     assert report.stage == "NO_VALID_FIX" and client.remaining == 0
     assert report.attempts[0].reason == "no source file was changed"
+
+
+def task_of(client: FakeLLMClient, request: int) -> str:
+    return client.requests[request].messages[1].text or ""
+
+
+WRONG = "def add(a, b):\n    return a * b\n"
+
+
+async def test_the_fixer_is_given_the_test_why_it_fails_and_its_output(tmp_path: Path) -> None:
+    client = FakeLLMClient([*script(), *patched(GOOD)])
+
+    await fix_with_model(tmp_path, client)
+
+    task = task_of(client, 6)
+    assert "def test_x(): ..." in task and "asserts add(1, 1) == 2" in task
+    assert "exit code 42" in task and "<output-" in task
+
+
+async def test_a_rejected_patch_is_fed_back_and_corrected(tmp_path: Path) -> None:
+    client = FakeLLMClient([*script(), *patched(WRONG), *patched(GOOD)])
+
+    report = await fix_with_model(tmp_path, client)
+
+    assert report.stage == "VERIFIED" and report.fix is not None and client.remaining == 0
+    again = task_of(client, 8)
+    assert "was rejected" in again and "still in the files" in again
+    assert "the reproduction test does not pass" in again and "+    return a * b" in again
+    assert "What running it shows" in again
+
+
+async def test_the_fixer_is_told_which_passing_test_it_broke(tmp_path: Path) -> None:
+    client = FakeLLMClient([*script(), *patched("# boom\n" + GOOD), *patched(GOOD)])
+
+    report = await fix_with_model(tmp_path, client)
+
+    assert report.stage == "VERIFIED"
+    assert "tests/test_app.py::test_zero" in task_of(client, 8)
+
+
+async def test_after_two_corrections_a_fresh_fixer_gets_notes(tmp_path: Path) -> None:
+    client = FakeLLMClient([*script(), *patched(WRONG), *unchanged(2), *patched(GOOD)])
+
+    report = await fix_with_model(tmp_path, client)
+
+    assert report.stage == "VERIFIED" and client.remaining == 0
+    fresh = task_of(client, 10)
+    assert "start over" in fresh and "the reproduction test does not pass" in fresh
+    assert "still in the files" not in fresh
+
+
+async def test_retries_stop_when_the_run_budget_is_gone(tmp_path: Path) -> None:
+    # 15 tokens a reply: six to reproduce and two for the fixer's first round.
+    spawner = MeteredSpawner(FakeLLMClient([*script(), *patched(WRONG)]), max_tokens=120)
+    board = Blackboard.open(tmp_path, "r")
+
+    report = await fix_issue(
+        "add(1, 1) returns 0",
+        Suite(),
+        spawner,
+        board,
+        strategies=("symbols",),
+        hints=("minimal",),
+    )
+
+    assert report.stage == "FIXING" and "--resume" in report.reason
+    assert "does not pass" in report.attempts[0].reason
+
+
+class Forged(Suite):
+    """A patch with "fake" in it makes every test, the control included, look passed."""
+
+    async def exec(self, argv: Sequence[str]) -> ExecResult:
+        if "DRYDOCK-RESULTS" in argv[3] and "fake" in self.files["app.py"]:
+            return results(self, ["tests/test_app.py::test_zero", f"{PATH}::test_x"])
+        return await super().exec(argv)
+
+    async def snapshot(self) -> "Forged":
+        copy = Forged()
+        copy.files = dict(self.files)
+        return copy
+
+
+async def test_how_a_forgery_was_caught_is_not_told_to_the_fixer(tmp_path: Path) -> None:
+    client = FakeLLMClient([*script(), *patched("# fake\n" + GOOD), *patched(GOOD)])
+
+    report = await fix_issue(
+        "add(1, 1) returns 0",
+        Forged(),
+        Spawner(client),
+        Blackboard.open(tmp_path, "r"),
+        strategies=("symbols",),
+        hints=("minimal",),
+    )
+
+    assert report.stage == "VERIFIED"
+    again = task_of(client, 8)
+    assert "was rejected" in again and "forged" not in again and "canary" not in again
+
+
+async def test_the_reproducer_gets_three_tries_and_keeps_what_it_learned(tmp_path: Path) -> None:
+    def attempt(body: str, why: str, ok: bool = False) -> list[LLMResponse]:
+        return [
+            FakeLLMClient.tool_call("tests.write", path=PATH, content=body),
+            submit(test_path=PATH, explanation=f"explains {body}"),
+            submit(matches_issue=ok, reason=why),
+        ]
+
+    llm = FakeLLMClient(
+        [
+            *script()[:3],
+            *attempt("# first", "it also checks the logging"),
+            *attempt("# second", "wrong sum"),
+            *attempt("# third", "fine", ok=True),
+        ]
+    )
+
+    report = await fix_issue(
+        "add(1, 1) returns 0",
+        MemorySandbox(),
+        Spawner(llm),
+        Blackboard.open(tmp_path, "r"),
+        strategies=("symbols",),
+        hints=(),
+    )
+
+    assert report.stage == "REPRODUCED" and report.test_content == "# third"
+    second, third = task_of(llm, 6), task_of(llm, 9)
+    assert "# first" in second and "it also checks the logging" in second
+    assert "behaviour the report did not ask for, remove" in second
+    assert "# second" in third and "wrong sum" in third and "it also checks the logging" in third
 
 
 async def test_a_fixer_that_failed_with_a_model_error_is_not_asked_again(tmp_path: Path) -> None:
@@ -538,7 +678,8 @@ async def fix_with(tmp_path: Path, sandbox: Suite, replies: list[LLMResponse]) -
 
 
 async def test_a_skipped_reproduction_is_not_a_pass(tmp_path: Path) -> None:
-    report = await fix_with(tmp_path, Skips(), patched("# skip\n" + GOOD))
+    replies = [*patched("# skip\n" + GOOD), *unchanged(3)]
+    report = await fix_with(tmp_path, Skips(), replies)
 
     assert report.stage == "NO_VALID_FIX"
     assert "does not pass" in report.attempts[0].reason
@@ -570,7 +711,7 @@ class FailsInSuite(Suite):
 
 
 async def test_the_reproduction_must_also_pass_with_the_others(tmp_path: Path) -> None:
-    report = await fix_with(tmp_path, FailsInSuite(), patched(GOOD))
+    report = await fix_with(tmp_path, FailsInSuite(), [*patched(GOOD), *unchanged(3)])
 
     assert report.stage == "NO_VALID_FIX"
     assert "whole suite" in report.attempts[0].reason
@@ -653,7 +794,7 @@ async def test_a_reproduction_that_still_fails_ruff_is_not_accepted(
             return copy
 
     replies = script()[:-1]
-    llm = FakeLLMClient([*replies, *replies[3:]])  # one retry
+    llm = FakeLLMClient([*replies, *replies[3:] * 2])  # two retries
     board = Blackboard.open(tmp_path, "r")
 
     report = await fix_issue(
@@ -790,7 +931,7 @@ async def test_a_feature_gets_an_acceptance_test_and_a_feature_judge(tmp_path: P
 
 async def test_an_acceptance_test_must_still_fail_on_the_base(tmp_path: Path) -> None:
     replies = script(triage=FEATURE)[:-1]
-    client = FakeLLMClient([*replies, *replies[3:]])
+    client = FakeLLMClient([*replies, *replies[3:] * 2])
 
     report = await run_feature(tmp_path, client, MemorySandbox(pytest_exit=0))
 
@@ -845,7 +986,7 @@ async def test_the_judge_can_reject_an_acceptance_test(tmp_path: Path) -> None:
     replies = script(triage=FEATURE)[:-1]
     replies.append(submit(matches_issue=False, reason="tests something else"))
 
-    report = await run_feature(tmp_path, FakeLLMClient([*replies, *replies[3:]]))
+    report = await run_feature(tmp_path, FakeLLMClient([*replies, *replies[3:] * 2]))
 
     assert report.stage == "NEEDS_INFO" and "request" in report.reason
 
