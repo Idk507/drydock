@@ -13,7 +13,7 @@ from structlog.testing import capture_logs
 from typer.testing import CliRunner
 
 from drydock import cli_steward
-from drydock.agents.steward import CiFailed
+from drydock.agents.steward import CiFailed, Job, TaskRequested
 from drydock.cli import app as cli
 from drydock.config import Settings
 from drydock.integrations.webhook_server import create_app, signature_matches
@@ -28,7 +28,7 @@ def sign(body: bytes, secret: str = SECRET) -> str:
 
 class Server:
     def __init__(self, tmp_path: Path) -> None:
-        self.jobs: list[CiFailed] = []
+        self.jobs: list[Job] = []
         self.state = StewardState(tmp_path / "state.json")
         self.app = create_app(
             secret=SECRET,
@@ -41,7 +41,7 @@ class Server:
     async def permission(self, user: str) -> str:
         return "write" if user == "amy" else "read"
 
-    async def job(self, event: CiFailed) -> None:
+    async def job(self, event: Job) -> None:
         self.jobs.append(event)
 
     async def send(
@@ -210,3 +210,53 @@ def test_serve_refuses_to_start_without_a_webhook_secret(
     result = CliRunner().invoke(cli, ["steward-serve", "--github", "o/r"])
 
     assert result.exit_code == 2 and "GITHUB_WEBHOOK_SECRET" in result.output
+
+
+@pytest.mark.parametrize(
+    ("event", "action", "extra", "task"),
+    [
+        ("pull_request_review", "submitted", "review", "reviews"),
+        ("pull_request_review_comment", "created", "comment", "reviews"),
+        ("pull_request", "synchronize", None, "conflicts"),
+    ],
+)
+async def test_reviews_and_changed_pulls_are_queued(
+    tmp_path: Path, event: str, action: str, extra: str | None, task: str
+) -> None:
+    server = Server(tmp_path)
+    payload: dict[str, Any] = {
+        "repository": {"full_name": "o/r"},
+        "action": action,
+        "pull_request": {"number": 4, "head": {"sha": "a" * 40}},
+    }
+    if extra:
+        payload[extra] = {"body": "please rename", "user": {"login": "amy", "type": "User"}}
+
+    response = await server.send(event, payload)
+
+    assert response.status_code == 202
+    assert server.jobs == [TaskRequested(number=4, head_sha="a" * 40, task=task)]
+
+
+@pytest.mark.parametrize(
+    ("event", "action", "extra"),
+    [
+        ("pull_request_review", "submitted", "review"),
+        ("pull_request_review_comment", "created", "comment"),
+    ],
+)
+async def test_a_stop_in_a_review_is_a_stop(
+    tmp_path: Path, event: str, action: str, extra: str
+) -> None:
+    server = Server(tmp_path)
+    payload: dict[str, Any] = {
+        "repository": {"full_name": "o/r"},
+        "action": action,
+        "pull_request": {"number": 4, "head": {"sha": "a" * 40}},
+        extra: {"body": "@drydock stop", "user": {"login": "amy", "type": "User"}},
+    }
+
+    response = await server.send(event, payload)
+
+    assert response.json() == {"result": ["stopped"]} and server.jobs == []
+    assert server.state.stopped("o/r#4")

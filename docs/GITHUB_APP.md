@@ -1,7 +1,14 @@
 # Running the Steward
 
-The Steward watches pull requests for failing CI, fixes the failing **pytest** tests in a sandbox and,
-only with `--push`, adds one commit to the PR's branch and comments what changed and how to undo it.
+The Steward looks after pull requests. It fixes failing **pytest** (or plain `unittest`) tests, addresses review comments and
+merges the base branch in when the two conflict. All of it happens in a sandbox and, only with `--push`,
+ends in one commit on the PR's branch and a comment saying what changed and how to undo it.
+
+- **Review comments** are read only from people with write access: line comments that are not outdated,
+  and the text of reviews that did not approve. General PR conversation comments are not read. There is
+  no failing test to prove a comment was addressed, only that passing tests still pass.
+- **Merge conflicts:** the base branch is merged in with a merge commit; nothing is rebased or forced.
+  A model resolves at most 5 text files. The tests run on the merged code before anything is pushed.
 
 > **Read this before using `--push`.** The pushed commit is written by a model that was shown CI
 > output, and your CI will run it, with whatever secrets CI gives same-repository branches. Drydock
@@ -20,7 +27,10 @@ only with `--push`, adds one commit to the PR's branch and comments what changed
 ```powershell
 uv run drydock steward --github owner/name --pr 12                 # dry run: saves a patch
 uv run drydock steward --github owner/name --pr 12 --push          # commit, push, comment
+uv run drydock steward --github owner/name --pr 12 --task reviews   # or ci, conflicts
 ```
+
+Without `--task` it does the first that applies: conflicts, then waiting review comments, then CI.
 
 ## GitHub App setup
 
@@ -39,10 +49,11 @@ uv run drydock steward --github owner/name --pr 12 --push          # commit, pus
    | Metadata | Read | who has write access |
 
    Grant nothing else. In particular not **Workflows** or **Administration**.
-4. **Subscribe to events:** Check run, Issue comment, Pull request.
+4. **Subscribe to events:** Check run, Issue comment, Pull request, Pull request review,
+   Pull request review comment.
 5. Install the app on the one repository you want stewarded.
 
-A plain repository webhook (Settings -> Webhooks, content type `application/json`, the same three
+A plain repository webhook (Settings -> Webhooks, content type `application/json`, the same
 events) with a fine-grained token limited to that repository also works, and is simpler to start with.
 
 **Tokens.** Drydock reads `GITHUB_TOKEN` and does not mint App installation tokens. An installation
@@ -69,10 +80,10 @@ Someone with write access comments, on a line of its own:
 @drydock stop
 ```
 
-The stop is saved and is permanent for that pull request. A fix already running finishes, but
-nothing is pushed. It is also read from the PR's comments at the start of a run and just before a
-push, so it counts even if the webhook was missed. To allow the PR again, delete the comment and its
-entry in `runs/steward/state.json`.
+A line comment or a review's text counts too. The stop is saved and is permanent for that pull
+request. A fix already running finishes, but nothing is pushed. It is also read from the PR's
+comments and reviews at the start of a run and just before a push, so it counts even if the webhook
+was missed. To allow the PR again, delete what said it and its entry in `runs/steward/state.json`.
 
 ## What it will not do
 
@@ -90,7 +101,12 @@ entry in `runs/steward/state.json`.
   Without `--image`, the image `sandbox-image` built for the base branch's `uv.lock` is used if
   there is one (images built with `--base` or `--tag` must be named).
 - The code comes from GitHub's archive, which leaves out `export-ignore` paths and submodules.
-- Merge conflicts and review comments are not handled.
+- A push to the base branch sends no event for the pull requests it puts into conflict: run
+  `steward` by hand then.
+- Conflicts in tests, test configuration, lock files, `.github/`, binary files, and a change against a
+  deletion or rename, are left to a person.
+- Which review comments were addressed is remembered in `runs/steward/state.json`, not on GitHub;
+  review threads are not marked resolved and no reply is posted on them.
 - A pull request with 1,000 or more comments is skipped: a recent stop might not be among those read.
 - The fixer can't edit tests, pytest configuration or `.github/`, but other files CI runs
   (`setup.py`, `noxfile.py`, a `Makefile`) are not protected: read the diff.

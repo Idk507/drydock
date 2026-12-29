@@ -16,7 +16,14 @@ import structlog
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from drydock.agents.steward import CiFailed, StopRequested, actions, may_command
+from drydock.agents.steward import (
+    CiFailed,
+    Job,
+    StopRequested,
+    TaskRequested,
+    actions,
+    may_command,
+)
 from drydock.core.trace import redact
 from drydock.integrations.github_api import GitHubError
 from drydock.pipelines.steward_pr import StewardState, pull_key
@@ -41,7 +48,7 @@ def create_app(
     repo: str,
     state: StewardState,
     permission: Callable[[str], Awaitable[str]],
-    run_job: Callable[[CiFailed], Awaitable[None]],
+    run_job: Callable[[Job], Awaitable[None]],
     secrets: tuple[str, ...] = (),
 ) -> FastAPI:
     """`secrets` are kept out of the log, along with the webhook secret."""
@@ -49,11 +56,18 @@ def create_app(
         raise ValueError("a webhook secret is required")
     jobs: set[asyncio.Task[None]] = set()
     # One commit's matrix of failed checks is one job, and must not fill the queue.
-    waiting: set[tuple[int, str]] = set()
+    waiting: set[tuple[int, str, str]] = set()
     turn = asyncio.Lock()
 
-    async def work(event: CiFailed) -> None:
+    def queued_as(event: Job) -> tuple[int, str, str]:
+        what = event.task if isinstance(event, TaskRequested) else "ci"
+        return event.number, event.head_sha, what
+
+    async def work(event: Job) -> None:
         async with turn:
+            # A later review on the same commit must be able to queue while this one runs.
+            if isinstance(event, TaskRequested):
+                waiting.discard(queued_as(event))
             try:
                 await run_job(event)
             except Exception as error:  # one failed job must not stop the server
@@ -64,7 +78,8 @@ def create_app(
                     detail=redact(str(error), [secret, *secrets])[:500],
                 )
             finally:
-                waiting.discard((event.number, event.head_sha))
+                if isinstance(event, CiFailed):
+                    waiting.discard(queued_as(event))
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -108,8 +123,8 @@ def create_app(
                 if allowed:
                     state.stop(pull_key(repo, action.number))
                 results.append("stopped" if allowed else "ignored: no write access")
-            elif isinstance(action, CiFailed):
-                commit = (action.number, action.head_sha)
+            elif isinstance(action, (CiFailed, TaskRequested)):
+                commit = queued_as(action)
                 if commit in waiting:
                     results.append("already queued")
                     continue

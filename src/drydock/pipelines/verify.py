@@ -167,6 +167,56 @@ async def verify(
     return attempt()
 
 
+async def still_passes(
+    base: ExecSandbox,
+    changes: Mapping[str, str],
+    required: frozenset[str],
+    broken_before: frozenset[str],
+    runner: TestRunner = PYTEST,
+) -> str:
+    """Why `changes` on `base` are not safe to push, or "". For work with no failing test of its
+    own: every test in `required` must pass, and nothing outside `broken_before` may fail."""
+    if not required:
+        return "no test passes on the unchanged code, so the change can't be checked"
+
+    async def on_base(files: Mapping[str, str], *tests: str) -> SuiteResult | None:
+        return await run_suite(base, files, *tests, runner=runner)
+
+    controls = await make_controls(base, [min(required)], frozenset(), on_base, runner)
+    files = {**changes, **controls.files}
+    result = await on_base(files) or await on_base(files)
+    if result is None:
+        return "the test suite ran out of time or reported no results, twice"
+    if controls.canary_id not in result.failed:
+        return "the test results look forged: a test that must fail did not report failing"
+    missing = required - set(result.passed)
+    failed = (set(result.failed) | set(result.broken)) - broken_before - {controls.canary_id}
+    if missing or failed:  # once more, in case one is flaky
+        again = await on_base(files)
+        if again:
+            missing -= set(again.passed)
+            failed -= set(again.passed)
+    if missing:
+        return f"broke {len(missing)} passing test(s), e.g. {min(missing)}"
+    if failed:
+        return f"{len(failed)} test(s) fail, e.g. {min(failed)}"
+    if result.code not in (0, 1, 5) and not result.broken:
+        return f"{runner.name} still fails (exit {result.code})"
+    return ""
+
+
+async def best_effort_passes(
+    base: ExecSandbox, runner: TestRunner = PYTEST
+) -> tuple[frozenset[str], frozenset[str]] | None:
+    """(tests that passed twice, tests that failed either time) on `base`, or None."""
+    first = await run_suite(base, {}, runner=runner)
+    second = await run_suite(base, {}, runner=runner)
+    if first is None or second is None:
+        return None
+    red = {*first.failed, *first.broken, *second.failed, *second.broken}
+    return frozenset(first.passed) & frozenset(second.passed), frozenset(red)
+
+
 def best(attempts: list[Attempt]) -> Attempt | None:
     """The smallest accepted patch, or None."""
     accepted = [a for a in attempts if a.ok]

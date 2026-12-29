@@ -76,6 +76,24 @@ class PullState(FrozenModel):
     head_repo: str  # empty if the fork was deleted
     base_ref: str
     default_branch: str
+    mergeable: bool | None = None  # None while GitHub is still working it out
+
+
+class ReviewNote(FrozenModel):
+    """A review comment or a review's own text. Untrusted."""
+
+    id: str  # "c<number>" for a line comment, "r<number>" for a review
+    body: str
+    user: str = ""
+    bot: bool = False
+    path: str = ""
+    line: int = 0
+
+
+class TreeEntry(FrozenModel):
+    mode: str
+    sha: str
+    type: str = "blob"
 
 
 class PullFacts(FrozenModel):
@@ -211,7 +229,49 @@ class GitHub:
             head_repo=(head.get("repo") or {}).get("full_name") or "",
             base_ref=base["ref"],
             default_branch=base["repo"]["default_branch"],
+            mergeable=data.get("mergeable"),
         )
+
+    async def review_notes(
+        self, number: int, *, everything: bool = False
+    ) -> tuple[ReviewNote, ...]:
+        """Line comments that still apply to the diff, and what reviewers wrote in reviews that
+        did not approve; with `everything`, outdated comments and other reviews too (a stop command
+        counts wherever it is). Who wrote them is for the caller to check."""
+        notes: list[ReviewNote] = []
+        for item in await self._pages(f"/pulls/{number}/comments", {}):
+            line = item.get("line")  # None: outdated, the line it was about has changed
+            if line is not None or everything:
+                notes.append(_note("c", item, path=item.get("path") or "", line=line or 0))
+        for item in await self._pages(f"/pulls/{number}/reviews", {}):
+            open_review = item.get("state") in ("CHANGES_REQUESTED", "COMMENTED")
+            if (open_review or everything) and item.get("body"):
+                notes.append(_note("r", item))
+        return tuple(notes)
+
+    async def merge_base(self, base: str, head: str) -> str:
+        if not (_SHA.fullmatch(base) and _SHA.fullmatch(head)):
+            raise GitHubError("not a commit id")
+        data = await self._json("GET", f"/compare/{base}...{head}", params={"per_page": "1"})
+        return str(data["merge_base_commit"]["sha"])
+
+    async def tree(self, commit: str) -> dict[str, TreeEntry]:
+        """Every file, link and submodule at `commit`."""
+        tree = (await self._json("GET", f"/git/commits/{commit}"))["tree"]["sha"]
+        data = await self._json("GET", f"/git/trees/{tree}", params={"recursive": "1"})
+        if data.get("truncated"):
+            raise GitHubError("the repository has too many files to list")
+        return {
+            e["path"]: TreeEntry(mode=e["mode"], sha=e["sha"], type=e["type"])
+            for e in data["tree"]
+            if e["type"] != "tree"
+        }
+
+    async def blob(self, sha: str) -> bytes:
+        data = await self._json("GET", f"/git/blobs/{sha}")
+        if data.get("encoding") != "base64":
+            raise GitHubError("GitHub did not send the file's content")
+        return base64.b64decode(data["content"])
 
     async def annotations(self, check_run_id: int) -> tuple[str, ...]:
         """A failed check's messages, as `path:line message`. Untrusted text."""
@@ -403,9 +463,71 @@ class GitHub:
         fast-forward. `veto` is asked last, just before the branch moves: a reason from it
         cancels the push with `PushCancelled`.
         """
+        branch = await self._pushable(number, expected_head)
+        commit = await self._commit(expected_head, message, files, branch)
+        await self._move(number, branch, commit, veto)
+        return commit
+
+    async def push_merge(
+        self,
+        number: int,
+        *,
+        expected_head: str,
+        base_sha: str,
+        base_ref: str,
+        message: str,
+        entries: Mapping[str, TreeEntry | None],
+        files: Mapping[str, str],
+        modes: Mapping[str, str],
+        veto: Callable[[], Awaitable[str]] | None = None,
+    ) -> str:
+        """Merge `base_sha` into the PR's branch with one merge commit, under the same conditions
+        as `push_to_pr`. The branch's head is the first parent, so this is a fast-forward:
+        nothing is rebased or forced.
+
+        `entries` are taken from the base branch as they are (None deletes); `files` hold the
+        text of files both sides changed.
+        """
+        branch = await self._pushable(number, expected_head, base_ref=base_ref)
+        if not _SHA.fullmatch(base_sha):
+            raise GitHubError("not a commit id")
+        tree = (await self._json("GET", f"/git/commits/{expected_head}"))["tree"]["sha"]
+        ours = await self.tree(expected_head)
+        changes: list[dict[str, Any]] = []
+        for path, entry in entries.items():
+            if entry is None:
+                gone = ours[path]
+                changes.append({"path": path, "mode": gone.mode, "type": gone.type, "sha": None})
+            else:
+                changes.append({"path": path, **entry.model_dump()})
+        for path, text in files.items():
+            _check_path(path)
+            blob = await self._json(
+                "POST", "/git/blobs", json={"content": text, "encoding": "utf-8"}
+            )
+            mode = modes.get(path, "100644")
+            changes.append({"path": path, "mode": mode, "type": "blob", "sha": blob["sha"]})
+        new_tree = await self._json("POST", "/git/trees", json={"base_tree": tree, "tree": changes})
+        made = await self._json(
+            "POST",
+            "/git/commits",
+            json={
+                "message": message,
+                "tree": new_tree["sha"],
+                "parents": [expected_head, base_sha],
+            },
+        )
+        commit = str(made["sha"])
+        await self._move(number, branch, commit, veto)
+        return commit
+
+    async def _pushable(self, number: int, expected_head: str, *, base_ref: str = "") -> str:
+        """The PR's branch, if Drydock may add to it."""
         self._need_token()
         pull = await self.pull_state(number)
         branch = pull.head_ref
+        if base_ref and pull.base_ref != base_ref:  # merging the old one would be wrong
+            raise PushCancelled(f"#{number} now has another base branch")
         if not pull.open:
             raise GitHubError(f"#{number} is not open")
         if pull.head_repo.casefold() != self.repo.casefold():
@@ -420,7 +542,15 @@ class GitHub:
         ref = await self._json("GET", f"/git/ref/heads/{quote(branch)}")
         if ref["object"]["sha"] != expected_head:
             raise GitHubError(f"{branch!r} moved while the fix was being made")
-        commit = await self._commit(expected_head, message, files, branch)
+        return branch
+
+    async def _move(
+        self,
+        number: int,
+        branch: str,
+        commit: str,
+        veto: Callable[[], Awaitable[str]] | None,
+    ) -> None:
         if not (await self.pull_state(number)).open:  # closed while the commit was being built
             raise PushCancelled(f"#{number} is not open")
         # Asked last: nothing is awaited between this answer and the ref update.
@@ -429,7 +559,6 @@ class GitHub:
         await self._json(
             "PATCH", f"/git/refs/heads/{quote(branch)}", json={"sha": commit, "force": False}
         )
-        return commit
 
     async def open_draft_pr(
         self,
@@ -572,6 +701,18 @@ class GitHub:
     def _need_token(self) -> None:
         if not self._can_write:
             raise GitHubError("writing to GitHub needs GITHUB_TOKEN")
+
+
+def _note(kind: str, item: Mapping[str, Any], *, path: str = "", line: int = 0) -> ReviewNote:
+    user = item.get("user") or {}
+    return ReviewNote(
+        id=f"{kind}{item['id']}",
+        body=item.get("body") or "",
+        user=user.get("login") or "",
+        bot=user.get("type") == "Bot",
+        path=path,
+        line=line,
+    )
 
 
 def is_plain_branch(name: str) -> bool:
