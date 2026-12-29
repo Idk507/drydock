@@ -65,6 +65,7 @@ SUBMIT_TOOL = "submit_result"
 MIN_EXTRA_TOKENS = 1000  # below this, a second try isn't worth a request
 RETRY_OUTPUT_TOKENS = 16_000  # for the second try at a reply that was cut off
 MAX_LLM_RETRIES = 2
+MAX_SUMMARY_FAILURES = 2  # then old results are only cleared
 TOKEN_WARNING_AT = 0.8  # of `max_total_tokens`
 RETRY_DELAY_S = 2.0
 CUT_OFF = (
@@ -169,6 +170,7 @@ class _Run[T: FrozenModel]:
         self.measured: tuple[int, int] | None = None
         self.pinned: Message | None = None  # the notes as last said again
         self.overflowed = False  # compacted for a refused request; reset by an answered one
+        self.summary_failures = 0  # summary calls that gave nothing to use
 
     def _definitions(self) -> list[ToolDefinition]:
         definitions = self.tools.definitions()
@@ -211,6 +213,8 @@ class _Run[T: FrozenModel]:
                     offered = [d for d in definitions if d.name == SUBMIT_TOOL]
             if self._size(offered) > self.window * TRIGGER:
                 await self._compact(offered)
+                if over := self._over_budget():  # a summary is a model call too
+                    return self._stop("budget", over)
             sent = len(self.messages)
             try:
                 response = await self._ask(offered)
@@ -336,7 +340,8 @@ class _Run[T: FrozenModel]:
         # The pinned notes are said again afterwards, so they are no part of the history.
         history = [m for m in self.messages if m is not self.pinned]
         end = split_for_summary(history, window=self.window, force=force)
-        if end is None:
+        # A model that gave no summary would otherwise be asked, and billed, every turn.
+        if end is None or (self.summary_failures >= MAX_SUMMARY_FAILURES and not force):
             return False
         request = [
             Message(role="system", text=SUMMARY_PROMPT),
@@ -346,6 +351,7 @@ class _Run[T: FrozenModel]:
             response = await self._complete(request, max_tokens=SUMMARY_TOKENS)
         except Exception as error:  # carry on with what clearing achieved
             self.lost_call = True
+            self.summary_failures += 1
             self.agent._tracer.event("summary_failed", agent=self.spec.name, error=str(error))
             return False
         self.ledger.record_response(response)
@@ -354,6 +360,7 @@ class _Run[T: FrozenModel]:
             "context_summary", agent=self.spec.name, usage=response.usage, text=text
         )
         if not text or response.stop_reason == "refusal":
+            self.summary_failures += 1
             return False
         handoff = (
             "Earlier turns were replaced by this handoff summary of your own work, to save "

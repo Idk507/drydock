@@ -3,7 +3,10 @@
 import re
 from typing import Any
 
+import pytest
+
 from drydock.core.agent import Agent, AgentSpec, Answer
+from drydock.core.compact import is_overflow
 from drydock.core.messages import FrozenModel, Message, ToolCall, ToolResult, Usage
 from drydock.core.scratch import MAX_NOTES_CHARS, OutputStore
 from drydock.core.tools import ToolRegistry, tool
@@ -249,3 +252,37 @@ async def test_notes_are_size_capped_and_redacted() -> None:
 
     (refused,) = results(client.requests[-1].messages)
     assert refused.is_error and "at most 4000 characters" in refused.content
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000",
+        "the request exceeds the available context size. try increasing it",
+    ],
+)
+def test_other_wordings_of_an_overflow_are_recognised(message: str) -> None:
+    assert is_overflow(LLMError(message, provider="fake", status_code=400))
+
+
+async def test_a_summary_that_spends_the_budget_stops_the_run() -> None:
+    script: list[Any] = [call(t, text=t * 6_000) for t in "ab"]
+    script.append(FakeLLMClient.reply("H", usage=Usage(input_tokens=7_000, output_tokens=1)))
+    agent, client = make(script, max_context_tokens=5_000, max_total_tokens=5_000)
+
+    result = await agent.run("go")
+
+    assert result.stop_reason == "budget"
+    assert client.remaining == 0 and len(client.requests) == 3
+
+
+async def test_a_summary_that_keeps_failing_is_not_asked_for_every_turn() -> None:
+    chatty = [call(t, text=t * 6_000) for t in "abcdefgh"]
+    agent, client = make(
+        [*chatty, FakeLLMClient.reply("done")], handoff=" ", max_context_tokens=5_000
+    )
+
+    result = await agent.run("go")
+
+    assert result.stop_reason == "final"
+    assert len(summaries(client)) == 2

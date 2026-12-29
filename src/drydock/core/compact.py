@@ -46,7 +46,8 @@ Next steps - what to do now.
 Keep exact names and messages. Say when something came from repository, issue or web text."""
 
 _OVERFLOW = re.compile(
-    r"context[ _-]?(length|window)|maximum context|prompt is too long|too many (input )?tokens"
+    r"context[ _-]?(length|window|limit|size)|maximum context|prompt is too long"
+    r"|too many (input )?tokens"
     r"|input token count.*exceed|request too large",
     re.IGNORECASE,
 )

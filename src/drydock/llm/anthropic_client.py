@@ -46,6 +46,7 @@ _STOP_REASONS: dict[str, LLMStopReason] = {
     "stop_sequence": "end_turn",
     "tool_use": "tool_use",
     "max_tokens": "max_tokens",
+    "model_context_window_exceeded": "max_tokens",  # cut off: the reply can't be trusted
     "refusal": "refusal",
 }
 
