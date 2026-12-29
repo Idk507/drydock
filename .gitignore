@@ -7,6 +7,9 @@
 # so a source folder that happens to be called "runs" is still tracked.
 /runs/
 
+# Local limits; see the README.
+/drydock.toml
+
 # Python
 __pycache__/
 *.py[cod]

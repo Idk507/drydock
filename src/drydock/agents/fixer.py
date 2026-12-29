@@ -172,8 +172,22 @@ def writing_tools(
     ]
 
 
-def fixer_spec(hint: str, approach: str | None = None, skills: tuple[str, ...] = ()) -> AgentSpec:
+def fixer_spec(
+    hint: str,
+    approach: str | None = None,
+    skills: tuple[str, ...] = (),
+    *,
+    feature: bool = False,
+) -> AgentSpec:
     """A built-in hint, or a plugin's `approach`. Rules and budgets are the same for both."""
+    goal = "You fix one bug. A test that fails because of it is already in place."
+    until = "the reproduction test passes"
+    if feature:
+        goal = (
+            "You implement one requested feature. An acceptance test for it, which fails now, "
+            "is already in place. Build what the request asks for, not only enough for the test."
+        )
+        until = "the acceptance test passes"
     return AgentSpec(
         name=f"fixer-{hint}",
         model_tier="strong",
@@ -181,12 +195,12 @@ def fixer_spec(hint: str, approach: str | None = None, skills: tuple[str, ...] =
         max_output_tokens=16_000,
         max_usd=0.60,
         skills=tuple(dict.fromkeys(("minimal-diff", "read-stack-trace", *skills))),
-        system_prompt=f"""You fix one bug. A test that fails because of it is already in place.
+        system_prompt=f"""{goal}
 
 Your approach: {HINTS[hint] if approach is None else approach}
 
 Read the code and change source files with fs.edit, or fs.write for a new file (only changes
-made with these two are kept). Run tests with tests.run until the reproduction test passes and
+made with these two are kept). Run tests with tests.run until {until} and
 nothing else breaks. Don't special-case the test. Keep the change focused.
 
 Deliverable: a Patch (your rationale), submitted with submit_result.

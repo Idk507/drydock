@@ -157,7 +157,7 @@ The repository is copied into the Docker sandbox and read there, so Docker must 
 changes nothing, and files that conventionally hold secrets are not copied. Also: `--image`,
 `--tier`, `--max-turns`, `--max-usd`.
 
-### Reproduce and fix a bug
+### Fix a bug or build a requested feature
 
 ```powershell
 uv run drydock fix --repo C:\path\to\project --issue-file bug.md
@@ -171,9 +171,36 @@ uv run drydock fix --repo C:\path\to\project --issue-file bug.md --plugin C:\pat
 - `--open-pr` first reviews the patch and its test, as `drydock ship` does. An important finding or
   an incomplete review means no PR: you get the patch and the findings. Otherwise it pushes to a new
   `drydock/...` branch and opens a draft PR (`--base`, default `main`). Your CI will run that code.
+- A feature request is handled the same way: the failing test is an acceptance test for the
+  requested behaviour, with the same fail-before, verification, review and draft-PR (`feat:`) rules.
+  Questions are turned down.
+- `--max-usd`, `--max-minutes`, `--max-patch-files` and `--max-patch-lines` override the limits.
 - `--web` sends the fixers' library questions to Tavily (needs `TAVILY_API_KEY`).
 - `--resume` continues a run that stopped after reproducing the bug.
 - Read the test and the diff yourself: test code runs in the same process as the proof.
+
+### Limits
+
+The defaults can be changed with `drydock.toml` in Drydock's own folder (or the file named by
+`DRYDOCK_CONFIG_FILE`), never from the repository being worked on. Environment variables
+(`DRYDOCK_PATCH_MAX_LINES`, ...) override the file, and flags override both.
+
+```toml
+[limits]
+patch_max_files = 10        # default 5
+patch_max_lines = 500       # 200
+review_max_checks = 30      # 20
+review_max_nits = 10        # 5
+exec_timeout_s = 1200       # 600, at most 3600
+steward_max_attempts = 5    # 3
+run_max_usd = 8             # 3; also run_max_minutes (30), run_max_tokens (1000000)
+
+[agents.fixer]              # also triage, explorer, localizer, reproducer, reviewer, ...
+max_turns = 50
+max_usd = 1.5               # also max_total_tokens, max_output_tokens
+```
+
+Sandbox isolation (network, memory, processes, disk) cannot be changed here.
 
 ### Fix red tests
 

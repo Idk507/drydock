@@ -1,5 +1,7 @@
 """Issue -> triage -> explore (in parallel) -> localize -> reproduce -> fix (in parallel) -> verify.
 
+The issue is a bug or a feature request; for a feature the failing test is its acceptance test.
+
 The order is code, not a model's choice. The one claim that matters, "this test fails on the
 unfixed code", is checked here by running it; the reproducer's word is not taken for it. The same
 goes for fixes: `verify` runs each one. A run that can't reproduce stops at NEEDS_INFO, one with no
@@ -14,7 +16,7 @@ from uuid import uuid4
 from drydock.agents.explorer import STRATEGIES, Candidates, explorer_spec
 from drydock.agents.fixer import HINTS
 from drydock.agents.localizer import LOCALIZER, Localization, merge_candidates
-from drydock.agents.repro_judge import REPRO_JUDGE, Judgement
+from drydock.agents.repro_judge import FEATURE_JUDGE, REPRO_JUDGE, Judgement
 from drydock.agents.reproducer import Repro, reproducer_spec, write_test_tool
 from drydock.agents.triage import TRIAGE, TriageReport
 from drydock.core.blackboard import Blackboard, Stage
@@ -61,6 +63,12 @@ class _Stop(Exception):
 
 # A run stopped in one of these has a proven reproduction saved, so only fixing is left.
 RESUMABLE: tuple[Stage, ...] = ("REPRODUCED", "FIXING")
+
+# The agents' prompts and field names speak of bugs; this tells them how to read a feature.
+FEATURE_NOTE = (
+    "This is a feature request, not a bug. Look for where the new behaviour belongs: read "
+    '"cause" as the change that is needed, and the reproduction test as its acceptance test.'
+)
 
 
 async def fix_issue(
@@ -137,13 +145,18 @@ async def fix_issue(
             )
         )
         board.put("triage", triage)
-        if triage.type != "bug":
-            raise _Stop(f"triage says this is a {triage.type}, not a bug; `fix` only handles bugs")
+        if triage.type not in ("bug", "feature"):
+            raise _Stop(
+                f"triage says this is a {triage.type}; `fix` handles bugs and feature requests"
+            )
+        feature = triage.type == "feature"
         if not triage.is_actionable:
             raise _Stop(f"not actionable: {triage.missing_information or 'details are missing'}")
         board.advance("TRIAGED")
 
         context = f"{report_text}\n\nTriage:\n{triage.model_dump_json()}"
+        if feature:
+            context = f"{context}\n\n{FEATURE_NOTE}"
         query = f"{triage.summary}\n{issue}"
         known = _recall(spawner, memory, lambda m: m.hints(query, existing))
         outcomes = await fan_out(
@@ -182,7 +195,7 @@ async def fix_issue(
         written: dict[str, str] = {}
         writer = write_test_tool(sandbox, existing, written)
         # A plugin's guides first: models tend to load the first one that looks close.
-        spec = reproducer_spec(runner.name)
+        spec = reproducer_spec(runner.name, feature=feature)
         skills = tuple(dict.fromkeys((*plugins.reproducer_skills, *spec.skills)))
         research = [research_tool(web, spawner, add, repo=base)] if web else []
         repro = take(
@@ -209,7 +222,7 @@ async def fix_issue(
             )
         judgement = take(
             await spawner.spawn(
-                REPRO_JUDGE,
+                FEATURE_JUDGE if feature else REPRO_JUDGE,
                 f"{report_text}\n\nTest file {repro.test_path!r}:\n{fenced('test', content)}\n\n"
                 f"Its output:\n{fenced('output', format_result(proof)[-4000:])}",
                 tools=ToolRegistry(),
@@ -217,7 +230,8 @@ async def fix_issue(
             )
         )
         if not judgement.matches_issue:
-            raise _Stop(f"{repro.test_path} fails, but not for this bug: {judgement.reason}")
+            what = "request" if feature else "bug"
+            raise _Stop(f"{repro.test_path} fails, but not for this {what}: {judgement.reason}")
         board.put("repro", repro)
         board.put("test", SavedTest(content=content))  # before the stage that promises it
         board.advance("REPRODUCED")
@@ -238,6 +252,7 @@ async def fix_issue(
                 web=web,
                 plugins=plugins,
                 runner=runner,
+                feature=feature,
             )
     except _Stop as stop:
         # FIXING can only end in a verdict; anything earlier needs more information.
@@ -315,6 +330,7 @@ async def _fix_stage(
     web: TavilyClient | None,
     plugins: Plugins,
     runner: TestRunner = PYTEST,
+    feature: bool = False,
 ) -> tuple[tuple[Attempt, ...], Attempt | None]:
     if board.stage != "FIXING":
         board.advance("FIXING")
@@ -339,6 +355,7 @@ async def _fix_stage(
         stopped=stopped,
         extra_tools=[research_tool(web, spawner, spent, repo=base)] if web else (),
         plugins=plugins,
+        feature=feature,
     )
     winner = best(list(attempts))
     # Fixers stopped by the run's limits, or all by a failing model, have not had their say.
@@ -379,9 +396,12 @@ async def _resume(
         nonlocal spent
         spent += usd
 
+    feature = triage.type == "feature"
     context = (
         f"{fenced('issue', without_hidden_comments(issue))}\n\nTriage:\n{triage.model_dump_json()}"
     )
+    if feature:
+        context = f"{context}\n\n{FEATURE_NOTE}"
     attempts: tuple[Attempt, ...] = ()
     winner: Attempt | None = None
     reason = ""
@@ -395,7 +415,7 @@ async def _resume(
         if not proven:
             raise _Stop(f"{repro.test_path} no longer fails on this code; start a new run")
         judged = await spawner.spawn(
-            REPRO_JUDGE,
+            FEATURE_JUDGE if feature else REPRO_JUDGE,
             f"{fenced('issue', without_hidden_comments(issue))}\n\n"
             f"Test file {repro.test_path!r}:\n{fenced('test', saved.content)}\n\n"
             f"Its output:\n{fenced('output', format_result(proof)[-4000:])}",
@@ -405,7 +425,7 @@ async def _resume(
         add(judged.cost_usd)
         if judged.output is None or not judged.output.matches_issue:
             why = judged.output.reason if judged.output else judged.summary
-            raise _Stop(f"{repro.test_path} fails, but not shown to be for this bug: {why}")
+            raise _Stop(f"{repro.test_path} fails, but not shown to be for this issue: {why}")
         if hints:
             fixing = True
             query = f"{triage.summary}\n{issue}"
@@ -424,6 +444,7 @@ async def _resume(
                 web=web,
                 plugins=plugins,
                 runner=runner,
+                feature=feature,
             )
             if winner is None:
                 reason = _no_patch(board)

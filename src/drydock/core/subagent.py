@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from time import monotonic
 
 from drydock.core.agent import Agent, AgentSpec
+from drydock.core.caps import Caps
 from drydock.core.hooks import AgentStop, Hooks, default_hooks
 from drydock.core.messages import AgentResult, FrozenModel
 from drydock.core.skills import Skill, builtin_skills, catalog, select, skill_tool
@@ -26,6 +27,7 @@ class Spawner:
     tracer: Tracer = field(default_factory=Tracer)
     hooks: Hooks | None = field(default=None, kw_only=True)  # None: the built-in ones
     skills: tuple[Skill, ...] = field(default_factory=builtin_skills, kw_only=True)
+    caps: Caps = field(default_factory=Caps, kw_only=True)  # the user's limits
 
     def __post_init__(self) -> None:
         if self.hooks is None:
@@ -42,6 +44,7 @@ class Spawner:
     ) -> AgentResult[T]:
         """Run one child to completion with a new conversation."""
         assert self.hooks is not None  # set in __post_init__
+        spec = self.caps.apply(spec)
         ledger = ledger or CostLedger()
         if spec.skills:  # names and descriptions now, a body only if the child asks
             offered = select(spec.skills, self.skills)
@@ -99,7 +102,7 @@ class MeteredSpawner(Spawner):
         output_type: type[T],
         ledger: CostLedger | None = None,
     ) -> AgentResult[T]:
-        own = spec
+        spec = own = self.caps.apply(spec)
         time_up = f"the run's {self.max_seconds or 0:.0f}s are used up"
         seconds_left = None
         if self.max_seconds is not None:
@@ -171,6 +174,7 @@ class MeteredSpawner(Spawner):
             self.tracer,
             hooks=self.hooks,
             skills=self.skills,
+            caps=self.caps,
             max_usd=self.max_usd,
             max_seconds=self.max_seconds,
             max_tokens=self.max_tokens,

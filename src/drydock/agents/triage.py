@@ -27,7 +27,8 @@ TRIAGE = AgentSpec(
 
 Deliverable: a TriageReport, submitted with submit_result. An issue is actionable when it says
 enough to attempt a failing test: what was done, what happened, what was expected. If it isn't,
-set is_actionable to false and say what is missing. Look at the code only as far as needed to
+set is_actionable to false and say what is missing. A feature request is actionable when it says
+what behaviour is wanted concretely enough to test. Look at the code only as far as needed to
 name the affected area.
 
 For type: code that crashes or gives a wrong result is a bug, even if fixing it means adding a

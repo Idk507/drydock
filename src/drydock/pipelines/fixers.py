@@ -33,6 +33,7 @@ async def run_fixers(
     extra_tools: Sequence[Tool] = (),
     stopped: list[str] | None = None,
     plugins: Plugins = NO_PLUGINS,
+    feature: bool = False,
 ) -> tuple[Attempt, ...]:
     """One attempt per hint, in order. `base` holds the unfixed code and the failing tests."""
     runner = get_runner(baseline.runner)
@@ -52,7 +53,8 @@ async def run_fixers(
                 *extra_tools,
             ]
             added = plugins.fixers.get(hint)
-            spec = fixer_spec(hint, added.approach, added.skills) if added else fixer_spec(hint)
+            approach, skills = (added.approach, added.skills) if added else (None, ())
+            spec = fixer_spec(hint, approach, skills, feature=feature)
             registry = ToolRegistry(tools)
             result = await spawner.spawn(spec, task, tools=registry, output_type=Patch)
             spent(result.cost_usd)  # counted even if checking the patch fails
@@ -68,7 +70,7 @@ async def run_fixers(
         finally:
             await workspace.close()
         # A fixer that ran out of turns may still have a good patch.
-        checked = await verify(base, hint, changes, test_paths, baseline)
+        checked = await verify(base, hint, changes, test_paths, baseline, spawner.caps)
         why = result.output.rationale if result.output else result.summary
         return checked.model_copy(update={"rationale": why})
 

@@ -77,7 +77,9 @@ class _Run:
             self.settings = Settings()
             client = create_client(self.settings)
             self.policy = SandboxPolicy(
-                image=image or BASE_IMAGE, exec_timeout_s=600, lifetime_s=4 * 3600
+                image=image or BASE_IMAGE,
+                exec_timeout_s=self.settings.exec_timeout_s,
+                lifetime_s=4 * 3600,
             )
             GitHub(repo)  # refuses a bad name before anything starts
         except (ConfigError, ValidationError, GitHubError) as error:
@@ -94,7 +96,9 @@ class _Run:
         )
         _configure_logging(self.settings.log_level, self.secrets)
         self.folder = self.settings.runs_dir / "steward"
-        self.state = StewardState(self.folder / "state.json")
+        self.state = StewardState(
+            self.folder / "state.json", max_attempts=self.settings.steward_max_attempts
+        )
         run_id = new_run_id()
         self.run_dir = self.settings.runs_dir / run_id
         try:
@@ -108,6 +112,7 @@ class _Run:
             max_seconds=self.settings.run_max_minutes * 60,
             max_tokens=self.settings.run_max_tokens,
             hooks=default_hooks(tracer),
+            caps=self.settings.caps(),
         )
 
     def _checkout(self, github: GitHub, number: int, warn: Callable[[str], None]) -> Checkout:

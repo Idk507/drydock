@@ -66,10 +66,28 @@ Deliverable: a Repro, submitted with submit_result.
 )
 
 
-def reproducer_spec(runner: str) -> AgentSpec:
+_FEATURE_PROMPT = f"""You write one pytest test that is the acceptance test for a requested feature.
+
+Write it with tests.write and run it with tests.run until it fails because the behaviour is
+missing: a failed assertion, or the exception the missing behaviour raises inside the test.
+Import anything that doesn't exist yet inside the test function: a file that can't be imported
+proves nothing. Check what the request asks for and no more; where it leaves a name or signature
+open, follow the code's conventions. Never change the code under test. The test must pass once
+the feature is there.
+If you have the research tool, use it when the request depends on how a library behaves.
+
+Deliverable: a Repro, submitted with submit_result.
+
+{UNTRUSTED}"""
+
+
+def reproducer_spec(runner: str, *, feature: bool = False) -> AgentSpec:
     """The reproducer for a repository whose tests `runner` runs."""
+    spec = REPRODUCER
+    if feature:
+        spec = spec.model_copy(update={"system_prompt": _FEATURE_PROMPT})
     if runner == "pytest":
-        return REPRODUCER
-    prompt = REPRODUCER.system_prompt.replace("one pytest test", f"one {runner} test case")
+        return spec
+    prompt = spec.system_prompt.replace("one pytest test", f"one {runner} test case")
     skills = (f"python-{runner}-repro", "read-stack-trace")
-    return REPRODUCER.model_copy(update={"system_prompt": prompt, "skills": skills})
+    return spec.model_copy(update={"system_prompt": prompt, "skills": skills})
