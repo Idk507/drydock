@@ -20,6 +20,7 @@ import typer
 from pydantic import SecretStr, ValidationError
 
 from drydock.agents.fixer import HINTS
+from drydock.cli_graph import register_graph
 from drydock.cli_memory import attach_pr, open_memory, register_memory
 from drydock.cli_ship import register_ship
 from drydock.cli_steward import register_steward
@@ -99,6 +100,7 @@ app = typer.Typer(no_args_is_help=True, add_completion=False)
 register_steward(app)
 register_ship(app)
 register_memory(app)
+register_graph(app)
 
 
 @app.callback()
