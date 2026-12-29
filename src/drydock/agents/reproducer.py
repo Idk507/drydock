@@ -51,6 +51,7 @@ REPRODUCER = AgentSpec(
     name="reproducer",
     model_tier="standard",
     max_turns=25,
+    max_total_tokens=600_000,  # real repos' reproducers needed 160-370k; 300k stopped most
     max_usd=0.40,
     skills=("python-pytest-repro", "read-stack-trace"),
     system_prompt=f"""You write one pytest test that fails because of a reported bug.
