@@ -16,8 +16,8 @@ class Localization(FrozenModel):
 LOCALIZER = AgentSpec(
     name="localizer",
     model_tier="standard",
-    max_turns=8,
-    max_usd=0.10,
+    max_turns=16,
+    max_usd=0.30,
     system_prompt=f"""Several explorers each proposed places that may cause a bug.
 
 Deliverable: a Localization (up to 5 locations ranked, and one root-cause hypothesis),

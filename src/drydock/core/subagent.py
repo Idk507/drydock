@@ -152,13 +152,7 @@ class MeteredSpawner(Spawner):
             if capped is not None:
                 self.reserved.remove(capped)
             # From the ledger, so a child that raised is counted too.
-            usage = ledger.usage
-            self.used_tokens.append(
-                usage.input_tokens
-                + usage.output_tokens
-                + usage.cache_read_tokens
-                + usage.cache_write_tokens
-            )
+            self.used_tokens.append(ledger.usage.budget_tokens())
         self.spent.append((result.cost_usd, result.unpriced))
         lowered = spec.max_usd < own.max_usd or spec.max_total_tokens < own.max_total_tokens
         if result.stop_reason == "budget" and lowered:

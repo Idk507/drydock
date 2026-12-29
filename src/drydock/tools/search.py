@@ -9,14 +9,14 @@ import asyncio
 import time
 
 import regex
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from drydock.core.messages import FrozenModel
 from drydock.core.tools import Tool, tool
 from drydock.sandbox.base import Sandbox, SandboxError, incomplete_note, path_matches
 
 MAX_LINE_CHARS = 500
-SEARCH_BUDGET_S = 20.0  # total time spent matching, per call
+SEARCH_BUDGET_S = 30.0  # total time spent matching, per call
 
 
 class GrepArgs(FrozenModel):
@@ -25,13 +25,21 @@ class GrepArgs(FrozenModel):
     ignore_case: bool = False
     max_matches: int = Field(default=50, ge=1, le=200)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _include_means_glob(cls, data: object) -> object:
+        """Other search tools call it `include`, and weaker models do too."""
+        if isinstance(data, dict) and "include" in data and "glob" not in data:
+            return {("glob" if key == "include" else key): value for key, value in data.items()}
+        return data
+
 
 def search_tools(sandbox: Sandbox, *, budget_s: float = SEARCH_BUDGET_S) -> list[Tool]:
     @tool(
         "search.grep",
         "Search file contents with a regular expression. Returns 'path:line: text'. "
         "Use it to find where something is defined or used before reading files.",
-        timeout_s=90,
+        timeout_s=150,
     )
     async def grep(args: GrepArgs) -> str:
         flags = regex.IGNORECASE if args.ignore_case else 0

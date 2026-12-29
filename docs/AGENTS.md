@@ -46,16 +46,18 @@ The defaults are set in code, on each `AgentSpec`:
 | Agent | max_turns | max_usd |
 |---|---|---|
 | triage | 6 | 0.05 |
-| explorer (4 in parallel) | 12 | 0.05 |
-| localizer | 8 | 0.10 |
-| reproducer | 25 | 0.40 |
-| fixer (3 in parallel) | 30 | 0.60 |
-| reviewer (4 in parallel) | 10 | 0.10 |
-| review checker | 10 | 0.15 |
+| explorer (4 in parallel) | 24 | 0.20 |
+| localizer | 16 | 0.30 |
+| reproducer | 50 | 1.50 |
+| fixer (3 in parallel) | 80 | 3.00 |
+| reviewer (4 in parallel) | 20 | 0.30 |
+| review checker | 20 | 0.50 |
 | pr-author | 3 | 0.05 |
 | docs_researcher | 6 | 0.05 |
 
-A run makes at most 8 web searches. The whole run is capped by `DRYDOCK_RUN_MAX_USD` (3.00),
-`DRYDOCK_RUN_MAX_MINUTES` (30) and `DRYDOCK_RUN_MAX_TOKENS`.
+A run makes at most 8 web searches. The whole run is capped by `DRYDOCK_RUN_MAX_USD` (10.00),
+`DRYDOCK_RUN_MAX_MINUTES` (90) and `DRYDOCK_RUN_MAX_TOKENS` (5,000,000). The fixer's token
+budget is 1,500,000 and the reproducer's 1,000,000. Cache reads count as a tenth of a token, and
+an agent is told once when it has used 80% of its budget.
 
 Overriding per-agent budgets in `.drydock/settings.yaml` is planned, not built.

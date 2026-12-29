@@ -6,9 +6,9 @@ from drydock.core.messages import FrozenModel
 from drydock.core.tools import Tool, tool
 from drydock.sandbox.base import Sandbox, incomplete_note, path_matches
 
-MAX_READ_LINES = 400
+MAX_READ_LINES = 2000
 MAX_LISTED = 500
-MAX_READ_CHARS = 18_000  # below the registry's output limit
+MAX_READ_CHARS = 28_000  # below the registry's output limit
 MAX_LINE_CHARS = 2_000
 
 

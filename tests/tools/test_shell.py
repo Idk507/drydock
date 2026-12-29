@@ -2,10 +2,12 @@
 
 from collections.abc import Sequence
 
+import pytest
+
 from drydock.core.messages import ToolCall
 from drydock.core.tools import ToolRegistry
 from drydock.sandbox.base import ExecResult
-from drydock.tools.shell import shell_tools
+from drydock.tools.shell import IMPORTABLE, shell_tools
 
 
 class FakeSandbox:
@@ -31,7 +33,7 @@ async def test_run_reports_exit_code_and_streams() -> None:
 
     result = await registry(box).run(call("shell.run", argv=["ls", "a; rm b"]))
 
-    assert box.ran == [["ls", "a; rm b"]]
+    assert box.ran == [[*IMPORTABLE, "ls", "a; rm b"]]
     assert result.content == "exit code 2\n--- stdout ---\nout\n--- stderr ---\nboom"
     assert not result.is_error  # a failing command is information, not a tool failure
 
@@ -60,7 +62,7 @@ async def test_tests_run_builds_a_pytest_command() -> None:
 
     await registry(box).run(call("tests.run", paths=["tests/test_a.py::test_x"], keyword="x"))
 
-    assert box.ran[0][:4] == ["python", "-m", "pytest", "-q"]
+    assert box.ran[0][len(IMPORTABLE) :][:4] == ["python", "-m", "pytest", "-q"]
     assert box.ran[0][-3:] == ["-k", "x", "tests/test_a.py::test_x"]
 
 
@@ -71,3 +73,21 @@ async def test_tests_run_refuses_option_injection() -> None:
 
     assert result.is_error
     assert box.ran == []
+
+
+async def test_commands_can_import_a_src_layout_project() -> None:
+    box = FakeSandbox(ExecResult(exit_code=0, stdout="", stderr=""))
+
+    await registry(box).run(call("tests.run"))
+
+    assert "/workspace:/workspace/src" in box.ran[0][2]
+
+
+@pytest.mark.parametrize("paths", ["tests/test_a.py", '["tests/test_a.py"]'])
+async def test_one_test_path_may_be_given_as_a_string(paths: str) -> None:
+    box = FakeSandbox(ExecResult(exit_code=0, stdout="", stderr=""))
+
+    result = await registry(box).run(call("tests.run", paths=paths))
+
+    assert not result.is_error
+    assert box.ran[0][-1] == "tests/test_a.py"

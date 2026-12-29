@@ -50,9 +50,9 @@ def write_test_tool(
 REPRODUCER = AgentSpec(
     name="reproducer",
     model_tier="standard",
-    max_turns=25,
-    max_total_tokens=600_000,  # real repos' reproducers needed 160-370k; 300k stopped most
-    max_usd=0.40,
+    max_turns=50,
+    max_total_tokens=1_000_000,  # real repos' reproducers needed 160-370k, before any margin
+    max_usd=1.50,
     skills=("python-pytest-repro", "read-stack-trace"),
     system_prompt=f"""You write one pytest test that fails because of a reported bug.
 

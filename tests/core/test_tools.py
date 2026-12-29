@@ -7,6 +7,7 @@ from pydantic import Field
 
 from drydock.core.messages import FrozenModel, ToolCall
 from drydock.core.tools import ToolRegistry, tool
+from drydock.core.untrusted import clipped, fenced
 
 
 class EchoArgs(FrozenModel):
@@ -100,8 +101,29 @@ async def test_long_output_is_cut() -> None:
 
     result = await registry.run(call("util.echo", text="x" * 50))
 
-    assert result.content.startswith("x" * 10)
-    assert "40 more characters" in result.content
+    assert result.content.startswith("x" * 5) and result.content.endswith("x" * 5)
+    assert "40 characters cut" in result.content
+
+
+async def test_the_end_of_long_output_is_kept() -> None:
+    registry = ToolRegistry([echo], max_output_chars=100)
+
+    result = await registry.run(call("util.echo", text="START" + "x" * 500 + "FAILED test_a"))
+
+    assert result.content.startswith("START")
+    assert result.content.endswith("FAILED test_a")
+
+
+async def test_a_cut_never_leaves_fenced_text_outside_its_fence() -> None:
+    first = fenced("result", "a" * 30)
+    second = fenced("result", "b" * 500)
+    registry = ToolRegistry([echo], max_output_chars=200)
+
+    result = await registry.run(call("util.echo", text=f"{first}\n{second}"))
+
+    opened = second.splitlines()[0]
+    before, after = result.content.split("characters cut]")
+    assert opened in before + after[: after.index("b")]  # said again before the kept tail
 
 
 def test_definitions_keep_registration_order(registry: ToolRegistry) -> None:
@@ -140,3 +162,12 @@ def test_the_decorator_checks_the_function_shape() -> None:
         @tool("a", "d")
         async def untyped(args: dict[str, str]) -> str:  # type: ignore[type-var]
             return ""
+
+
+def test_a_cut_through_an_opening_fence_keeps_the_whole_tag() -> None:
+    tag = "<result-0123abcd>"
+    text = "p" * 200 + tag + "B" * 40  # the kept tail would start in the middle of the tag
+
+    cut = clipped(text, 100)
+
+    assert cut.split("characters cut]")[1].strip() == tag + "B" * 40

@@ -8,8 +8,9 @@ malformed input.
 Nothing a tool does can crash the agent loop: unknown tools, bad arguments, exceptions and
 timeouts all come back as a `ToolResult` with `is_error=True`, which the model can read and
 correct. Every call passes through the hooks (`core/hooks.py`): a hook can refuse it before it
-runs, and every result goes through them before anyone sees it. Long output is cut at
-`max_output_chars`, so one `fs.read` can't fill the context.
+runs, and every result goes through them before anyone sees it. Long output has its middle cut
+out down to `max_output_chars`, so one `fs.read` can't fill the context. The end is kept, because
+that is where test failures are.
 """
 
 import copy
@@ -24,10 +25,11 @@ from drydock.core.deadline import deadline
 from drydock.core.hooks import Hooks, PostToolUse, PreToolUse, default_hooks
 from drydock.core.messages import FrozenModel, ToolCall, ToolResult, thaw_json
 from drydock.core.trace import redact
+from drydock.core.untrusted import clipped
 from drydock.llm.client import ToolDefinition, wire_name_map
 
 DEFAULT_TIMEOUT_S = 30.0
-DEFAULT_MAX_OUTPUT_CHARS = 20_000
+DEFAULT_MAX_OUTPUT_CHARS = 30_000
 
 ToolFunction = Callable[[Any], Awaitable[str]]
 
@@ -130,7 +132,8 @@ class ToolRegistry:
             PostToolUse(call=call, result=await self._execute(call))
         )
         # Cut after the hooks, so a secret across the cut is still seen whole.
-        return result.model_copy(update={"content": self._clip(result.content)})
+        content = clipped(result.content, self._max_output_chars)
+        return result.model_copy(update={"content": content})
 
     async def _execute(self, call: ToolCall) -> ToolResult:
         item = self._tools.get(call.name)
@@ -157,12 +160,6 @@ class ToolRegistry:
 
     def _error(self, call: ToolCall, message: str) -> ToolResult:
         return ToolResult(call_id=call.id, content=message, is_error=True)
-
-    def _clip(self, text: str) -> str:
-        if len(text) <= self._max_output_chars:
-            return text
-        cut = len(text) - self._max_output_chars
-        return f"{text[: self._max_output_chars]}\n[output cut: {cut} more characters]"
 
 
 def _summarise(error: ValidationError) -> str:

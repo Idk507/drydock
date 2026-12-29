@@ -17,6 +17,7 @@ from drydock.sandbox import docker_provider
 from drydock.sandbox.base import SandboxError
 from drydock.sandbox.docker_provider import (
     _RUN_AND_CLEAN,
+    MAX_READ_BYTES,
     DockerSandbox,
     RawResult,
     pack_repo,
@@ -24,6 +25,7 @@ from drydock.sandbox.docker_provider import (
 )
 from drydock.sandbox.local_unsafe import LocalUnsafeSandbox
 from drydock.sandbox.policy import SandboxPolicy
+from drydock.tools.search import search_tools
 
 
 class FakeDocker:
@@ -384,3 +386,78 @@ async def test_a_failure_after_copying_leaves_no_container(
     started = [args for args, _ in fake.calls if args[0] == "run"]
     removed = [args for args, _ in fake.calls if args[0] == "rm"]
     assert len(removed) == len(started)
+
+
+def tar_of(files: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for name, data in files.items():
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+async def test_search_after_a_command_reads_the_workspace_once() -> None:
+    listing = b"/workspace/a.py\0/workspace/b.py\0/workspace/.env\0"
+    files = {"a.py": b"needle = 1\n", "b.py": b"needle = 2\n"}
+    docker = FakeDocker(RawResult(0, listing, b""), RawResult(0, tar_of(files), b""))
+    registry = ToolRegistry(search_tools(DockerSandbox("c1", SandboxPolicy(), docker)))
+
+    result = await registry.run(
+        ToolCall(id="c", name="search.grep", arguments={"pattern": "needle"})
+    )
+
+    assert result.content == "a.py:1: needle = 1\nb.py:1: needle = 2"
+    assert len(docker.calls) == 2  # one listing, one archive, no exec per file
+    assert docker.calls[1][1] == b"a.py\0b.py\0"  # the secret's contents never leave
+
+
+@pytest.mark.parametrize("change", ["exec", "write"])
+async def test_a_change_drops_what_was_read(change: str) -> None:
+    listing = RawResult(0, b"/workspace/a.py\0", b"")
+    docker = FakeDocker(listing, RawResult(0, tar_of({"a.py": b"old"}), b""))
+    sandbox = DockerSandbox("c1", SandboxPolicy(), docker)
+    await sandbox.list_files()
+    assert await sandbox.read_text("a.py") == "old"
+
+    if change == "exec":
+        await sandbox.exec(["true"])
+    else:
+        await sandbox.write_text("a.py", "new")
+    docker.results = [listing, RawResult(0, tar_of({"a.py": b"new"}), b"")]
+    await sandbox.list_files()
+
+    assert await sandbox.read_text("a.py") == "new"
+
+
+async def test_nothing_is_kept_after_an_interrupted_command() -> None:
+    async def docker(
+        args: Sequence[str], stdin: bytes | None, timeout_s: float, limit: int
+    ) -> RawResult:
+        if "timeout" in args:
+            raise asyncio.CancelledError  # the command may still be running inside
+        assert "tar" not in args
+        return RawResult(0, b"/workspace/a.py\0", b"")
+
+    sandbox = DockerSandbox("c1", SandboxPolicy(), docker)
+    with pytest.raises(asyncio.CancelledError):
+        await sandbox.exec(["x"])
+
+    assert await sandbox.list_files() == ["a.py"]
+
+
+async def test_a_file_too_large_to_read_is_left_out_of_the_archive() -> None:
+    listing = b"/workspace/a.py\0+/workspace/big.bin\0"  # find marks the large one
+    docker = FakeDocker(
+        RawResult(0, listing, b""),
+        RawResult(0, tar_of({"a.py": b"x"}), b""),
+        RawResult(0, b"y" * (MAX_READ_BYTES + 1), b""),
+    )
+    sandbox = DockerSandbox("c1", SandboxPolicy(), docker)
+
+    assert await sandbox.list_files() == ["a.py", "big.bin"]
+    assert docker.calls[1][1] == b"a.py\0"
+    assert await sandbox.list_files() == ["a.py", "big.bin"]  # still listed from what is kept
+    with pytest.raises(SandboxError, match="larger than"):
+        await sandbox.read_bytes("big.bin")

@@ -211,11 +211,11 @@ review_max_checks = 30      # 20
 review_max_nits = 10        # 5
 exec_timeout_s = 1200       # 600, at most 3600
 steward_max_attempts = 5    # 3
-run_max_usd = 8             # 3; also run_max_minutes (30), run_max_tokens (1000000)
+run_max_usd = 20            # 10; also run_max_minutes (90), run_max_tokens (5000000)
 
 [agents.fixer]              # also triage, explorer, localizer, reproducer, reviewer, ...
-max_turns = 50
-max_usd = 1.5               # also max_total_tokens, max_output_tokens, max_context_chars
+max_turns = 120
+max_usd = 5.0               # also max_total_tokens, max_output_tokens, max_context_chars
 ```
 
 Sandbox isolation (network, memory, processes, disk) cannot be changed here.

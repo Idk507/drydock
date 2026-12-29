@@ -148,3 +148,22 @@ async def test_a_file_name_cannot_hold_control_characters(
     result = await run(registry, "fs.read", path=path)
 
     assert result.is_error and "relative to the repo root" in result.content
+
+
+async def test_include_means_glob(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text("needle\n", encoding="utf-8")
+    (tmp_path / "a.txt").write_text("needle\n", encoding="utf-8")
+    registry = ToolRegistry(search_tools(LocalUnsafeSandbox(tmp_path)))
+
+    result = await run(registry, "search.grep", pattern="needle", include="*.py")
+
+    assert result.content == "a.py:1: needle"
+
+
+async def test_a_long_file_is_read_in_one_call(tmp_path: Path) -> None:
+    (tmp_path / "long.py").write_text("x = 1\n" * 1500, encoding="utf-8")
+    registry = ToolRegistry(fs_tools(LocalUnsafeSandbox(tmp_path)))
+
+    result = await run(registry, "fs.read", path="long.py")
+
+    assert "1500\tx = 1" in result.content and "more lines" not in result.content

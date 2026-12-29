@@ -28,8 +28,8 @@ class Check(FrozenModel):
 REVIEW_CHECKER = AgentSpec(
     name="review-checker",
     model_tier="strong",
-    max_turns=10,
-    max_usd=0.15,
+    max_turns=20,
+    max_usd=0.50,
     system_prompt=f"""You are given one finding from a code review. Your job is to prove it wrong.
 Read the code it points at, its callers and its guards. Confirm it only if you can point at
 concrete evidence that the described situation can happen and misbehaves; otherwise reject it.

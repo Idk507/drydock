@@ -8,7 +8,7 @@ import pytest
 from drydock.core.agent import AgentSpec, Answer
 from drydock.core.blackboard import Blackboard
 from drydock.core.fanout import fan_out, fan_out_reduce
-from drydock.core.messages import FrozenModel
+from drydock.core.messages import FrozenModel, Usage
 from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.core.trace import Tracer, read_trace
@@ -260,3 +260,16 @@ async def test_a_failed_model_call_leaves_the_cost_marked_unknown() -> None:
     result = await spawner.spawn(spec, "t", tools=ToolRegistry(), output_type=Answer)
 
     assert result.stop_reason == "error" and spawner.unpriced
+
+
+async def test_cache_reads_count_a_tenth_toward_the_run_budget() -> None:
+    usage = Usage(input_tokens=10, cache_read_tokens=1000)
+    reply = FakeLLMClient.reply("ok").model_copy(update={"usage": usage})
+    spawner = MeteredSpawner(FakeLLMClient([reply]), max_tokens=1_000_000)
+
+    result = await spawner.spawn(
+        AgentSpec(name="t", system_prompt="s"), "go", tools=ToolRegistry(), output_type=Answer
+    )
+
+    assert spawner.used_tokens == [110]
+    assert result.usage.cache_read_tokens == 1000

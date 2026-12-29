@@ -184,6 +184,9 @@ class Message(FrozenModel):
         return self
 
 
+CACHE_READS_PER_TOKEN = 10
+
+
 class Usage(FrozenModel):
     """Token counts from one or more model calls. Cost is worked out in llm/pricing.py."""
 
@@ -191,6 +194,12 @@ class Usage(FrozenModel):
     output_tokens: NonNegativeInt = 0
     cache_read_tokens: NonNegativeInt = 0
     cache_write_tokens: NonNegativeInt = 0
+
+    def budget_tokens(self) -> int:
+        """What counts against a token budget. A cache read costs about a tenth of a fresh
+        token, and every turn reads the whole conversation again, so it counts as a tenth."""
+        cached = self.cache_read_tokens // CACHE_READS_PER_TOKEN
+        return self.input_tokens + self.output_tokens + self.cache_write_tokens + cached
 
     def __add__(self, other: "Usage") -> "Usage":
         return Usage(

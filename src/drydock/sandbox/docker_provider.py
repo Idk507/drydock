@@ -36,6 +36,7 @@ USER = "1000:1000"
 MAX_READ_BYTES = 1_000_000
 MAX_COPY_BYTES = 200_000_000
 _CONTROL_TIMEOUT_S = 120.0  # docker's own operations: run, copy, remove
+_MAX_NAMES_BYTES = 3_000_000  # the file names sent to `tar`; `openshell exec` takes 4 MiB
 
 
 class RawResult(NamedTuple):
@@ -201,9 +202,12 @@ class DockerSandbox:
         self._run = runner
         self._closed = False
         self._exec_lock = asyncio.Lock()  # one command at a time: see `exec`
-        # The files as copied in, so searching doesn't start a `docker exec` per file.
-        # Dropped as soon as anything could have changed the workspace.
-        self._cache: dict[str, bytes] | None = None
+        # The workspace's files, so searching doesn't start a `docker exec` per file: as copied
+        # in, then read again in one archive by the first listing after a change. Dropped as soon
+        # as anything could have changed the workspace.
+        self._cache: dict[str, bytes | None] | None = None  # None: listed, but read live
+        self._refilled = False  # a refilled copy lacks links, so what it lacks is read live
+        self._unsettled = False  # an interrupted change may still be running: keep nothing
 
     @classmethod
     async def create(
@@ -219,7 +223,7 @@ class DockerSandbox:
         contents = await asyncio.to_thread(_contents, archive)
         sandbox = await cls._start(policy or SandboxPolicy(), runner)
         await sandbox._unpack(archive)
-        sandbox._cache = contents
+        sandbox._cache = dict(contents)
         return sandbox
 
     @classmethod
@@ -235,9 +239,15 @@ class DockerSandbox:
         return sandbox
 
     async def _control(
-        self, args: Sequence[str], what: str, stdin: bytes | None = None, limit: int = 65_536
+        self,
+        args: Sequence[str],
+        what: str,
+        stdin: bytes | None = None,
+        limit: int = 65_536,
+        *,
+        locked: bool = False,  # the caller already holds the exec lock
     ) -> RawResult:
-        run = self._in_turn if args[0] == "exec" else self._run
+        run = self._in_turn if args[0] == "exec" and not locked else self._run
         result = await run(args, stdin, _CONTROL_TIMEOUT_S, limit)
         if result.timed_out or result.exit_code != 0:
             detail = result.stderr.decode("utf-8", errors="replace").strip()[:500]
@@ -277,11 +287,12 @@ class DockerSandbox:
 
     async def read_bytes(self, path: str) -> bytes:
         target = self._inside(path)
+        data = None
         if self._cache is not None:
             data = self._cache.get(target.removeprefix(f"{WORKSPACE}/"))
-            if data is None:
+            if data is None and not self._refilled:
                 raise SandboxError(f"can't read {path!r}")
-        else:
+        if data is None:
             args = self._command(["head", "-c", str(MAX_READ_BYTES + 1), "--", target])
             result = await self._in_turn(args, None, _CONTROL_TIMEOUT_S, MAX_READ_BYTES + 1)
             if result.exit_code != 0 or result.timed_out:
@@ -296,38 +307,91 @@ class DockerSandbox:
     async def list_files(self) -> Sequence[str]:
         if self._cache is not None:
             return sorted(self._cache)
-        args = self._command(["find", WORKSPACE, "-type", "f", "-print0"])
-        result = await self._control(args, "list files", limit=5_000_000)
+        async with in_turn(self._exec_lock):  # no command between the listing and the copy
+            names, large = await self._find()
+            if not self._unsettled:
+                await self._refill(names, large)
+        return names
+
+    async def _find(self) -> tuple[list[str], set[str]]:
+        """The listed files, and which of them are too large to read."""
+        # A large one is printed with a "+" before its path.
+        large_first = [
+            "(",
+            "-size",
+            f"+{MAX_READ_BYTES}c",
+            "-printf",
+            "+%p\\0",
+            "-o",
+            "-print0",
+            ")",
+        ]
+        args = self._command(["find", WORKSPACE, "-type", "f", *large_first])
+        result = await self._control(args, "list files", limit=5_000_000, locked=True)
         if result.truncated:
             raise SandboxError("too many files to list")
-        names = (
-            raw.decode("utf-8", errors="replace").removeprefix(f"{WORKSPACE}/")
-            for raw in result.stdout.split(b"\0")
-            if raw
-        )
-        return sorted(
-            name
-            for name in names
-            if not is_secret_path(name) and SKIPPED_DIRS.isdisjoint(name.split("/")[:-1])
-        )
+        names: list[str] = []
+        large: set[str] = set()
+        for raw in filter(None, result.stdout.split(b"\0")):
+            found = raw.decode("utf-8", errors="replace")
+            name = found.removeprefix("+").removeprefix(f"{WORKSPACE}/")
+            if is_secret_path(name) or not SKIPPED_DIRS.isdisjoint(name.split("/")[:-1]):
+                continue
+            names.append(name)
+            if found.startswith("+"):
+                large.add(name)
+        return sorted(names), large
+
+    async def _refill(self, names: Sequence[str], large: set[str]) -> None:
+        """Read the listed files in one archive. Only names that passed the listing's filter are
+        asked for, so a secret's contents never leave the sandbox. Files too large to read are
+        not asked for: a sparse one can be any size. If it can't be done, nothing is kept and
+        files are read one at a time."""
+        small = [name for name in names if name not in large]
+        wanted = "".join(f"{name}\0" for name in small).encode("utf-8")
+        if not small or len(wanted) > _MAX_NAMES_BYTES:
+            return
+        tar = ["tar", "-cf", "-", "--hard-dereference", "-C", WORKSPACE]
+        args = self._command([*tar, "--null", "--verbatim-files-from", "-T", "-"], stdin=True)
+        result = await self._run(args, wanted, _CONTROL_TIMEOUT_S, MAX_COPY_BYTES)
+        if result.timed_out or result.truncated or result.exit_code != 0:
+            return
+        try:
+            contents = await asyncio.to_thread(_contents, result.stdout)
+        except tarfile.TarError:
+            return
+        self._cache = {
+            name: contents.get(name) for name in names if name in contents or name in large
+        }
+        self._refilled = True
 
     async def write_text(self, path: str, text: str) -> None:
         # The path is a positional argument ($1), never part of the script.
         script = 'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"'
         args = self._command(["sh", "-c", script, "sh", self._inside(path)], stdin=True)
         self._cache = None
-        await self._control(args, f"write {path!r}", stdin=text.encode("utf-8"))
+        try:
+            await self._control(args, f"write {path!r}", stdin=text.encode("utf-8"))
+        except asyncio.CancelledError:
+            self._unsettled = True
+            raise
+        finally:
+            self._cache = None  # a listing queued ahead of the write may have filled it
 
     async def exec(self, argv: Sequence[str]) -> ExecResult:
         if not argv:
             raise SandboxError("nothing to run")
-        self._cache = None
         seconds = self.policy.exec_timeout_s
         limited = ["timeout", "--signal=KILL", f"{seconds:g}", *argv]
         args = ["exec", self.name, "sh", "-c", _RUN_AND_CLEAN, "sh", *limited]
         async with in_turn(self._exec_lock):
+            self._cache = None  # under the lock, so no listing can fill it before the command
             started = time.monotonic()
-            result = await self._run(args, None, seconds + 15, self.policy.max_output_bytes)
+            try:
+                result = await self._run(args, None, seconds + 15, self.policy.max_output_bytes)
+            except BaseException:
+                self._unsettled = True
+                raise
             elapsed = time.monotonic() - started
             if result.timed_out:
                 # The container stopped answering; it can't be trusted for further commands.

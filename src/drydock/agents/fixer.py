@@ -172,6 +172,12 @@ def writing_tools(
     ]
 
 
+# Ceilings against a runaway, not targets: small ones stop a model in the middle of its work.
+FIXER_TURNS = 80
+FIXER_TOKENS = 1_500_000
+FIXER_USD = 3.0
+
+
 def fixer_spec(
     hint: str,
     approach: str | None = None,
@@ -191,9 +197,10 @@ def fixer_spec(
     return AgentSpec(
         name=f"fixer-{hint}",
         model_tier="strong",
-        max_turns=30,
+        max_turns=FIXER_TURNS,
+        max_total_tokens=FIXER_TOKENS,
         max_output_tokens=16_000,
-        max_usd=0.60,
+        max_usd=FIXER_USD,
         skills=tuple(dict.fromkeys(("minimal-diff", "read-stack-trace", *skills))),
         system_prompt=f"""{goal}
 
@@ -220,9 +227,10 @@ def _editor(name: str, job: str) -> AgentSpec:
     return AgentSpec(
         name=name,
         model_tier="strong",
-        max_turns=30,
+        max_turns=FIXER_TURNS,
+        max_total_tokens=FIXER_TOKENS,
         max_output_tokens=16_000,
-        max_usd=0.60,
+        max_usd=FIXER_USD,
         skills=("minimal-diff",),
         system_prompt=f"{job}\n\n{_EDITING}\n\n{UNTRUSTED}",
     )

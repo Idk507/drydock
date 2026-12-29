@@ -249,7 +249,7 @@ class OpenShellSandbox(DockerSandbox):
         contents = await asyncio.to_thread(_contents, archive)
         sandbox = await cls._start(policy, runner)
         await sandbox._unpack(archive)
-        sandbox._cache = contents
+        sandbox._cache = dict(contents)
         return sandbox
 
     @classmethod
@@ -399,7 +399,6 @@ class OpenShellSandbox(DockerSandbox):
         data = text.encode("utf-8")
         what = f"write {path!r}"
         temporary = f"{target.rsplit('/', 1)[0]}/.drydock-write-{uuid4().hex}"
-        self._cache = None
         # Paths are positional arguments, never part of a script.
         create = 'mkdir -p -- "$(dirname -- "$1")" && : > "$1"'
         append = 'cat >> "$1"'
@@ -409,13 +408,15 @@ class OpenShellSandbox(DockerSandbox):
             '&& mv -fT -- "$1" "$t"'
         )
         async with in_turn(self._exec_lock):
+            self._cache = None
             try:
                 command = self._command(["sh", "-c", create, "sh", temporary])
                 await self._control(command, what, locked=True)
                 await self._feed(["sh", "-c", append, "sh", temporary], data, what, locked=True)
                 command = self._command(["sh", "-c", replace, "sh", temporary, target])
                 await self._control(command, what, locked=True)
-            except BaseException:
+            except BaseException as error:
+                self._unsettled = self._unsettled or isinstance(error, asyncio.CancelledError)
                 remove = self._command(["rm", "-f", "--", temporary])
                 await _finish(
                     asyncio.ensure_future(self._run(remove, None, _CONTROL_TIMEOUT_S, 4_096))
@@ -425,14 +426,18 @@ class OpenShellSandbox(DockerSandbox):
     async def exec(self, argv: Sequence[str]) -> ExecResult:
         if not argv:
             raise SandboxError("nothing to run")
-        self._cache = None
         seconds = self.policy.exec_timeout_s
         # The CLI's own --timeout leaves the remote process running, so `timeout` enforces it.
         inner = ["timeout", "--signal=KILL", f"{seconds:g}", *self._process_limit(), *argv]
         args = self._command(inner, timeout_s=seconds + 10)
         async with in_turn(self._exec_lock):
+            self._cache = None  # under the lock, so no listing can fill it before the command
             started = time.monotonic()
-            result = await self._run(args, None, seconds + 15, self.policy.max_output_bytes)
+            try:
+                result = await self._run(args, None, seconds + 15, self.policy.max_output_bytes)
+            except BaseException:
+                self._unsettled = True
+                raise
             elapsed = time.monotonic() - started
             stderr = result.stderr.decode("utf-8", errors="replace")
             if result.timed_out:
