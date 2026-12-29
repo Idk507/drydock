@@ -199,6 +199,8 @@ uv run drydock review --github owner/name --pr 7 --post
 
 - A second agent tries to disprove each finding; only what survives is reported.
 - `--depth quick` runs one reviewer; `deep` lets the checker run code in the sandbox.
+- Reviewers follow `REVIEW.md`, `CLAUDE.md` and `AGENTS.md` (the latter two also from folders
+  above a changed file). A file the change itself edits is not used.
 - `--previous runs\<id>\review.json` reports only what is new.
 - `--post` only comments. It exits 1 if something is important or the review is incomplete.
 
