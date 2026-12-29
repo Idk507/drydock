@@ -379,6 +379,27 @@ class _Scratch(Checkout):
         return self.commit("refs/drydock/head")
 
 
+# Labels of the conflict markers, so a leftover one can be told from text that only looks alike.
+MARKERS = ("<<<<<<< pull request", "||||||| merge base", ">>>>>>> base branch")
+
+
+def merge_text(base: bytes, ours: bytes, theirs: bytes) -> tuple[bytes, bool]:
+    """A three-way merge of one file by `git merge-file`, and whether it left conflicts. It works
+    on three temporary files of our own: no repository, hook or attribute is involved."""
+    with TemporaryDirectory(prefix="drydock-merge-", ignore_cleanup_errors=True) as folder:
+        root = Path(folder)
+        for name, data in (("ours", ours), ("base", base), ("theirs", theirs)):
+            (root / name).write_bytes(data)
+        labels = [part for mark in MARKERS for part in ("-L", mark.split(" ", 1)[1])]
+        done = _Scratch(root)._exec(
+            ("merge-file", "-p", *labels, "ours", "base", "theirs"), READ_TIMEOUT_S
+        )
+        # The exit code counts the conflicts; an error is negative, which shows as over 127.
+        if not 0 <= done.returncode <= 127:
+            raise GitError("git could not merge the file (is it binary?)")
+        return done.stdout, done.returncode > 0
+
+
 def pull_head_archive(url: str, number: int, sha: str, token: str = "") -> bytes:
     """The files of pull request `number`'s head, which must be `sha`, as `Checkout.archive` gives
     them. Fetched into a temporary folder: no checkout of the user's is read or changed."""

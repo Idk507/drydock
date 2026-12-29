@@ -37,12 +37,22 @@ class StopRequested(FrozenModel):
     user: str
 
 
+class TaskRequested(FrozenModel):
+    """A review arrived, or a PR changed and may now conflict. The run reads GitHub itself."""
+
+    kind: Literal["task"] = "task"
+    number: int
+    head_sha: str
+    task: Literal["reviews", "conflicts"]
+
+
 class Ignored(FrozenModel):
     kind: Literal["ignored"] = "ignored"
     reason: str
 
 
-Action = CiFailed | StopRequested | Ignored
+Job = CiFailed | TaskRequested
+Action = Job | StopRequested | Ignored
 
 
 def is_stop_command(body: str) -> bool:
@@ -74,7 +84,12 @@ def actions(event: str, payload: Mapping[str, Any], repo: str) -> tuple[Action, 
             return _check_run(payload)
         if event == "issue_comment":
             return (_comment(payload),)
-        # `pull_request` needs no work: each run reads the PR's current state itself.
+        if event == "pull_request_review" and payload["action"] == "submitted":
+            return (_task(payload, "reviews", payload["review"]),)
+        if event == "pull_request_review_comment" and payload["action"] == "created":
+            return (_task(payload, "reviews", payload["comment"]),)
+        if event == "pull_request" and payload["action"] in ("opened", "reopened", "synchronize"):
+            return (_task(payload, "conflicts"),)
         return (Ignored(reason="nothing to do"),)
     except (KeyError, TypeError, AttributeError, ValueError):
         return (Ignored(reason="unexpected payload"),)
@@ -100,6 +115,22 @@ def _check_run(payload: Mapping[str, Any]) -> tuple[Action, ...]:
     )
     # GitHub lists no pull requests for a check on a fork's commit.
     return found or (Ignored(reason="no pull request from this repository"),)
+
+
+def _task(
+    payload: Mapping[str, Any],
+    task: Literal["reviews", "conflicts"],
+    written: Mapping[str, Any] | None = None,
+) -> Action:
+    if written is not None:
+        body = written.get("body") or ""
+        if written["user"]["type"] == "Bot" or body.startswith(MARKER):
+            return Ignored(reason="from a bot or from Drydock")
+        if is_stop_command(body):
+            number = payload["pull_request"]["number"]
+            return StopRequested(number=number, user=written["user"]["login"])
+    pull = payload["pull_request"]
+    return TaskRequested(number=pull["number"], head_sha=pull["head"]["sha"], task=task)
 
 
 def _comment(payload: Mapping[str, Any]) -> Action:
@@ -129,6 +160,36 @@ def pushed_comment(
         f"{files}\n\n{safe_markdown(fix.rationale, secrets)}\n\n"
         f"**Tests that failed before and pass now** (in Drydock's sandbox)\n\n{tests}\n\n"
         f"**How to undo**\n\n```\ngit pull\ngit revert {commit}\ngit push\n```\n\n"
+        "To stop Drydock on this pull request, someone with write access comments "
+        "`@drydock stop` on a line of its own.\n\n_Read the diff before merging._"
+    )
+
+
+def addressed_comment(commit: str, fix: Attempt, count: int, secrets: tuple[str, ...] = ()) -> str:
+    files = "\n".join(f"- {safe_markdown(c.path, secrets)}" for c in fix.changes)
+    return (
+        f"{MARKER}\n**Drydock Steward pushed `{commit[:12]}` to address {count} review "
+        f"comment(s).**\n\n{files}\n\n{safe_markdown(fix.rationale, secrets)}\n\n"
+        "The tests that passed before still pass in Drydock's sandbox. That does not show the "
+        f"comments were understood: please check.\n\n{_undo(f'git revert {commit}')}"
+    )
+
+
+def merged_comment(
+    commit: str, base: str, resolved: Sequence[str], secrets: tuple[str, ...] = ()
+) -> str:
+    listed = "\n".join(f"- {safe_markdown(p, secrets)}" for p in resolved)
+    how = f"Conflicts resolved by a model in:\n\n{listed}" if resolved else "No conflicts by hand."
+    return (
+        f"{MARKER}\n**Drydock Steward merged `{safe_markdown(base, secrets)}` into this branch "
+        f"(`{commit[:12]}`).**\n\n{how}\n\nThe tests passed on the merged code in Drydock's "
+        f"sandbox.\n\n{_undo(f'git revert -m 1 {commit}')}"
+    )
+
+
+def _undo(command: str) -> str:
+    return (
+        f"**How to undo**\n\n```\ngit pull\n{command}\ngit push\n```\n\n"
         "To stop Drydock on this pull request, someone with write access comments "
         "`@drydock stop` on a line of its own.\n\n_Read the diff before merging._"
     )

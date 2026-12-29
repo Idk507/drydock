@@ -493,3 +493,15 @@ def test_resume_needs_a_saved_run(
     result = runner.invoke(cli.app, [*_fix_args(tmp_path, "it breaks"), "--resume", run_id])
 
     assert result.exit_code != 0 and "no saved run" in result.output
+
+
+def test_an_mcp_config_inside_the_repository_is_refused(tmp_path: Path) -> None:
+    config = tmp_path / "mcp.json"
+    config.write_text('{"servers": []}', encoding="utf-8")
+
+    result = runner.invoke(
+        cli.app, ["ask", "q", "--repo", str(tmp_path), "--mcp-config", str(config)]
+    )
+
+    assert result.exit_code != 0
+    assert "must not come from the target repository" in result.output

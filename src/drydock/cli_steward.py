@@ -12,14 +12,14 @@ from contextlib import asynccontextmanager, suppress
 from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Annotated, Never
+from typing import Annotated, Never, cast, get_args
 
 import structlog
 import typer
 from pydantic import SecretStr, ValidationError
 from structlog.typing import EventDict
 
-from drydock.agents.steward import CiFailed
+from drydock.agents.steward import CiFailed, Job
 from drydock.config import ConfigError, Settings
 from drydock.core.hooks import default_hooks
 from drydock.core.subagent import MeteredSpawner
@@ -28,12 +28,13 @@ from drydock.integrations.github_api import GitHub, GitHubError
 from drydock.llm.client import LLMError
 from drydock.llm.factory import create_client
 from drydock.llm.pricing import cost_text
+from drydock.pipelines.conflicts import Checkout, Overlay
 from drydock.pipelines.fix_ci import CiReport
 from drydock.pipelines.steward_pr import (
-    Checkout,
     PushFailed,
     StewardResult,
     StewardState,
+    Task,
     sandbox_checkout,
     steward_pr,
 )
@@ -119,14 +120,13 @@ class _Run:
         """`sandbox_checkout`, in the base branch's dependency image if one is already built."""
 
         @asynccontextmanager
-        async def checkout(sha: str) -> AsyncIterator[ExecSandbox]:
+        async def checkout(sha: str, overlay: Overlay | None = None) -> AsyncIterator[ExecSandbox]:
             policy = self.policy
             if self.find_image:
                 image = await _deps_image(github, number, warn)
                 policy = policy.model_copy(update={"image": image})
-            async with sandbox_checkout(github, policy, backend=self.settings.sandbox)(
-                sha
-            ) as sandbox:
+            make = sandbox_checkout(github, policy, backend=self.settings.sandbox)
+            async with make(sha, overlay) if overlay else make(sha) as sandbox:
                 yield sandbox
 
         return checkout
@@ -139,6 +139,7 @@ class _Run:
         log: str = "",
         check_run_id: int = 0,
         warn: Callable[[str], None] | None = None,
+        task: Task = "ci",
     ) -> tuple[StewardResult, str, Path | None]:
         """One run with its own budget, what it cost, and where its patch was saved."""
         warn = warn or (lambda why: structlog.get_logger("drydock.steward").warning(why))
@@ -162,6 +163,7 @@ class _Run:
                     head_sha=head_sha,
                     log=log,
                     secrets=self.secrets,
+                    task=task,
                 )
             except PushFailed as error:  # the fix is paid for: don't lose it
                 kept = _save_patch(self.run_dir, number, error.report)
@@ -182,16 +184,28 @@ def steward(
     ] = False,
     log_file: Annotated[Path | None, typer.Option("--log-file", help="The CI output")] = None,
     image: Annotated[str, typer.Option(help=_IMAGE_HELP)] = "",
+    task: Annotated[
+        str,
+        typer.Option(
+            help="auto (conflicts, else review comments, else CI), ci, reviews, conflicts"
+        ),
+    ] = "auto",
 ) -> None:
-    """Fix a pull request's failing tests in a sandbox. Without --push nothing is written to
-    GitHub: the patch is only saved."""
+    """Fix a pull request's failing tests, address its review comments or merge its base branch,
+    in a sandbox. Without --push nothing is written to GitHub: the patch is only saved."""
     try:
         log = log_file.read_text(encoding="utf-8-sig", errors="replace") if log_file else ""
     except OSError as error:
         _fail(f"can't read the log file: {error}")
+    if task not in get_args(Task):
+        _fail(f"--task must be one of: {', '.join(get_args(Task))}")
+    if log and task == "auto":
+        task = "ci"
     run = _Run(github, image, push=push)
     try:
-        work = run.steward(pr, log=log, warn=lambda why: typer.echo(why, err=True))
+        work = run.steward(
+            pr, log=log, warn=lambda why: typer.echo(why, err=True), task=cast(Task, task)
+        )
         result, cost, saved = asyncio.run(work)
     except (LLMError, GitHubError, SandboxError, ValidationError, OSError, TimeoutError) as error:
         _fail(redact(str(error) or "the run took too long", run.secrets))
@@ -219,7 +233,7 @@ def steward_serve(
     port: Annotated[int, typer.Option(min=1, max=65535)] = 8787,
     image: Annotated[str, typer.Option(help=_IMAGE_HELP)] = "",
 ) -> None:
-    """Receive GitHub webhooks and fix failing CI on pull requests. See docs/GITHUB_APP.md."""
+    """Receive GitHub webhooks and look after pull requests. See docs/GITHUB_APP.md."""
     try:
         import uvicorn
 
@@ -238,13 +252,18 @@ def steward_serve(
         async with GitHub(github, run.settings.github_token) as hub:
             return await hub.permission(user)
 
-    async def job(event: CiFailed) -> None:
-        result, cost, saved = await run.steward(
-            event.number,
-            head_sha=event.head_sha,
-            log=event.log,
-            check_run_id=event.check_run_id,
-        )
+    async def job(event: Job) -> None:
+        if isinstance(event, CiFailed):
+            result, cost, saved = await run.steward(
+                event.number,
+                head_sha=event.head_sha,
+                log=event.log,
+                check_run_id=event.check_run_id,
+            )
+        else:
+            result, cost, saved = await run.steward(
+                event.number, head_sha=event.head_sha, task=event.task
+            )
         log.info(
             "steward_done",
             pull=event.number,

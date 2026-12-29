@@ -1,12 +1,14 @@
 """Run several fixers side by side, each in its own copy, and check what each one changed."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 
 from drydock.agents.fixer import Patch, fixer_spec, writing_tools
+from drydock.core.agent import AgentSpec
 from drydock.core.fanout import fan_out
 from drydock.core.plugins import NO_PLUGINS, Plugins
 from drydock.core.subagent import Spawner
 from drydock.core.tools import Tool, ToolRegistry
+from drydock.pipelines.guidance import agent_guidance
 from drydock.pipelines.runners import get_runner
 from drydock.pipelines.verify import Attempt, Baseline, verify
 from drydock.sandbox.base import ExecSandbox
@@ -27,6 +29,8 @@ async def run_fixers(
     baseline: Baseline,
     test_paths: Sequence[str],
     *,
+    spec_for: Callable[[str], AgentSpec] | None = None,
+    check: Callable[[str, Mapping[str, str]], Awaitable[Attempt]] | None = None,
     hints: Sequence[str],
     max_parallel: int,
     spent: Callable[[float], None],
@@ -34,9 +38,14 @@ async def run_fixers(
     stopped: list[str] | None = None,
     plugins: Plugins = NO_PLUGINS,
     feature: bool = False,
+    guidance: bool = True,
 ) -> tuple[Attempt, ...]:
-    """One attempt per hint, in order. `base` holds the unfixed code and the failing tests."""
+    """One attempt per hint, in order. `base` holds the unfixed code and the failing tests.
+    With `guidance`, fixers also see its CLAUDE.md / AGENTS.md: pass False unless `base` is a
+    commit the user trusts enough to take advice from."""
     runner = get_runner(baseline.runner)
+    if guidance and (notes := await agent_guidance(base)):
+        task = f"{task}\n\n{spawner.tracer.redact(notes)}"
 
     def protected(path: str) -> bool:
         return plugins.protects(path) or runner.protects(path)
@@ -53,8 +62,12 @@ async def run_fixers(
                 *extra_tools,
             ]
             added = plugins.fixers.get(hint)
-            approach, skills = (added.approach, added.skills) if added else (None, ())
-            spec = fixer_spec(hint, approach, skills, feature=feature)
+            if spec_for:
+                spec = spec_for(hint)
+            elif added:
+                spec = fixer_spec(hint, added.approach, added.skills, feature=feature)
+            else:
+                spec = fixer_spec(hint, feature=feature)
             registry = ToolRegistry(tools)
             result = await spawner.spawn(spec, task, tools=registry, output_type=Patch)
             spent(result.cost_usd)  # counted even if checking the patch fails
@@ -70,7 +83,10 @@ async def run_fixers(
         finally:
             await workspace.close()
         # A fixer that ran out of turns may still have a good patch.
-        checked = await verify(base, hint, changes, test_paths, baseline, spawner.caps)
+        if check:  # a task with no failing test to judge by
+            checked = await check(hint, changes)
+        else:
+            checked = await verify(base, hint, changes, test_paths, baseline, spawner.caps)
         why = result.output.rationale if result.output else result.summary
         return checked.model_copy(update={"rationale": why})
 

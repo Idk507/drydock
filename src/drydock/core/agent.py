@@ -23,6 +23,7 @@ from typing import Any
 from pydantic import NonNegativeFloat, PositiveInt, ValidationError
 
 from drydock.config import ModelTier
+from drydock.core.compact import compact, drop_provider_blocks
 from drydock.core.messages import (
     AgentResult,
     FrozenModel,
@@ -66,6 +67,8 @@ class AgentSpec(FrozenModel):
     max_usd: NonNegativeFloat = 0.5
     # A second budget, because models without a price cost "0.0".
     max_total_tokens: PositiveInt = 300_000
+    # Above this, old tool results are cut from the conversation (core/compact.py).
+    max_context_chars: PositiveInt = 240_000
     skills: tuple[str, ...] = ()  # guides it may load; the Spawner offers them
 
 
@@ -161,8 +164,11 @@ class _Run[T: FrozenModel]:
                     self.messages.append(Message(role="user", text=last))
                 # Being told isn't always enough: take the other tools away too.
                 if not self.agent._plain_answer:
+                    if not self.wrapping_up:  # thinking is bound to the tool list too
+                        drop_provider_blocks(self.messages)
                     self.wrapping_up = True
                     offered = [d for d in definitions if d.name == SUBMIT_TOOL]
+            self._compact()
             try:
                 response = await self._ask(offered)
             except LLMError as error:
@@ -225,6 +231,15 @@ class _Run[T: FrozenModel]:
                 else f"Finish by calling the {SUBMIT_TOOL} tool."
             )
             self.messages.append(Message(role="user", text=nudge))
+
+    def _compact(self) -> None:
+        cut = compact(self.messages, limit=self.spec.max_context_chars)
+        if not cut:
+            return
+        self.seen.clear()  # a repeated call is how the model gets a removed result back
+        self.agent._tracer.event(
+            "context_compacted", agent=self.spec.name, turn=self.turns, results_cut=cut
+        )
 
     async def _ask(self, definitions: list[ToolDefinition]) -> LLMResponse:
         attempt = 0

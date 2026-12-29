@@ -8,8 +8,9 @@ import asyncio
 import re
 import sys
 import unicodedata
-from collections.abc import Coroutine, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Coroutine, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -38,6 +39,13 @@ from drydock.eval.run import CaseResult, WebFactory, evaluate, summary
 from drydock.eval.seeded_bugs import CASES, SeededBug
 from drydock.integrations.github_api import GitHub, GitHubError
 from drydock.integrations.local_git import GITHUB, GitError, pull_head_archive
+from drydock.integrations.mcp_client import (
+    McpError,
+    McpServerConfig,
+    connect_mcp,
+    load_server_configs,
+    offered_to,
+)
 from drydock.integrations.tavily_client import TavilyClient
 from drydock.llm.client import LLMClient, LLMError
 from drydock.llm.factory import create_client
@@ -79,6 +87,14 @@ ReportOption = Annotated[
     typer.Option("--report", help="Write an HTML report here, with .json and .csv beside it"),
 ]
 
+McpOption = Annotated[
+    Path | None,
+    typer.Option(
+        "--mcp-config",
+        help="A JSON file of MCP servers you trust, outside --repo. They run on this machine",
+    ),
+]
+
 app = typer.Typer(no_args_is_help=True, add_completion=False)
 register_steward(app)
 register_ship(app)
@@ -98,6 +114,7 @@ def ask(
     tier: Annotated[str, typer.Option(help="fast, standard or strong")] = "standard",
     max_turns: Annotated[int, typer.Option(min=1, max=50)] = 12,
     max_usd: Annotated[float, typer.Option(min=0.0)] = 0.50,
+    mcp_config: McpOption = None,
 ) -> None:
     """Answer a question about a repository, citing files and lines. The repository is read
     from a copy inside a sandbox; what the model reads is sent to your LLM provider."""
@@ -108,6 +125,7 @@ def ask(
         _fail("--tier must be fast, standard or strong")
     if not repo.is_dir():
         _fail(f"not a directory: {repo}")
+    servers = _mcp_servers(mcp_config, repo)
     try:
         settings = Settings()
         client = create_client(settings)
@@ -139,9 +157,10 @@ def ask(
                 spec,
                 exclude=[settings.runs_dir],
                 backend=settings.sandbox,
+                servers=servers,
             )
         )
-    except (LLMError, SandboxError, OSError) as error:
+    except (LLMError, SandboxError, McpError, OSError) as error:
         _fail(redact(str(error), secrets))
     _report(result, tracer, secrets)
 
@@ -155,11 +174,13 @@ async def _ask(
     *,
     exclude: list[Path],
     backend: SandboxBackend,
+    servers: Sequence[McpServerConfig] = (),
 ) -> AgentResult[Answer]:
     sandbox = await create_sandbox(repo, policy, backend=backend, exclude=exclude)
     try:
         tools = ToolRegistry([*fs_tools(sandbox), *search_tools(sandbox)])
-        return await spawner.spawn(spec, question, tools=tools, output_type=Answer)
+        async with _with_mcp(spawner, servers) as spawner:
+            return await spawner.spawn(spec, question, tools=tools, output_type=Answer)
     finally:
         await sandbox.close()
 
@@ -200,6 +221,7 @@ def fix(
     no_memory: Annotated[
         bool, typer.Option("--no-memory", help="Neither use nor save what earlier runs learned")
     ] = False,
+    mcp_config: McpOption = None,
     max_usd: Annotated[float | None, typer.Option(help="Budget for the whole run")] = None,
     max_minutes: Annotated[float | None, typer.Option(help="Time for the whole run")] = None,
     max_patch_files: Annotated[int | None, typer.Option(help="Most files a fix may change")] = None,
@@ -229,6 +251,7 @@ def fix(
         plugins = load_plugins(plugin or (), repo=repo, reserved_hints=HINTS)
     except ValueError as error:
         _fail(str(error))
+    servers = _mcp_servers(mcp_config, repo)
     flags = {
         "run_max_usd": max_usd,
         "run_max_minutes": max_minutes,
@@ -284,11 +307,12 @@ def fix(
                         memory=memory,
                         keep=kept,
                         backend=settings.sandbox,
+                        servers=servers,
                     ),
                     settings.run_max_minutes,
                 )
             )
-        except (LLMError, SandboxError, OSError) as error:
+        except (LLMError, SandboxError, McpError, OSError) as error:
             _fail(redact(str(error), secrets))
 
         reason = _printable(redact(report.reason, secrets))
@@ -423,6 +447,7 @@ async def _fix(
     memory: Memory | None = None,
     keep: list[DockerSandbox] | None = None,
     backend: SandboxBackend,
+    servers: Sequence[McpServerConfig] = (),
 ) -> FixReport:
     """With `keep`, a verified fix also leaves an untouched copy of the code there, for the
     caller to review on and close."""
@@ -431,9 +456,10 @@ async def _fix(
     try:
         if keep is not None:
             keep.append(await sandbox.snapshot())  # before any agent can change it
-        report = await fix_issue(
-            issue, sandbox, spawner, board, web=web, plugins=plugins, memory=memory
-        )
+        async with _with_mcp(spawner, servers) as tooled:
+            report = await fix_issue(
+                issue, sandbox, tooled, board, web=web, plugins=plugins, memory=memory
+            )
         verified = report.stage == "VERIFIED"
         return report
     finally:
@@ -735,6 +761,31 @@ def _as_depth(depth: str) -> Depth:
         if depth == known:
             return known
     _fail("--depth must be quick, standard or deep")
+
+
+def _mcp_servers(path: Path | None, repo: Path) -> tuple[McpServerConfig, ...]:
+    """Only those some agent was chosen for: no process is started for nothing."""
+    if path is None:
+        return ()
+    try:
+        servers = load_server_configs(path, target_repo=repo)
+    except McpError as error:
+        _fail(str(error))
+    for server in servers:
+        if not server.agents:
+            typer.echo(f"Note: MCP server {server.name!r} lists no agents; not started", err=True)
+    return tuple(server for server in servers if server.agents)
+
+
+@asynccontextmanager
+async def _with_mcp[S: Spawner](spawner: S, servers: Sequence[McpServerConfig]) -> AsyncIterator[S]:
+    """The spawner, offering the servers' tools while the block runs. The copy shares the
+    original's tallies."""
+    if not servers:
+        yield spawner
+        return
+    async with connect_mcp(servers, tracer=spawner.tracer) as tools:
+        yield replace(spawner, extra_tools=offered_to(tools))
 
 
 def _metered(client: LLMClient, tracer: Tracer, settings: Settings) -> MeteredSpawner:

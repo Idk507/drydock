@@ -13,7 +13,10 @@ trust, and don't give their tools to an agent that reads hostile text unless tha
 config file, and one inside the target repository is refused, as is a command that lives there
 or that would be looked up by name (Windows searches the current folder first).
 
-    {"servers": [{"name": "docs", "command": "C:/tools/docs-mcp.exe", "args": [], "env": {}}]}
+A server's tools go only to the agents its `agents` list names ("fixer" covers every fixer).
+
+    {"servers": [{"name": "docs", "command": "C:/tools/docs-mcp.exe", "args": [], "env": {},
+                  "agents": ["fixer", "ask"]}]}
 """
 
 import asyncio
@@ -60,6 +63,7 @@ class McpServerConfig(FrozenModel):
     # Added to the SDK's short list of safe variables; Drydock's keys are not passed on.
     env: Mapping[str, str] = Field(default_factory=dict)
     timeout_s: PositiveFloat = DEFAULT_TIMEOUT_S
+    agents: tuple[str, ...] = ()  # who is offered its tools; empty means nobody
 
     @field_validator("name")
     @classmethod
@@ -112,11 +116,27 @@ class McpTool(Tool):
     """A `Tool` whose input schema is the server's, not one built from a Python model."""
 
     input_schema: Mapping[str, Any] = field(kw_only=True)
+    agents: tuple[str, ...] = field(default=(), kw_only=True)
 
     def definition(self) -> ToolDefinition:
         return ToolDefinition(
             name=self.name, description=self.description, input_schema=self.input_schema
         )
+
+
+def offered_to(tools: Sequence[Tool]) -> Callable[[str], list[Tool]]:
+    """For `Spawner.extra_tools`: the MCP tools the agent of that name was chosen for. A name
+    in the config matches the agent itself and its variants ("fixer" -> "fixer-minimal")."""
+
+    def pick(agent: str) -> list[Tool]:
+        return [
+            item
+            for item in tools
+            if isinstance(item, McpTool)
+            and any(agent == name or agent.startswith(f"{name}-") for name in item.agents)
+        ]
+
+    return pick
 
 
 def stdio_client_for(config: McpServerConfig) -> Client:
@@ -191,6 +211,7 @@ def _wrap(client: Client, config: McpServerConfig, info: McpToolInfo) -> McpTool
             function=_caller(client, config, info.name),
             timeout_s=config.timeout_s,
             input_schema=_clean(schema),
+            agents=config.agents,
         )
         tool.definition()  # checks the name's length and that the schema is an object
     except ValidationError:
@@ -244,5 +265,6 @@ __all__ = [
     "McpTool",
     "connect_mcp",
     "load_server_configs",
+    "offered_to",
     "stdio_client_for",
 ]

@@ -1,4 +1,5 @@
-"""CI is red on a pull request: fix it in a sandbox and push one commit to its branch.
+"""Look after a pull request: fix red CI, address review comments, or merge the base branch in.
+Each is done in a sandbox and ends in one commit on the PR's branch.
 
 Pushing happens only when asked for (`push=True`); otherwise the run writes nothing to GitHub.
 Attempts are counted and saved before any work, so a crash or a repeated event can't loop.
@@ -9,28 +10,39 @@ import asyncio
 import io
 import os
 import tarfile
-from collections.abc import AsyncIterator, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from drydock.agents.steward import is_stop_command, may_command, pushed_comment
+from drydock.agents.steward import (
+    MARKER,
+    addressed_comment,
+    is_stop_command,
+    may_command,
+    merged_comment,
+    pushed_comment,
+)
 from drydock.config import SandboxBackend
 from drydock.core.messages import FrozenModel
 from drydock.core.subagent import Spawner
 from drydock.core.trace import key_like, redact
 from drydock.integrations.github_api import (
     MAX_LISTED_ITEMS,
+    Comment,
     FileUpdate,
     GitHub,
     GitHubError,
     PullState,
     PushCancelled,
+    ReviewNote,
 )
+from drydock.pipelines.conflicts import Checkout, MergePlan, Overlay, resolve_conflicts
 from drydock.pipelines.fix_ci import CiReport, fix_ci
+from drydock.pipelines.review_comments import MAX_NOTES, address_reviews
 from drydock.sandbox.base import ExecSandbox, SandboxError, relative_parts
 from drydock.sandbox.policy import SandboxPolicy
 from drydock.sandbox.select import create_sandbox
@@ -42,8 +54,9 @@ MAX_REMEMBERED = 1_000
 MAX_UNPACKED_BYTES = 200_000_000
 MAX_UNPACKED_FILES = 20_000
 
-# A commit id in, a sandbox holding that commit out.
-Checkout = Callable[[str], AbstractAsyncContextManager[ExecSandbox]]
+MERGEABLE_POLLS = 5
+# "auto": conflicts first (CI does not run on a conflicted PR), then reviews, then CI.
+Task = Literal["auto", "ci", "reviews", "conflicts"]
 Outcome = Literal["PUSHED", "DRY_RUN", "NOT_FIXED", "SKIPPED"]
 STOPPED = "stopped with @drydock stop"
 
@@ -69,6 +82,7 @@ class _PullRecord(BaseModel):
     heads: list[str] = Field(default_factory=list)
     attempts: dict[str, int] = Field(default_factory=dict)
     push_failures: int = 0
+    handled: list[str] = Field(default_factory=list)  # review comments already addressed
 
 
 class _Record(BaseModel):
@@ -131,6 +145,16 @@ class StewardState:
         self._save(record)
         return True
 
+    def handled(self, key: str) -> frozenset[str]:
+        record = self._load().pulls.get(key)
+        return frozenset(record.handled if record else ())
+
+    def handle(self, key: str, notes: Sequence[str]) -> None:
+        record = self._load()
+        pull = record.pulls.setdefault(key, _PullRecord())
+        pull.handled = [*pull.handled, *notes][-MAX_REMEMBERED:]
+        self._save(record)
+
     def seen(self, delivery: str) -> bool:
         return delivery in self._load().deliveries
 
@@ -156,11 +180,13 @@ def pull_key(repo: str, number: int) -> str:
 
 
 async def stop_reason(github: GitHub, number: int) -> str:
-    """Why the PR's comments forbid a run, or "". A `@drydock stop` from someone who may push is
-    read from GitHub, so one sent while no webhook server was listening still counts."""
+    """Why the PR's comments and reviews forbid a run, or "". A `@drydock stop` from someone who
+    may push is read from GitHub, so one sent while no webhook server was listening still counts."""
     comments = await github.comments(number)
+    reviewed = await github.review_notes(number, everything=True)
     writers: dict[str, bool] = {}
-    for comment in comments:
+    written: list[Comment | ReviewNote] = [*comments, *reviewed]
+    for comment in written:
         if comment.bot or not is_stop_command(comment.body):
             continue
         if comment.user not in writers:
@@ -168,9 +194,25 @@ async def stop_reason(github: GitHub, number: int) -> str:
         if writers[comment.user]:
             return STOPPED
     # The oldest come first, so a recent stop could be among those not read.
-    if len(comments) >= MAX_LISTED_ITEMS:
+    if max(len(comments), len(reviewed)) >= MAX_LISTED_ITEMS:
         return "too many comments to be sure nobody said stop"
     return ""
+
+
+async def waiting_notes(github: GitHub, number: int, done: frozenset[str]) -> list[ReviewNote]:
+    """Review comments from people who may push that have not been addressed, oldest first."""
+    writers: dict[str, bool] = {}
+    found: list[ReviewNote] = []
+    for note in await github.review_notes(number):
+        if note.id in done or note.bot or note.body.startswith(MARKER):
+            continue
+        if not note.body.strip() or is_stop_command(note.body):
+            continue
+        if note.user not in writers:
+            writers[note.user] = may_command(await github.permission(note.user))
+        if writers[note.user]:
+            found.append(note)
+    return found[:MAX_NOTES]
 
 
 def refusal(pull: PullState, repo: str) -> str:
@@ -195,8 +237,10 @@ async def steward_pr(
     head_sha: str = "",
     log: str = "",
     secrets: tuple[str, ...] = (),
+    task: Task = "ci",
+    poll_s: float = 3.0,
 ) -> StewardResult:
-    """`head_sha` is the commit whose CI failed; empty means the PR's current head."""
+    """`head_sha` is the commit an event was about; empty means the PR's current head."""
     key = pull_key(github.repo, number)
     mode = "push" if push else "dry"
 
@@ -215,21 +259,73 @@ async def steward_pr(
         return StewardResult(outcome="SKIPPED", reason="the branch has moved past that commit")
     if why := await stopped():
         return StewardResult(outcome="SKIPPED", reason=why)
-    if why := state.claim(key, pull.head_sha, mode):
+
+    notes: list[ReviewNote] = []
+    if task in ("auto", "conflicts"):
+        for _ in range(MERGEABLE_POLLS):  # GitHub works it out after a push
+            if pull.mergeable is not None:
+                break
+            await asyncio.sleep(poll_s)
+            pull = await github.pull_state(number)
+        if pull.mergeable is False:
+            task = "conflicts"
+        elif task == "conflicts":
+            why = "it does not conflict with its base branch"
+            if pull.mergeable is None:
+                why = "GitHub has not said yet whether it conflicts"
+            return StewardResult(outcome="SKIPPED", reason=why)
+    if task in ("auto", "reviews"):
+        notes = await waiting_notes(github, number, state.handled(key))
+        if task == "reviews" and not notes:
+            why = "no review comments from someone with write access are waiting"
+            return StewardResult(outcome="SKIPPED", reason=why)
+        task = "reviews" if notes else "ci"
+
+    base_sha = ""
+    what = pull.head_sha  # one attempt per thing to do
+    if task == "conflicts":
+        base_sha = await github.branch_tip(pull.base_ref) or ""
+        if not base_sha:
+            return StewardResult(outcome="SKIPPED", reason="the base branch is gone")
+        what = f"conflicts:{pull.head_sha}:{base_sha}"
+    elif task == "reviews":
+        newest = ",".join(sorted(n.id for n in notes))
+        what = f"reviews:{pull.head_sha}:{newest}"
+    if why := state.claim(key, what, mode):
         return StewardResult(outcome="SKIPPED", reason=why)
 
-    async with checkout(pull.head_sha) as sandbox:
-        report = await fix_ci(sandbox, spawner, log=redact(log, secrets))
-    if report.outcome in ("NOTHING_FAILS", "MISSING_DEPENDENCIES"):  # no model was called
+    plan: MergePlan | None = None
+    if task == "conflicts":
+        report, plan = await resolve_conflicts(
+            github, pull.head_sha, base_sha, checkout=checkout, spawner=spawner
+        )
+        if plan is None:  # no model was called
+            state.refund(key, mode)
+            return StewardResult(outcome="NOT_FIXED", reason=report.reason, report=report)
+    else:
+        async with checkout(pull.head_sha) as sandbox:
+            if task == "reviews":
+                report = await address_reviews(sandbox, spawner, notes)
+            else:
+                report = await fix_ci(sandbox, spawner, log=redact(log, secrets))
+    # No model was called.
+    if report.outcome in ("NOTHING_FAILS", "MISSING_DEPENDENCIES") or (
+        task == "reviews" and report.outcome == "CANNOT_JUDGE"
+    ):
         state.refund(key, mode)
         return StewardResult(outcome="SKIPPED", reason=report.reason, report=report)
-    if report.outcome != "VERIFIED" or report.fix is None:
+    # A merge git could do alone has no fix to show.
+    if report.outcome != "VERIFIED" or (report.fix is None and plan is None):
         return StewardResult(outcome="NOT_FIXED", reason=report.reason, report=report)
 
-    files = [FileUpdate(path=c.path, before=c.before, after=c.after) for c in report.fix.changes]
+    changes = report.fix.changes if report.fix else ()
+    files = [FileUpdate(path=c.path, before=c.before, after=c.after) for c in changes]
     for update in files:
         # Compared by value, so swapping one key for another is caught too.
-        if key_like(update.after, secrets) - key_like(update.before or "", secrets):
+        known = update.before or ""
+        if plan:
+            known += plan.theirs.get(update.path, "")
+        if key_like(update.after, secrets) - key_like(known, secrets):
             why = f"{update.path} would add something that looks like a key"
             return StewardResult(outcome="NOT_FIXED", reason=why, report=report)
     if not push:
@@ -239,13 +335,31 @@ async def steward_pr(
         return StewardResult(outcome="SKIPPED", reason=why, report=report)
 
     try:
-        commit = await github.push_to_pr(
-            number,
-            expected_head=pull.head_sha,
-            message="fix: make failing tests pass\n\nPushed by Drydock Steward.",
-            files=files,
-            veto=stopped,  # a stop may arrive while the commit is being built
-        )
+        if plan:
+            commit = await github.push_merge(
+                number,
+                expected_head=pull.head_sha,
+                base_sha=base_sha,
+                base_ref=pull.base_ref,
+                message=f"Merge {pull.base_ref} into {pull.head_ref}\n\nBy Drydock Steward.",
+                entries=plan.entries,
+                files={**plan.merged, **{u.path: u.after for u in files}},
+                modes=plan.modes,
+                veto=stopped,
+            )
+        else:
+            subject = (
+                "fix: address review comments"
+                if task == "reviews"
+                else "fix: make failing tests pass"
+            )
+            commit = await github.push_to_pr(
+                number,
+                expected_head=pull.head_sha,
+                message=f"{subject}\n\nPushed by Drydock Steward.",
+                files=files,
+                veto=stopped,  # a stop may arrive while the commit is being built
+            )
     except PushCancelled as error:
         return StewardResult(outcome="SKIPPED", reason=str(error), report=report)
     except GitHubError as error:
@@ -254,12 +368,21 @@ async def steward_pr(
             raise PushFailed(why, error.status, report) from error
         counted = (
             "this attempt was not counted"
-            if state.push_failed(key, pull.head_sha)
+            if state.push_failed(key, what)
             else f"this attempt was counted: {MAX_PUSH_FAILURES} failed pushes already were not"
         )
         why = f"{error} (the verified fix was not pushed; {counted})"
         raise PushFailed(why, error.status, report) from error
-    body = pushed_comment(commit, report.fix, report.failing, secrets)
+
+    if task == "reviews":
+        assert report.fix is not None
+        state.handle(key, [n.id for n in notes])
+        body = addressed_comment(commit, report.fix, len(notes), secrets)
+    elif plan:
+        body = merged_comment(commit, pull.base_ref, [u.path for u in files], secrets)
+    else:
+        assert report.fix is not None
+        body = pushed_comment(commit, report.fix, report.failing, secrets)
     try:
         await github.comment(number, body)
     except GitHubError as error:
@@ -300,16 +423,32 @@ def unpack_archive(data: bytes, destination: Path) -> None:
         raise SandboxError(f"can't read the archive: {error}") from None
 
 
+def apply_overlay(folder: Path, overlay: Overlay) -> None:
+    """Lay files over an unpacked archive, which holds no links to write through. Deletions go
+    first, so a file can become a folder."""
+    for name, data in sorted(overlay.items(), key=lambda item: item[1] is not None):
+        parts = relative_parts(name)
+        if "\\" in name or any(part != part.rstrip(". ") for part in parts):
+            raise SandboxError(f"unsafe file name: {name!r}")
+        target = folder.joinpath(*parts)
+        if data is None:
+            target.unlink(missing_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+
+
 def sandbox_checkout(
     github: GitHub, policy: SandboxPolicy, *, backend: SandboxBackend = "docker"
 ) -> Checkout:
     """The commit, downloaded from GitHub and copied into a locked-down sandbox."""
 
     @asynccontextmanager
-    async def checkout(sha: str) -> AsyncIterator[ExecSandbox]:
+    async def checkout(sha: str, overlay: Overlay | None = None) -> AsyncIterator[ExecSandbox]:
         data = await github.archive(sha)
         with TemporaryDirectory(prefix="drydock-steward-") as folder:
             await asyncio.to_thread(unpack_archive, data, Path(folder))
+            await asyncio.to_thread(apply_overlay, Path(folder), overlay or {})
             sandbox = await create_sandbox(Path(folder), policy, backend=backend)
             try:
                 yield sandbox
