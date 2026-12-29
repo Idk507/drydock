@@ -40,7 +40,15 @@ async def address_reviews(
     runner = await detect_runner(sandbox)  # before anything has run in it
     before = await best_effort_passes(sandbox, runner)
     if before is None or not before[0]:
-        why = "no test passes on the unchanged code, so a change can't be checked"
+        cause = (
+            "the tests did not report results on the unchanged code (a timeout or a crash)"
+            if before is None
+            else "no test passes on the unchanged code: every one is red"
+        )
+        why = (
+            f"{cause}, so a change can't be checked. If the sandbox image lacks what the tests "
+            "need, build one with `drydock sandbox-image` and pass it as --image"
+        )
         return CiReport(outcome="CANNOT_JUDGE", reason=why)
     required, broken = before
     blocks = [
@@ -56,24 +64,52 @@ async def address_reviews(
     async def check(hint: str, changes: Mapping[str, str]) -> Attempt:
         return await checked_change(sandbox, hint, changes, required, broken, runner, spawner.caps)
 
-    attempts = await run_fixers(
-        sandbox,
-        spawner,
-        task,
-        Baseline(passed=required, repro_failed=frozenset(), runner=runner.name),
-        (),
-        hints=("minimal",),
-        max_parallel=1,
-        spent=lambda usd: None,
-        spec_for=reviewer_reply_spec,
-        check=check,
-    )
-    winner = best(list(attempts))
+    stopped: list[str] = []
+
+    async def fix(task: str) -> Attempt:
+        (attempt,) = await run_fixers(
+            sandbox,
+            spawner,
+            task,
+            Baseline(passed=required, repro_failed=frozenset(), runner=runner.name),
+            (),
+            hints=("minimal",),
+            max_parallel=1,
+            spent=lambda usd: None,
+            spec_for=reviewer_reply_spec,
+            check=check,
+            stopped=stopped,
+        )
+        return attempt
+
+    def cut_off() -> bool:
+        return bool(stopped) and stopped[-1] in ("error", "budget")
+
+    attempts = [await fix(task)]
+    # A patch the check refused gets one more try, told why. Not one a limit or an error cut off.
+    if not attempts[0].ok and attempts[0].changed_files and not cut_off():
+        why = spawner.tracer.redact(attempts[0].reason)
+        spawner.tracer.event("review_fix_retry", reason=why)
+        again = (
+            f"{task}\n\nYour last change was rejected and discarded. Make it again so that it "
+            f"passes.\n{fenced('output', why)}"
+        )
+        attempts.append(await fix(again))
+    winner = best(attempts)
+    reason = ""
+    unfinished = winner is None and cut_off()
+    if unfinished:
+        # With no output, the rationale is the agent's own account of why it stopped.
+        summary = spawner.tracer.redact(attempts[-1].rationale)
+        reason = f"the fixer could not finish ({stopped[-1]}): {summary}"
+    elif winner is None:
+        reason = f"no change passed the checks: {attempts[-1].reason}"
     return CiReport(
         outcome="VERIFIED" if winner else "NO_VALID_FIX",
-        reason="" if winner else f"no change passed the checks: {attempts[0].reason}",
+        reason=reason,
         fix=winner,
-        attempts=attempts,
+        attempts=tuple(attempts),
+        unfinished=unfinished,
     )
 
 

@@ -126,6 +126,7 @@ async def run(
     head_sha: str = "",
     during_checkout: Any = None,
     task: Task = "ci",
+    spawner: Spawner | None = None,
 ) -> StewardResult:
     async with fake.client() as github:
 
@@ -147,7 +148,7 @@ async def run(
             github,
             4,
             checkout=checkout,
-            spawner=Spawner(client or fixer()),
+            spawner=spawner or Spawner(client or fixer()),
             state=StewardState(tmp_path / "state.json"),
             push=push,
             head_sha=head_sha,
@@ -403,3 +404,23 @@ async def test_an_unconfirmed_push_keeps_its_attempt(tmp_path: Path) -> None:
         await run(fake, tmp_path)
 
     assert (await run(fake, tmp_path)).reason == "this commit was already tried"
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {**FILES, "tests/test_app.py": "import nothing_like_this\n" + TESTS},  # missing module
+        {**FILES, "tests/test_app.py": "raise SystemExit(3)\n"},  # no results to judge
+    ],
+)
+async def test_a_commit_no_model_looked_at_can_be_rerun(
+    tmp_path: Path, files: dict[str, str]
+) -> None:
+    fake = Fake(files)
+
+    first = await run(fake, tmp_path, FakeLLMClient([]))
+    again = await run(fake, tmp_path, FakeLLMClient([]))
+
+    assert first.report is not None
+    assert first.report.outcome in ("MISSING_DEPENDENCIES", "CANNOT_JUDGE"), first
+    assert again.reason == first.reason

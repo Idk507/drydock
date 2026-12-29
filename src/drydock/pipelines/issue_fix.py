@@ -26,8 +26,9 @@ from drydock.integrations.github_api import (
 from drydock.integrations.safe_text import safe_markdown
 from drydock.pipelines.fix_issue import FixReport, fix_issue
 from drydock.pipelines.publish import describe_fix, issue_text, open_fix_pr
-from drydock.pipelines.review_fix import pr_opened, review_fix
+from drydock.pipelines.review_fix import FixReview, pr_opened, review_fix
 from drydock.pipelines.steward_pr import STOPPED, StewardState, pull_key
+from drydock.pipelines.verify import unified
 from drydock.sandbox.base import ExecSandbox
 
 MAX_REASON = 300
@@ -79,17 +80,18 @@ async def fix_from_issue(
     # The title and body as they were when the writer asked: an edit made since is not read.
     issue = Issue(number=number, title=request.title, body=request.body)
     text = issue_text(issue, [c for c in comments if not c.body.startswith(MARKER)])
-    refused = state.claim(key, sha256(text.encode()).hexdigest(), mode)
+    what = sha256(text.encode()).hexdigest()
+    refused = _about_issue(state.claim(key, what, mode))
     if refused:
         # A label and an assignment often arrive together: only a typed command gets a reply.
         if request.trigger == "comment":
-            await say(f"**Drydock did not start:** {_about_issue(refused)}.")
+            await say(f"**Drydock did not start:** {refused}.")
         return IssueResult(outcome="SKIPPED", reason=refused)
 
     run_id = new_run_id()
     board = Blackboard.open(runs_dir, run_id)
-    await say(f"**Drydock is working on this issue** (run `{run_id}`).")
     try:
+        await say(f"**Drydock is working on this issue** (run `{run_id}`).")
         base = await github.default_branch()
         tip = await github.branch_tip(base)
         if tip is None:
@@ -113,9 +115,15 @@ async def fix_from_issue(
                     await kept.close()
         if not review.passed:
             why = "found something important" if review.report.blocking else "is incomplete"
-            await say(f"**No pull request:** the fix passed its tests, but the review {why}.")
+            detail = _first_problem(review, secrets)
+            await say(
+                f"**No pull request:** the fix passed its tests, but the review {why}: {detail}"
+            )
             return IssueResult(
-                outcome="NOT_FIXED", reason=f"the review {why}", run_id=run_id, patch=patch
+                outcome="NOT_FIXED",
+                reason=f"the review {why}: {detail}",
+                run_id=run_id,
+                patch=patch,
             )
         description, _ = await describe_fix(text, report, spawner, secrets=secrets)
         if state.stopped(key) or await _stopped(github, await github.comments(number)):
@@ -131,6 +139,8 @@ async def fix_from_issue(
             description=description,
         )
     except Exception as error:
+        # Docker, the model or GitHub failed: adding the label again should work (capped).
+        state.run_failed(key, what, mode)
         # Only the kind of error: its text may quote code or output.
         try:
             await say(f"**Drydock stopped on an error** ({type(error).__name__}, run `{run_id}`).")
@@ -159,6 +169,18 @@ def _not_fixed(report: FixReport, secrets: tuple[str, ...]) -> str:
     return f"**No fix** ({report.stage}): {safe_markdown(first, secrets)}\n\n{advice}"
 
 
+def _first_problem(review: FixReview, secrets: tuple[str, ...]) -> str:
+    """The first blocking claim, else why the review is incomplete: one line, safe to post."""
+    report = review.report
+    if report.blocking:
+        found = next(f for f in (*report.findings, *report.carried) if f.severity == "important")
+        text = f"{found.path}:{found.line} {found.claim}"
+    else:
+        text = report.problems[0]
+    first = next(iter(redact(text, secrets).splitlines()), "")[:MAX_REASON]
+    return safe_markdown(first, secrets)
+
+
 def _about_issue(refused: str) -> str:
     return refused.replace("commit", "issue text").replace("pull request", "issue")
 
@@ -167,5 +189,10 @@ def _save(folder: Path, report: FixReport, run_id: str) -> Path | None:
     if report.fix is None:
         return None
     path = folder / "fix.patch"
-    path.write_text(report.fix.diff, encoding="utf-8", errors="replace", newline="\n")
+    diff = report.fix.diff
+    # With its test, so it applies as it was verified. First: see `unified` on empty files.
+    if report.repro is not None and report.test_content:
+        test, _, _ = unified({}, {report.repro.test_path: report.test_content})
+        diff = test + diff
+    path.write_text(diff, encoding="utf-8", errors="replace", newline="\n")
     return path

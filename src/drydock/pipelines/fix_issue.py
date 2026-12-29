@@ -31,7 +31,7 @@ from drydock.memory.memory import Memory
 from drydock.pipelines.fixers import run_fixers
 from drydock.pipelines.proof import is_proven, new_tag_file
 from drydock.pipelines.runners import PYTEST, TestRunner, detect_runner
-from drydock.pipelines.tidy import tidy
+from drydock.pipelines.tidy import lint_output, tidy
 from drydock.pipelines.verify import Attempt, best, measure_baseline
 from drydock.sandbox.base import ExecResult, ExecSandbox
 from drydock.tools.fs import fs_tools
@@ -211,43 +211,51 @@ async def fix_issue(
                     output_type=Repro,
                 )
             )
+            why = ""
             # Only the text given to tests.write counts, never what a command left on disk.
             if tried.test_path not in written:
-                raise _Stop(f"{tried.test_path!r} was not written with tests.write")
-            tidied, failing_lint = await tidy(base, {tried.test_path: written[tried.test_path]}, {})
-            if failing_lint:  # it is published with the fix, so it would turn CI red
-                raise _Stop(f"ruff check fails on {tried.test_path}, with no safe fix")
-            content = tidied[tried.test_path]
-            # Proven on a copy: a rejected test must not stay in `base` for the fixers.
-            proof, proven = await _prove(base, tried.test_path, runner, content)
-            if not proven:
-                why = (
-                    f"{tried.test_path} does not fail on the unfixed code "
-                    f"(exit code {proof.exit_code}):\n{format_result(proof)[-800:]}"
-                )
-                advice = (
-                    "A test body must run and fail: import what doesn't exist yet inside the "
-                    "test function, never at the top of the file."
-                )
+                why = f"{tried.test_path!r} was not written with tests.write"
+                advice = "Create a new test file with tests.write and submit that same path."
             else:
-                judgement = take(
-                    await spawner.spawn(
-                        FEATURE_JUDGE if feature else REPRO_JUDGE,
-                        f"{report_text}\n\nTest file {tried.test_path!r}:\n"
-                        f"{fenced('test', content)}\n\n"
-                        f"Its output:\n{fenced('output', format_result(proof)[-4000:])}",
-                        tools=ToolRegistry(),
-                        output_type=Judgement,
+                draft = written[tried.test_path]
+                tidied, failing_lint = await tidy(base, {tried.test_path: draft}, {})
+                content = tidied[tried.test_path]
+                if failing_lint:  # it is published with the fix, so it would turn CI red
+                    output = await lint_output(base, tried.test_path, content)
+                    why = f"ruff check fails on {tried.test_path}, with no safe fix:\n"
+                    why += spawner.tracer.redact(output)
+                    advice = "Fix everything ruff reports."
+            if not why:
+                # Proven on a copy: a rejected test must not stay in `base` for the fixers.
+                proof, proven = await _prove(base, tried.test_path, runner, content)
+                if not proven:
+                    why = (
+                        f"{tried.test_path} does not fail on the unfixed code "
+                        f"(exit code {proof.exit_code}):\n{format_result(proof)[-800:]}"
                     )
-                )
-                if judgement.matches_issue:
-                    break
-                what = "request" if feature else "bug"
-                why = f"{tried.test_path} fails, but not for this {what}: {judgement.reason}"
-                advice = (
-                    "Check each expected value by hand against what the report says, and "
-                    "test only that."
-                )
+                    advice = (
+                        "A test body must run and fail: import what doesn't exist yet inside the "
+                        "test function, never at the top of the file."
+                    )
+                else:
+                    judgement = take(
+                        await spawner.spawn(
+                            FEATURE_JUDGE if feature else REPRO_JUDGE,
+                            f"{report_text}\n\nTest file {tried.test_path!r}:\n"
+                            f"{fenced('test', content)}\n\n"
+                            f"Its output:\n{fenced('output', format_result(proof)[-4000:])}",
+                            tools=ToolRegistry(),
+                            output_type=Judgement,
+                        )
+                    )
+                    if judgement.matches_issue:
+                        break
+                    what = "request" if feature else "bug"
+                    why = f"{tried.test_path} fails, but not for this {what}: {judgement.reason}"
+                    advice = (
+                        "Check each expected value by hand against what the report says, and "
+                        "test only that."
+                    )
             if last_try:
                 raise _Stop(why)
             feedback = (

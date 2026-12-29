@@ -11,7 +11,10 @@ import pytest
 
 from drydock.agents.steward import MARKER
 from drydock.core.agent import SUBMIT_TOOL
+from drydock.core.subagent import MeteredSpawner
+from drydock.llm.client import LLMError, LLMResponse
 from drydock.llm.fake import FakeLLMClient
+from drydock.pipelines import review_comments
 from drydock.pipelines.steward_pr import Task
 
 from .test_steward_pr import HEAD, STOP, Fake, run, tarball
@@ -96,9 +99,13 @@ class Repo(Fake):
         return {path: body for _, path, body in self.writes}
 
 
-def editor(*edits: tuple[str, str]) -> FakeLLMClient:
-    calls = [FakeLLMClient.tool_call("fs.write", path=p, content=t) for p, t in edits]
-    return FakeLLMClient([*calls, FakeLLMClient.tool_call(SUBMIT_TOOL, rationale="done")])
+def edits(*changes: tuple[str, str]) -> list[LLMResponse]:
+    calls = [FakeLLMClient.tool_call("fs.write", path=p, content=t) for p, t in changes]
+    return [*calls, FakeLLMClient.tool_call(SUBMIT_TOOL, rationale="done")]
+
+
+def editor(*changes: tuple[str, str]) -> FakeLLMClient:
+    return FakeLLMClient(edits(*changes))
 
 
 def note(body: str, user: str = "amy", number: int = 1) -> dict[str, Any]:
@@ -148,11 +155,15 @@ async def test_a_review_change_that_breaks_a_test_is_not_pushed(tmp_path: Path) 
     repo = Repo(files())
     repo.notes = [note("Triple it.")]
 
-    result = await run(
-        repo, tmp_path, editor(("app.py", CODE.replace("* 2", "* 3"))), task="reviews"
-    )
+    tripled = edits(("app.py", CODE.replace("* 2", "* 3")))
+    client = FakeLLMClient(tripled * 2)
+
+    result = await run(repo, tmp_path, client, task="reviews")
 
     assert result.outcome == "NOT_FIXED" and repo.writes == []
+    assert "broke 1 passing test" in result.reason and client.remaining == 0
+    again = await run(repo, tmp_path, FakeLLMClient([]), task="reviews")
+    assert again.reason == "this commit was already tried"
 
 
 async def test_auto_picks_the_waiting_review(tmp_path: Path) -> None:
@@ -373,3 +384,74 @@ async def test_a_unittest_project_is_judged_by_its_own_runner(
         assert repo.writes == []
     else:
         assert result.outcome == "PUSHED", result
+
+
+async def test_a_rejected_review_change_gets_one_more_try(tmp_path: Path) -> None:
+    repo = Repo(files())
+    repo.notes = [note("Return 'drydock' here.")]
+    wrong = edits(("app.py", CODE.replace("* 2", "* 3")))
+    client = FakeLLMClient([*wrong, *edits(("app.py", RENAMED))])
+
+    result = await run(repo, tmp_path, client, task="reviews")
+
+    assert result.outcome == "PUSHED", result
+    retry = client.requests[2].messages[1].text or ""
+    assert "was rejected" in retry and "<output-" in retry and "broke 1 passing test" in retry
+
+
+def down() -> FakeLLMClient:
+    return FakeLLMClient([LLMError("provider is down", provider="fake", status_code=401)])
+
+
+async def test_a_model_error_on_a_review_does_not_use_up_the_commit(tmp_path: Path) -> None:
+    repo = Repo(files())
+    repo.notes = [note("Return 'drydock' here.")]
+
+    failed = await run(repo, tmp_path, down(), task="reviews")
+    again = await run(repo, tmp_path, editor(("app.py", RENAMED)), task="reviews")
+
+    assert failed.outcome == "NOT_FIXED" and "provider is down" in failed.reason, failed
+    assert "not counted" in failed.reason
+    assert again.outcome == "PUSHED", again
+
+
+async def test_model_errors_are_given_back_only_so_often(tmp_path: Path) -> None:
+    repo = Repo(files())
+    repo.notes = [note("Return 'drydock' here.")]
+
+    reasons = [(await run(repo, tmp_path, down(), task="reviews")).reason for _ in range(4)]
+
+    assert ["not counted" in r for r in reasons[:3]] == [True, True, False]
+    assert reasons[3] == "this commit was already tried"
+
+
+async def test_a_spent_budget_on_a_review_does_not_use_up_the_commit(tmp_path: Path) -> None:
+    repo = Repo(files())
+    repo.notes = [note("Return 'drydock' here.")]
+    broke = MeteredSpawner(FakeLLMClient([]), max_usd=0)
+
+    failed = await run(repo, tmp_path, task="reviews", spawner=broke)
+    again = await run(repo, tmp_path, editor(("app.py", RENAMED)), task="reviews")
+
+    assert failed.outcome == "NOT_FIXED" and "is spent" in failed.reason, failed
+    assert again.outcome == "PUSHED", again
+
+
+@pytest.mark.parametrize(
+    ("results", "cause"),
+    [(None, "did not report results"), ((frozenset(), frozenset()), "no test passes")],
+)
+async def test_a_review_that_cannot_be_judged_says_why_and_can_be_rerun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, results: object, cause: str
+) -> None:
+    async def passes(*args: object) -> object:
+        return results
+
+    monkeypatch.setattr(review_comments, "best_effort_passes", passes)
+    repo = Repo(files())
+    repo.notes = [note("Return 'drydock' here.")]
+
+    for _ in range(2):
+        result = await run(repo, tmp_path, FakeLLMClient([]), task="reviews")
+        assert result.outcome == "SKIPPED", result
+        assert cause in result.reason and "sandbox-image" in result.reason

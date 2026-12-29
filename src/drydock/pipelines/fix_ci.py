@@ -35,6 +35,7 @@ class CiReport(FrozenModel):
     fix: Attempt | None = None
     attempts: tuple[Attempt, ...] = ()
     cost_usd: float = 0.0
+    unfinished: bool = False  # a model error or a budget stopped it: no verdict
 
 
 async def fix_ci(

@@ -14,9 +14,11 @@ from drydock.core.trace import Tracer
 from drydock.integrations.github_api import (
     MAX_LISTED_ITEMS,
     Comment,
+    GitHubError,
     Issue,
     PullRequest,
 )
+from drydock.llm.client import LLMError
 from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines import issue_fix
 from drydock.pipelines.fix_issue import FixReport
@@ -122,7 +124,9 @@ async def test_without_push_nothing_is_written(world: World) -> None:
     result = await world.run(push=False, replies=[])
 
     assert result.outcome == "DRY_RUN" and result.patch is not None
-    assert result.patch.read_text(encoding="utf-8") == "+return 1\n"
+    patch = result.patch.read_text(encoding="utf-8")
+    assert "+++ b/tests/test_a.py" in patch and "+def test_a(): ..." in patch
+    assert patch.endswith("+return 1\n")
     assert not world.posted() and world.hub.open_draft_pr.await_count == 0
 
 
@@ -132,7 +136,7 @@ async def test_the_same_issue_text_is_tried_once(world: World) -> None:
 
     again = await world.run(trigger="assignment", replies=[])
 
-    assert again.outcome == "SKIPPED" and "already tried" in again.reason
+    assert again.outcome == "SKIPPED" and again.reason == "this issue text was already tried"
     assert len(world.issues) == 1 and len(world.posted()) == posted
 
 
@@ -187,6 +191,20 @@ async def test_a_blocking_review_opens_nothing(world: World) -> None:
     result = await world.run(replies=BLOCKING)
 
     assert result.outcome == "NOT_FIXED" and world.hub.open_draft_pr.await_count == 0
+    assert "returns the wrong value" in result.reason
+    assert "returns the wrong value" in world.posted()[-1]
+    assert result.patch is not None
+    assert "+++ b/tests/test_a.py" in result.patch.read_text(encoding="utf-8")
+
+
+async def test_an_incomplete_review_says_why_safely(world: World) -> None:
+    down = LLMError("ask @amy", provider="fake", status_code=401)
+
+    result = await world.run(replies=[down] * 4)
+
+    assert result.outcome == "NOT_FIXED" and "incomplete: " in result.reason, result
+    assert "@amy" not in result.reason and "@amy" not in world.posted()[-1]
+    assert "amy" in world.posted()[-1]
 
 
 @pytest.mark.parametrize("when", ["before", "during"])
@@ -222,3 +240,26 @@ async def test_a_crash_is_reported_on_the_issue(
 
     assert "stopped on an error" in world.posted()[-1]
     assert "secret detail" not in world.posted()[-1]
+
+    monkeypatch.setattr(issue_fix, "fix_issue", world.pipeline)
+    assert (await world.run(trigger="label")).outcome == "PR_OPENED"
+
+
+async def test_crashes_are_given_back_only_so_often(world: World) -> None:
+    world.hub.default_branch.side_effect = GitHubError("502", 502)
+
+    for _ in range(3):
+        with pytest.raises(GitHubError):
+            await world.run(trigger="label")
+
+    again = await world.run(trigger="label", replies=[])
+    assert again.outcome == "SKIPPED" and "already tried" in again.reason
+
+
+async def test_a_failed_first_comment_does_not_use_up_the_issue(world: World) -> None:
+    world.hub.comment.side_effect = GitHubError("502", 502)
+    with pytest.raises(GitHubError):
+        await world.run()
+
+    world.hub.comment.side_effect = None
+    assert (await world.run()).outcome == "PR_OPENED"

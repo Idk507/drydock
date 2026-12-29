@@ -3,7 +3,8 @@ Each is done in a sandbox and ends in one commit on the PR's branch.
 
 Pushing happens only when asked for (`push=True`); otherwise the run writes nothing to GitHub.
 Attempts are counted and saved before any work, so a crash or a repeated event can't loop.
-A push GitHub refuses is not counted, up to a small limit of its own per pull request.
+A push GitHub refuses is not counted, up to a small limit of its own per pull request, and so is
+a run that a model error or a budget cut off. A run that never called a model is not counted.
 """
 
 import asyncio
@@ -49,6 +50,7 @@ from drydock.sandbox.select import create_sandbox
 
 MAX_ATTEMPTS = 3  # per pull request; one per head commit
 MAX_PUSH_FAILURES = 2  # per pull request; refused pushes that don't count as attempts
+MAX_RUN_FAILURES = 2  # per pull request and mode; runs cut off by an error that don't count
 REFUSED = frozenset({401, 403, 404, 409, 422})  # GitHub said no: the branch did not move
 MAX_REMEMBERED = 1_000
 MAX_UNPACKED_BYTES = 200_000_000
@@ -82,6 +84,7 @@ class _PullRecord(BaseModel):
     heads: list[str] = Field(default_factory=list)
     attempts: dict[str, int] = Field(default_factory=dict)
     push_failures: int = 0
+    run_failures: dict[str, int] = Field(default_factory=dict)
     handled: list[str] = Field(default_factory=list)  # review comments already addressed
 
 
@@ -140,10 +143,26 @@ class StewardState:
         if pull.push_failures >= MAX_PUSH_FAILURES:
             return False
         pull.push_failures += 1
-        pull.attempts["push"] = max(0, pull.attempts.get("push", 0) - 1)
-        pull.heads = [tag for tag in pull.heads if tag != f"push:{head_sha}"]
+        _untry(pull, head_sha, "push")
         self._save(record)
         return True
+
+    def run_failed(self, key: str, what: str, mode: str) -> bool:
+        """The same for a run that an error or a budget cut off, up to `MAX_RUN_FAILURES`."""
+        record = self._load()
+        pull = record.pulls[key]
+        if pull.run_failures.get(mode, 0) >= MAX_RUN_FAILURES:
+            return False
+        pull.run_failures[mode] = pull.run_failures.get(mode, 0) + 1
+        _untry(pull, what, mode)
+        self._save(record)
+        return True
+
+    def release(self, key: str, what: str, mode: str) -> None:
+        """Undo a claim that cost nothing: no model was called, so it may be run again."""
+        record = self._load()
+        _untry(record.pulls[key], what, mode)
+        self._save(record)
 
     def handled(self, key: str) -> frozenset[str]:
         record = self._load().pulls.get(key)
@@ -173,6 +192,11 @@ class StewardState:
         partial = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
         partial.write_text(record.model_dump_json(), encoding="utf-8")
         partial.replace(self.path)
+
+
+def _untry(pull: _PullRecord, what: str, mode: str) -> None:
+    pull.attempts[mode] = max(0, pull.attempts.get(mode, 0) - 1)
+    pull.heads = [tag for tag in pull.heads if tag != f"{mode}:{what}"]
 
 
 def pull_key(repo: str, number: int) -> str:
@@ -300,7 +324,10 @@ async def steward_pr(
             github, pull.head_sha, base_sha, checkout=checkout, spawner=spawner
         )
         if plan is None:  # no model was called
-            state.refund(key, mode)
+            if report.outcome in ("MISSING_DEPENDENCIES", "CANNOT_JUDGE"):
+                state.release(key, what, mode)
+            else:
+                state.refund(key, mode)
             return StewardResult(outcome="NOT_FIXED", reason=report.reason, report=report)
     else:
         async with checkout(pull.head_sha) as sandbox:
@@ -309,11 +336,23 @@ async def steward_pr(
             else:
                 report = await fix_ci(sandbox, spawner, log=redact(log, secrets))
     # No model was called.
-    if report.outcome in ("NOTHING_FAILS", "MISSING_DEPENDENCIES") or (
-        task == "reviews" and report.outcome == "CANNOT_JUDGE"
-    ):
+    if report.outcome in ("MISSING_DEPENDENCIES", "CANNOT_JUDGE"):
+        state.release(key, what, mode)  # e.g. with a better image, the same commit can be run
+        outcome: Outcome = "NOT_FIXED"
+        if task == "reviews" or report.outcome == "MISSING_DEPENDENCIES":
+            outcome = "SKIPPED"
+        return StewardResult(outcome=outcome, reason=report.reason, report=report)
+    if report.outcome == "NOTHING_FAILS":
         state.refund(key, mode)
         return StewardResult(outcome="SKIPPED", reason=report.reason, report=report)
+    if report.unfinished:  # not a verdict on the comments
+        counted = (
+            "this attempt was not counted, so it can be run again"
+            if state.run_failed(key, what, mode)
+            else f"this attempt was counted: {MAX_RUN_FAILURES} cut-off runs already were not"
+        )
+        why = f"{report.reason} ({counted})"
+        return StewardResult(outcome="NOT_FIXED", reason=why, report=report)
     # A merge git could do alone has no fix to show.
     if report.outcome != "VERIFIED" or (report.fix is None and plan is None):
         return StewardResult(outcome="NOT_FIXED", reason=report.reason, report=report)
