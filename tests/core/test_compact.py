@@ -3,8 +3,8 @@
 from typing import Any
 
 from drydock.core.agent import SUBMIT_TOOL, Agent, AgentSpec, Answer
-from drydock.core.compact import compact
-from drydock.core.messages import FrozenModel, Message, ProviderBlocks, ToolCall, ToolResult
+from drydock.core.compact import clear_old_results
+from drydock.core.messages import FrozenModel, Message, ProviderBlocks, ToolCall, ToolResult, Usage
 from drydock.core.tools import ToolRegistry, tool
 from drydock.llm.client import LLMResponse
 from drydock.llm.fake import FakeLLMClient
@@ -36,7 +36,7 @@ def thought(response: LLMResponse) -> LLMResponse:
 
 
 def call(tag: str) -> LLMResponse:
-    return thought(FakeLLMClient.tool_call("util.big", call_id=f"c{tag}", tag=tag))
+    return thought(FakeLLMClient.tool_call("util.big", call_id=f"c{tag}", usage=Usage(), tag=tag))
 
 
 def results(messages: tuple[Message, ...]) -> list[ToolResult]:
@@ -51,7 +51,7 @@ def paired(messages: tuple[Message, ...]) -> bool:
 async def run(limit: int, script: list[LLMResponse], **spec: Any) -> FakeLLMClient:
     client = FakeLLMClient(script)
     agent = Agent(
-        AgentSpec(name="t", system_prompt="s", max_context_chars=limit, **spec),
+        AgentSpec(name="t", system_prompt="s", max_context_tokens=limit // 4, **spec),
         client,
         ToolRegistry([big]),
         Answer,
@@ -106,7 +106,7 @@ def test_the_newest_turn_is_never_cut() -> None:
     ]
     before = list(messages)
 
-    assert compact(messages, limit=1_000) == 0
+    assert clear_old_results(messages, free=10**9) == 0
     assert messages == before
 
 
@@ -117,7 +117,7 @@ def test_a_turn_of_only_provider_blocks_stays_a_valid_message() -> None:
         result = ToolResult(call_id=str(i), content="x" * 2_000, is_error=True)
         messages.append(Message(role="tool", tool_result=result))
 
-    assert compact(messages, limit=5_000) > 0
+    assert clear_old_results(messages, free=10**9) > 0
     assert messages[1] == Message(role="assistant", text="[no visible content]")
     assert messages[3].tool_result is not None and messages[3].tool_result.is_error
 

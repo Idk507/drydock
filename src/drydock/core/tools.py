@@ -17,7 +17,7 @@ import copy
 import inspect
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
-from typing import Any, get_type_hints
+from typing import Any, Protocol, get_type_hints
 
 from pydantic import ValidationError
 
@@ -32,6 +32,12 @@ DEFAULT_TIMEOUT_S = 30.0
 DEFAULT_MAX_OUTPUT_CHARS = 30_000
 
 ToolFunction = Callable[[Any], Awaitable[str]]
+
+
+class Store(Protocol):
+    """Where the whole of a cut result is kept (core/scratch.py). Returns the id to read it by."""
+
+    def put(self, text: str) -> str: ...
 
 
 @dataclass(frozen=True)
@@ -119,6 +125,10 @@ class ToolRegistry:
         wire_name_map([*self.definitions(), item.definition()])
         self._tools[item.name] = item
 
+    @property
+    def max_output_chars(self) -> int:
+        return self._max_output_chars
+
     def names(self) -> list[str]:
         return list(self._tools)
 
@@ -126,13 +136,18 @@ class ToolRegistry:
         """The tools in registration order, ready to hand to `LLMClient.complete`."""
         return [item.definition() for item in self._tools.values()]
 
-    async def run(self, call: ToolCall) -> ToolResult:
-        """Run one call. Never raises: every failure is an error `ToolResult`."""
+    async def run(self, call: ToolCall, *, store: Store | None = None) -> ToolResult:
+        """Run one call. Never raises: every failure is an error `ToolResult`.
+
+        A result too long to show is cut, and kept whole in `store` if one is given."""
         result = await self._hooks.post_tool_use(
             PostToolUse(call=call, result=await self._execute(call))
         )
         # Cut after the hooks, so a secret across the cut is still seen whole.
         content = clipped(result.content, self._max_output_chars)
+        if store is not None and content != result.content:
+            key = store.put(result.content)
+            content += f"\n[full output saved: read more with output.read id={key}]"
         return result.model_copy(update={"content": content})
 
     async def _execute(self, call: ToolCall) -> ToolResult:
