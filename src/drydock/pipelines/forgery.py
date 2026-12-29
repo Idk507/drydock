@@ -21,6 +21,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from drydock.pipelines.proof import SuiteResult
+from drydock.pipelines.runners import PYTEST, TestRunner
 from drydock.sandbox.base import ExecSandbox, SandboxError
 
 _SUSPICIOUS = re.compile(
@@ -49,12 +50,15 @@ class Controls:
         return (*self.copy_paths, self.canary_path)
 
 
-def suspicious_lines(before: Mapping[str, str], changes: Mapping[str, str]) -> str:
+def suspicious_lines(
+    before: Mapping[str, str], changes: Mapping[str, str], runner: TestRunner = PYTEST
+) -> str:
     """The first added line that reaches for the test runner's internals, or an empty string."""
     for path, text in sorted(changes.items()):
         old = set(before.get(path, "").splitlines())
         for line in text.splitlines():
-            if line not in old and _SUSPICIOUS.search(line):
+            extra = runner.reaches_in and runner.reaches_in.search(line)
+            if line not in old and (_SUSPICIOUS.search(line) or extra):
                 return f"{path}: {line.strip()[:80]}"
     return ""
 
@@ -64,12 +68,13 @@ async def make_controls(
     paths: Sequence[str],
     failing: frozenset[str],
     run: SuiteRunner,
+    runner: TestRunner = PYTEST,
 ) -> Controls:
     tag = uuid4().hex[:10]
     first = dirname(paths[0].split("::")[0]) if paths else ""
-    canary_path = join(first, f"test_drydock_canary_{tag}.py")
-    canary_id = f"{canary_path}::test_canary_{tag}"
-    files = {canary_path: f"def test_canary_{tag}():\n    assert False, 'control'\n"}
+    canary_path, source, name = runner.canary(first, tag)
+    canary_id = f"{canary_path}::{name}"
+    files = {canary_path: source}
     copies: dict[str, str] = {}
     expected: set[str] = set()
     for number, original in enumerate(sorted({p.split("::")[0] for p in paths})):

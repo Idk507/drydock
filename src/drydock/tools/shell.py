@@ -9,6 +9,7 @@ from pydantic import Field
 
 from drydock.core.messages import FrozenModel
 from drydock.core.tools import Tool, tool
+from drydock.pipelines.runners import PYTEST, TestRunner
 from drydock.sandbox.base import ExecResult, ExecSandbox
 
 
@@ -24,10 +25,10 @@ class TestArgs(FrozenModel):
     paths: tuple[str, ...] = Field(
         default=(), max_length=20, description="Test files or node ids; empty runs everything"
     )
-    keyword: str | None = Field(default=None, description="pytest -k expression")
+    keyword: str | None = Field(default=None, description="Only tests matching this (-k)")
 
 
-def shell_tools(sandbox: ExecSandbox) -> list[Tool]:
+def shell_tools(sandbox: ExecSandbox, runner: TestRunner = PYTEST) -> list[Tool]:
     """Tools that run code in `sandbox`. Its policy sets the time and output limits."""
     timeout = getattr(getattr(sandbox, "policy", None), "exec_timeout_s", 120.0) + 30
 
@@ -35,15 +36,14 @@ def shell_tools(sandbox: ExecSandbox) -> list[Tool]:
     async def run(args: RunArgs) -> str:
         return format_result(await sandbox.exec(args.argv))
 
-    @tool("tests.run", "Run pytest in the sandboxed copy of the repo.", timeout_s=timeout)
+    about = f"Run {runner.name} in the sandboxed copy of the repo."
+
+    @tool("tests.run", about, timeout_s=timeout)
     async def run_tests(args: TestArgs) -> str:
         for path in args.paths:
             if path.startswith("-"):
                 raise ValueError(f"not a test path: {path!r}")  # would be read as an option
-        argv = ["python", "-m", "pytest", "-q", "--no-header", "-p", "no:cacheprovider"]
-        if args.keyword:
-            argv += ["-k", args.keyword]
-        return format_result(await sandbox.exec([*argv, *args.paths]))
+        return format_result(await sandbox.exec(runner.run_argv(args.paths, args.keyword)))
 
     return [run, run_tests]
 

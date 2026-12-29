@@ -13,6 +13,7 @@ from drydock.core.messages import FrozenModel
 from drydock.core.subagent import Spawner
 from drydock.core.untrusted import fenced
 from drydock.pipelines.fixers import run_fixers
+from drydock.pipelines.runners import detect_runner
 from drydock.pipelines.verify import Attempt, Baseline, best, run_suite
 from drydock.sandbox.base import ExecSandbox
 
@@ -45,8 +46,9 @@ async def fix_ci(
     max_parallel: int = 4,
 ) -> CiReport:
     """`sandbox` holds the failing commit. `log` is the CI output, if there is one."""
-    first = await run_suite(sandbox, {})
-    second = await run_suite(sandbox, {})
+    runner = await detect_runner(sandbox)
+    first = await run_suite(sandbox, {}, runner=runner)
+    second = await run_suite(sandbox, {}, runner=runner)
     if first is None or second is None:
         return CiReport(outcome="CANNOT_JUDGE", reason="the tests did not report results")
     # Modules the repository doesn't hold are the image's to provide: no patch can add them.
@@ -65,13 +67,15 @@ async def fix_ci(
     failing = sorted(red_first & red_second)
     flaky = tuple(sorted(red_first ^ red_second))
     if "" in failing:
-        return CiReport(outcome="CANNOT_JUDGE", reason="pytest could not collect the project")
+        return CiReport(
+            outcome="CANNOT_JUDGE", reason=f"{runner.name} could not collect the project"
+        )
     if not failing:
         for run in (first, second):
             if run.code not in _PASSED_OR_EMPTY and not (run.failed or run.broken):
                 return CiReport(
                     outcome="CANNOT_JUDGE",
-                    reason=f"pytest failed (exit {run.code}) without a failing test",
+                    reason=f"{runner.name} failed (exit {run.code}) without a failing test",
                 )
         why = "only flaky tests failed" if flaky else "every test passes here"
         return CiReport(outcome="NOTHING_FAILS", reason=why, flaky=flaky)
@@ -86,6 +90,7 @@ async def fix_ci(
     baseline = Baseline(
         passed=frozenset(first.passed) & frozenset(second.passed),
         repro_failed=frozenset(set(first.failed) & set(second.failed)),
+        runner=runner.name,
     )
     cost = 0.0
 

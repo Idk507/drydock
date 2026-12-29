@@ -12,7 +12,8 @@ from uuid import uuid4
 
 from drydock.core.messages import FrozenModel
 from drydock.pipelines.forgery import make_controls, suspicious_lines
-from drydock.pipelines.proof import SuiteResult, new_tag_file, parse_results, suite_command
+from drydock.pipelines.proof import SuiteResult, new_tag_file, parse_results
+from drydock.pipelines.runners import PYTEST, TestRunner, get_runner
 from drydock.pipelines.tidy import tidy
 from drydock.sandbox.base import ExecSandbox, SandboxError
 
@@ -44,10 +45,11 @@ class Baseline(FrozenModel):
     passed: frozenset[str]  # passed both times it was run, so a flaky test isn't held to it
     repro_failed: frozenset[str]  # the reproduction's failing tests: a fix must make these pass
     still_broken: frozenset[str] = frozenset()  # uncollectable files a fix is not asked to mend
+    runner: str = "pytest"  # fixes are judged by the runner that measured this
 
 
 async def run_suite(
-    base: ExecSandbox, changes: Mapping[str, str], *paths: str
+    base: ExecSandbox, changes: Mapping[str, str], *paths: str, runner: TestRunner = PYTEST
 ) -> SuiteResult | None:
     """Tests on a throwaway copy of `base` with `changes` applied."""
     copy = await base.snapshot()
@@ -57,22 +59,25 @@ async def run_suite(
         nonce = uuid4().hex
         tag_file = new_tag_file()
         await copy.write_text(tag_file, nonce)
-        result = await copy.exec(suite_command(tag_file, *paths))
+        result = await copy.exec(runner.suite_command(tag_file, *paths))
         return None if result.timed_out else parse_results(result.stdout, nonce)
     finally:
         await copy.close()
 
 
-async def measure_baseline(base: ExecSandbox, test_path: str) -> Baseline | None:
-    first = await run_suite(base, {})
-    second = await run_suite(base, {})
-    repro = await run_suite(base, {}, test_path)
+async def measure_baseline(
+    base: ExecSandbox, test_path: str, runner: TestRunner = PYTEST
+) -> Baseline | None:
+    first = await run_suite(base, {}, runner=runner)
+    second = await run_suite(base, {}, runner=runner)
+    repro = await run_suite(base, {}, test_path, runner=runner)
     if first is None or second is None or repro is None or not repro.failed:
         return None
     return Baseline(
         passed=frozenset(first.passed) & frozenset(second.passed),
         repro_failed=frozenset(repro.failed),
         still_broken=frozenset(first.broken) | frozenset(second.broken),
+        runner=runner.name,
     )
 
 
@@ -85,6 +90,7 @@ async def verify(
 ) -> Attempt:
     """`base` is the unfixed code plus the failing tests, found in `test_paths`."""
     paths = [test_paths] if isinstance(test_paths, str) else list(test_paths)
+    runner = get_runner(baseline.runner)
     files_before, unreadable = await _originals(base, changes)
     # Keep each file's line endings and byte-order mark: a model writes plain "\n".
     changes = {path: _like(files_before.get(path), text) for path, text in changes.items()}
@@ -118,17 +124,17 @@ async def verify(
         return attempt("it changes the failing test itself")
     if files > MAX_CHANGED_FILES or lines > MAX_CHANGED_LINES:
         return attempt(f"too large: {lines} lines in {files} files")
-    if reaching := suspicious_lines(files_before, changes):
+    if reaching := suspicious_lines(files_before, changes, runner):
         return attempt(f"it reaches into the test runner ({reaching})")
 
     async def on_base(files: Mapping[str, str], *tests: str) -> SuiteResult | None:
-        return await run_suite(base, files, *tests)
+        return await run_suite(base, files, *tests, runner=runner)
 
     async def finished(files: Mapping[str, str], *tests: str) -> SuiteResult | None:
         # Once more if there are no results: on a busy machine a slow suite can hit the time limit.
-        return await run_suite(base, files, *tests) or await run_suite(base, files, *tests)
+        return await on_base(files, *tests) or await on_base(files, *tests)
 
-    controls = await make_controls(base, paths, baseline.repro_failed, on_base)
+    controls = await make_controls(base, paths, baseline.repro_failed, on_base, runner)
     repro = await finished({**changes, **controls.files}, *paths, *controls.run_paths)
     # A skipped test isn't a passing one: every test that failed before must now pass, and so
     # must the copies. Only the canary may fail.
@@ -151,10 +157,10 @@ async def verify(
         return attempt(f"test files can't be collected, e.g. {min(unimportable)}")
     # A session-level failure (coverage gate, plugin error) leaves CI red with nothing to name.
     if after.code not in (0, 5) and not (after.failed or after.broken):
-        return attempt(f"pytest still fails (exit {after.code}) with no failing test")
+        return attempt(f"{runner.name} still fails (exit {after.code}) with no failing test")
     broken = baseline.passed - set(after.passed)
     if broken:
-        again = await run_suite(base, changes)  # once more, in case one is flaky
+        again = await on_base(changes)  # once more, in case one is flaky
         broken -= set(again.passed) if again else set()
     if broken:
         return attempt(f"broke {len(broken)} passing test(s), e.g. {min(broken)}")
