@@ -175,6 +175,24 @@ uv run drydock fix --repo C:\path\to\project --issue-file bug.md --plugin C:\pat
 - `--resume` continues a run that stopped after reproducing the bug.
 - Read the test and the diff yourself: test code runs in the same process as the proof.
 
+`fix` also shows its fixers the repository's `CLAUDE.md` and `AGENTS.md`, taken from the base
+commit, fenced and marked as untrusted guidance (`fix-ci` does not: there the failing commit may
+be someone else's change).
+
+#### Your own MCP servers
+
+`ask` and `fix` take `--mcp-config FILE`, a JSON file you write. It is never read from the target
+repository. Each server's tools are offered only to the agents it names (`ask`, `triage`,
+`explorer`, `localizer`, `reproducer`, `fixer`), and their results reach the model fenced as
+untrusted text. A server runs on your machine, outside the sandbox, so list only ones you trust.
+
+```json
+{"servers": [{"name": "docs", "command": "C:/tools/docs-mcp.exe", "agents": ["fixer", "ask"]}]}
+```
+
+Long agent runs also stay small: past 240,000 characters, old tool results are replaced by a
+short note saying which tool to call again.
+
 ### Fix red tests
 
 ```powershell

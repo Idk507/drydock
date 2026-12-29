@@ -107,6 +107,7 @@ async def fix_ci(
         hints=hints,
         max_parallel=max_parallel,
         spent=spent,
+        guidance=False,  # the failing commit is the change itself, maybe someone else's
     )
     winner = best(list(attempts))
     return CiReport(

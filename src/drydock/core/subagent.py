@@ -7,6 +7,7 @@ output type.
 """
 
 import asyncio
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from time import monotonic
 
@@ -14,7 +15,7 @@ from drydock.core.agent import Agent, AgentSpec
 from drydock.core.hooks import AgentStop, Hooks, default_hooks
 from drydock.core.messages import AgentResult, FrozenModel
 from drydock.core.skills import Skill, builtin_skills, catalog, select, skill_tool
-from drydock.core.tools import ToolRegistry
+from drydock.core.tools import Tool, ToolRegistry
 from drydock.core.trace import Tracer
 from drydock.llm.client import LLMClient
 from drydock.llm.pricing import CostLedger
@@ -26,6 +27,8 @@ class Spawner:
     tracer: Tracer = field(default_factory=Tracer)
     hooks: Hooks | None = field(default=None, kw_only=True)  # None: the built-in ones
     skills: tuple[Skill, ...] = field(default_factory=builtin_skills, kw_only=True)
+    # More tools for an agent, chosen by its name (e.g. from the user's MCP servers).
+    extra_tools: Callable[[str], Sequence[Tool]] = field(default=lambda name: (), kw_only=True)
 
     def __post_init__(self) -> None:
         if self.hooks is None:
@@ -43,6 +46,8 @@ class Spawner:
         """Run one child to completion with a new conversation."""
         assert self.hooks is not None  # set in __post_init__
         ledger = ledger or CostLedger()
+        if extra := self.extra_tools(spec.name):
+            tools = tools.with_tools(*extra)
         if spec.skills:  # names and descriptions now, a body only if the child asks
             offered = select(spec.skills, self.skills)
             tools = tools.with_tools(skill_tool(offered, self.tracer, spec.name))
@@ -171,6 +176,7 @@ class MeteredSpawner(Spawner):
             self.tracer,
             hooks=self.hooks,
             skills=self.skills,
+            extra_tools=self.extra_tools,
             max_usd=self.max_usd,
             max_seconds=self.max_seconds,
             max_tokens=self.max_tokens,
