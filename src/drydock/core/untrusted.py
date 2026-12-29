@@ -78,6 +78,23 @@ def clipped(text: str, limit: int) -> str:
     return f"{head}{close}\n[output cut: {start - len(head)} characters cut]\n{reopen}{tail}"
 
 
+def page_of(text: str, start: int, limit: int) -> tuple[str, int]:
+    """About `limit` characters of `text` from `start`, and where the next page starts. No fence
+    tag is split, and a page that begins or ends inside a fence opens or closes it."""
+    end = min(start + limit, len(text))
+    for match in _FENCE.finditer(text):
+        if match.start() < start < match.end():
+            start = match.start()
+        if match.start() < end < match.end():
+            end = match.start() if match.start() > start else match.end()
+    body = text[start:end]
+    if before := _open_fence(text[:start]):
+        body = f"<{before}>\n{body}"
+    if after := _open_fence(text[:end]):
+        body = f"{body}\n</{after}>"
+    return body, end
+
+
 def fenced(tag: str, text: str, *, limit: int = MAX_CHARS) -> str:
     """`text` between delimiters it can't guess, so it can't close its own block."""
     body = visible(text)

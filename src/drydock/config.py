@@ -76,6 +76,7 @@ FILE_LIMITS = (
     "run_max_usd",
     "run_max_minutes",
     "run_max_tokens",
+    "context_window",
 )
 
 
@@ -222,6 +223,7 @@ class LLMEndpoint(BaseModel):
     base_url: str | None
     api_key: SecretStr | None
     models: dict[ModelTier, str]  # every tier is present (checked below); clients copy it
+    context_windows: dict[ModelTier, PositiveInt] = Field(default_factory=dict)  # tokens
 
     @field_validator("models")
     @classmethod
@@ -264,6 +266,12 @@ class Settings(BaseSettings):
     model_fast: str | None = Field(default=None, validation_alias="DRYDOCK_MODEL_FAST")
     model_standard: str | None = Field(default=None, validation_alias="DRYDOCK_MODEL_STANDARD")
     model_strong: str | None = Field(default=None, validation_alias="DRYDOCK_MODEL_STRONG")
+    # Tokens a model can hold; a long run is compacted at about 80% of it. Per model id in
+    # `context_windows` (JSON), with `context_window` for the rest.
+    context_window: PositiveInt = Field(default=128_000, validation_alias="DRYDOCK_CONTEXT_WINDOW")
+    context_windows: dict[str, PositiveInt] = Field(
+        default_factory=dict, validation_alias="DRYDOCK_CONTEXT_WINDOWS"
+    )
     # Claude's safety classifiers can decline a request; with this on, the API re-runs a declined
     # request on another model server-side (only for models that support it).
     anthropic_fallbacks: bool = Field(default=True, validation_alias="DRYDOCK_ANTHROPIC_FALLBACKS")
@@ -405,6 +413,10 @@ class Settings(BaseSettings):
             base_url=base_url,
             models=models,
             api_key=api_key,
+            context_windows={
+                tier: self.context_windows.get(model, self.context_window)
+                for tier, model in models.items()
+            },
         )
 
 

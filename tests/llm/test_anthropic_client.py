@@ -241,6 +241,7 @@ def test_parses_tool_calls() -> None:
         ("stop_sequence", "end_turn"),
         ("tool_use", "tool_use"),
         ("max_tokens", "max_tokens"),
+        ("model_context_window_exceeded", "max_tokens"),
         ("refusal", "refusal"),
         ("pause_turn", "other"),
         (None, "other"),

@@ -14,6 +14,7 @@ from anthropic import AsyncAnthropic
 from drydock.config import LLMEndpoint, ModelTier
 from drydock.core.messages import Message, ProviderBlocks, ToolCall, Usage, thaw_json
 from drydock.llm.client import (
+    DEFAULT_CONTEXT_WINDOW,
     AttemptUsage,
     LLMError,
     LLMResponse,
@@ -45,6 +46,7 @@ _STOP_REASONS: dict[str, LLMStopReason] = {
     "stop_sequence": "end_turn",
     "tool_use": "tool_use",
     "max_tokens": "max_tokens",
+    "model_context_window_exceeded": "max_tokens",  # cut off: the reply can't be trusted
     "refusal": "refusal",
 }
 
@@ -286,10 +288,14 @@ class AnthropicClient:
             )
         self._models = dict(endpoint.models)  # our own copy: later changes can't reroute calls
         self._fallbacks = fallbacks
+        self._windows = dict(endpoint.context_windows)
         self._key = endpoint.api_key.get_secret_value() if endpoint.api_key else None
         if sdk is None:
             sdk = AsyncAnthropic(api_key=self._key, base_url=endpoint.base_url)
         self._sdk = sdk
+
+    def context_window(self, model_tier: ModelTier) -> int:
+        return self._windows.get(model_tier, DEFAULT_CONTEXT_WINDOW)
 
     async def complete(
         self,

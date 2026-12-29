@@ -22,6 +22,7 @@ __all__ = [
     "LLMStopReason",
     "ModelTier",
     "ToolDefinition",
+    "context_window",
     "redact_key",
     "wire_name",
     "wire_name_map",
@@ -152,6 +153,15 @@ def redact_key(error: LLMError, key: str | None) -> bool:
         return False
     error.args = (str(error).replace(key, "[redacted]"),)
     return True
+
+
+DEFAULT_CONTEXT_WINDOW = 128_000  # tokens, where the model's is not configured
+
+
+def context_window(client: object, tier: ModelTier) -> int:
+    """The window of the client's model for `tier`. A client need not say: then the default."""
+    ask = getattr(client, "context_window", None)
+    return int(ask(tier)) if ask else DEFAULT_CONTEXT_WINDOW
 
 
 class LLMClient(Protocol):
