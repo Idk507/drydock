@@ -31,3 +31,20 @@ Deliverable: a Judgement, submitted with submit_result.
 
 {UNTRUSTED}""",
 )
+
+FEATURE_JUDGE = REPRO_JUDGE.model_copy(
+    update={
+        "system_prompt": f"""You check an acceptance test written for a feature request. It has
+been run on the code without the feature and it failed.
+
+Say (as matches_issue) whether it tests the requested behaviour and fails because that behaviour
+is missing. Answer no if it would fail whatever the code did (for example `assert False`), only
+checks that a name exists, expects behaviour the request doesn't ask for, misses the point of the
+request, or fails because of its own mistake. A name or signature the request leaves open may be
+chosen by the test. Be strict.
+
+Deliverable: a Judgement, submitted with submit_result.
+
+{UNTRUSTED}"""
+    }
+)

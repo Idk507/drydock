@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from difflib import unified_diff
 from uuid import uuid4
 
+from drydock.core.caps import Caps
 from drydock.core.messages import FrozenModel
 from drydock.pipelines.forgery import make_controls, suspicious_lines
 from drydock.pipelines.proof import SuiteResult, new_tag_file, parse_results
@@ -18,8 +19,6 @@ from drydock.pipelines.tidy import tidy
 from drydock.sandbox.base import ExecSandbox, SandboxError
 
 BOM = chr(0xFEFF)  # the byte-order mark some Windows editors write
-MAX_CHANGED_FILES = 5
-MAX_CHANGED_LINES = 200
 
 
 class FileChange(FrozenModel):
@@ -87,8 +86,10 @@ async def verify(
     changes: Mapping[str, str],
     test_paths: str | Sequence[str],
     baseline: Baseline,
+    caps: Caps | None = None,
 ) -> Attempt:
     """`base` is the unfixed code plus the failing tests, found in `test_paths`."""
+    caps = caps or Caps()
     paths = [test_paths] if isinstance(test_paths, str) else list(test_paths)
     runner = get_runner(baseline.runner)
     files_before, unreadable = await _originals(base, changes)
@@ -122,7 +123,7 @@ async def verify(
         return attempt(f"ruff check fails on {', '.join(failing_lint)}")
     if set(changes) & {path.split("::")[0] for path in paths}:
         return attempt("it changes the failing test itself")
-    if files > MAX_CHANGED_FILES or lines > MAX_CHANGED_LINES:
+    if files > caps.patch_max_files or lines > caps.patch_max_lines:
         return attempt(f"too large: {lines} lines in {files} files")
     if reaching := suspicious_lines(files_before, changes, runner):
         return attempt(f"it reaches into the test runner ({reaching})")

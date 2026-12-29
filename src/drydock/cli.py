@@ -145,7 +145,7 @@ def ask(
         max_turns=max_turns,
         max_usd=max_usd,
     )
-    spawner = Spawner(client, tracer, hooks=default_hooks(tracer))
+    spawner = Spawner(client, tracer, hooks=default_hooks(tracer), caps=settings.caps())
     try:
         # The run's own traces must not be searchable: they would contain the query.
         result = asyncio.run(
@@ -222,8 +222,13 @@ def fix(
         bool, typer.Option("--no-memory", help="Neither use nor save what earlier runs learned")
     ] = False,
     mcp_config: McpOption = None,
+    max_usd: Annotated[float | None, typer.Option(help="Budget for the whole run")] = None,
+    max_minutes: Annotated[float | None, typer.Option(help="Time for the whole run")] = None,
+    max_patch_files: Annotated[int | None, typer.Option(help="Most files a fix may change")] = None,
+    max_patch_lines: Annotated[int | None, typer.Option(help="Most lines a fix may change")] = None,
 ) -> None:
-    """Reproduce a bug with a failing test and propose a verified fix, inside a sandbox.
+    """Reproduce a bug (or write an acceptance test for a feature request) with a failing
+    test and propose a verified change, inside a sandbox.
     Your repository is not changed: the fix is saved as a diff. With --open-pr the fix is
     reviewed first, and no PR is opened if the review finds something important or is
     incomplete."""
@@ -247,11 +252,19 @@ def fix(
     except ValueError as error:
         _fail(str(error))
     servers = _mcp_servers(mcp_config, repo)
+    flags = {
+        "run_max_usd": max_usd,
+        "run_max_minutes": max_minutes,
+        "patch_max_files": max_patch_files,
+        "patch_max_lines": max_patch_lines,
+    }
     try:
-        settings = Settings()
+        settings = Settings(**{name: value for name, value in flags.items() if value is not None})
         client = create_client(settings)
         # Whole test suites run in here, and several fixers take a while.
-        policy = SandboxPolicy(image=image, exec_timeout_s=600, lifetime_s=4 * 3600)
+        policy = SandboxPolicy(
+            image=image, exec_timeout_s=settings.exec_timeout_s, lifetime_s=4 * 3600
+        )
     except (ConfigError, ValidationError) as error:
         _fail(str(error))
 
@@ -504,7 +517,9 @@ def fix_ci_command(
     try:
         settings = Settings()
         client = create_client(settings)
-        policy = SandboxPolicy(image=image, exec_timeout_s=600, lifetime_s=4 * 3600)
+        policy = SandboxPolicy(
+            image=image, exec_timeout_s=settings.exec_timeout_s, lifetime_s=4 * 3600
+        )
     except (ConfigError, ValidationError) as error:
         _fail(str(error))
 
@@ -614,7 +629,9 @@ def review(
     try:
         settings = Settings()
         client = create_client(settings)
-        policy = SandboxPolicy(image=image, exec_timeout_s=600, lifetime_s=4 * 3600)
+        policy = SandboxPolicy(
+            image=image, exec_timeout_s=settings.exec_timeout_s, lifetime_s=4 * 3600
+        )
     except (ConfigError, ValidationError) as error:
         _fail(str(error))
 
@@ -779,6 +796,7 @@ def _metered(client: LLMClient, tracer: Tracer, settings: Settings) -> MeteredSp
         max_seconds=settings.run_max_minutes * 60,
         max_tokens=settings.run_max_tokens,
         hooks=default_hooks(tracer),
+        caps=settings.caps(),
     )
 
 
@@ -870,7 +888,9 @@ def eval_command(
     try:
         settings = Settings()
         client = create_client(settings)
-        policy = SandboxPolicy(image=image, exec_timeout_s=600, lifetime_s=4 * 3600)
+        policy = SandboxPolicy(
+            image=image, exec_timeout_s=settings.exec_timeout_s, lifetime_s=4 * 3600
+        )
     except (ConfigError, ValidationError) as error:
         _fail(str(error))
 
@@ -941,7 +961,9 @@ def eval_review_command(
     try:
         settings = Settings()
         client = create_client(settings)
-        policy = SandboxPolicy(image=image, exec_timeout_s=600, lifetime_s=4 * 3600)
+        policy = SandboxPolicy(
+            image=image, exec_timeout_s=settings.exec_timeout_s, lifetime_s=4 * 3600
+        )
     except (ConfigError, ValidationError) as error:
         _fail(str(error))
 
@@ -950,7 +972,13 @@ def eval_review_command(
         tracer = Tracer.for_run(settings.runs_dir, new_run_id(), secrets=secrets)
         with TemporaryDirectory(prefix="drydock-review-") as workdir:
             results = asyncio.run(
-                _eval_review(cases, policy, Spawner(client, tracer), Path(workdir), settings)
+                _eval_review(
+                    cases,
+                    policy,
+                    Spawner(client, tracer, caps=settings.caps()),
+                    Path(workdir),
+                    settings,
+                )
             )
     except OSError as error:
         _fail(redact(str(error), secrets))

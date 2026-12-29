@@ -1,4 +1,4 @@
-"""`drydock mcp-serve`: lets an MCP host (such as Claude Code) ask Drydock to fix a bug.
+"""`drydock mcp-serve`: lets an MCP host (such as Claude Code) ask Drydock to fix an issue.
 
 One tool, `fix_issue`, for a local repository. It runs the same pipeline as `drydock fix` and
 returns the reproduction test and the patch; it changes no file in the repository.
@@ -75,7 +75,8 @@ def build_server(
     server = MCPServer(
         "drydock",
         instructions=(
-            "fix_issue reproduces a bug with a failing test and proposes a verified patch. "
+            "fix_issue writes a failing test for a bug or feature request and proposes a verified "
+            "patch. "
             "It takes minutes, costs money, and never edits the repository: review the patch "
             "before applying it."
         ),
@@ -85,9 +86,9 @@ def build_server(
 
     @server.tool(name="fix_issue")
     async def fix_issue_tool(repo: str, issue: str, ctx: Context) -> McpFixResult:
-        """Reproduce a bug in a local repository with a failing test and propose a verified
+        """Write a failing test for a bug or feature request and propose a verified
         patch, working inside a sandbox. `repo` is the repository's absolute path and
-        `issue` the bug report. Can take many minutes. The repository is not changed."""
+        `issue` the bug report or request. Can take many minutes. The repository is not changed."""
         path = _checked_repo(repo, allowed)
         if not issue.strip() or len(issue) > MAX_ISSUE_CHARS:
             raise ToolError(f"the issue must be 1 to {MAX_ISSUE_CHARS} characters")
@@ -158,11 +159,12 @@ async def _run(
             max_seconds=seconds,
             max_tokens=settings.run_max_tokens,
             hooks=default_hooks(tracer),
+            caps=settings.caps(),
         )
         # The container ends itself shortly after the run must, should closing ever fail.
         policy = SandboxPolicy(
             image=image,
-            exec_timeout_s=600,
+            exec_timeout_s=settings.exec_timeout_s,
             lifetime_s=int(min(seconds + GRACE_S + 300, 86_400)),
         )
 

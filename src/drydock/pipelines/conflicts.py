@@ -11,6 +11,7 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 
 from drydock.agents.fixer import is_protected, resolver_spec
+from drydock.core.caps import Caps
 from drydock.core.subagent import Spawner
 from drydock.core.untrusted import fenced
 from drydock.integrations.github_api import GitHub, GitHubError, TreeEntry
@@ -20,7 +21,6 @@ from drydock.pipelines.fixers import run_fixers
 from drydock.pipelines.forgery import suspicious_lines
 from drydock.pipelines.runners import TestRunner, detect_runner
 from drydock.pipelines.verify import (
-    MAX_CHANGED_LINES,
     Attempt,
     Baseline,
     FileChange,
@@ -161,7 +161,9 @@ async def resolve_conflicts(
             return CiReport(outcome=outcome, reason=reason), plan
 
         async def check(hint: str, changes: Mapping[str, str]) -> Attempt:
-            return await _checked(sandbox, plan, hint, changes, required, broken, runner)
+            return await _checked(
+                sandbox, plan, hint, changes, required, broken, runner, spawner.caps
+            )
 
         task = "Resolve the conflict markers in these files:\n" + fenced(
             "files", "\n".join(plan.conflicted)
@@ -207,6 +209,7 @@ async def _checked(
     required: frozenset[str],
     broken: frozenset[str],
     runner: TestRunner,
+    caps: Caps,
 ) -> Attempt:
     # A model writes plain "\n": keep each file's own line endings.
     changes = {p: _like(plan.conflicted.get(p), text) for p, text in changes.items()}
@@ -226,7 +229,7 @@ async def _checked(
         for path, text in changes.items():
             lines = set(known[path].splitlines())
             invented += sum(line not in lines for line in text.splitlines())
-        if invented > MAX_CHANGED_LINES:
+        if invented > caps.patch_max_lines:
             reason = f"too large: {invented} lines that neither side has"
         elif reaching := suspicious_lines(known, changes, runner):
             reason = f"it reaches into the test runner ({reaching})"

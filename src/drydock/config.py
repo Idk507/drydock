@@ -14,6 +14,7 @@ at a server of its choosing. An installed copy, which has no checkout, sets `DRY
 """
 
 import os
+import tomllib
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
@@ -23,12 +24,15 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    NonNegativeInt,
     PositiveFloat,
     PositiveInt,
     SecretStr,
     field_validator,
 )
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
+
+from drydock.core.caps import AgentCaps, Caps, check_agent_names
 
 # src/drydock/config.py -> the checkout root, where `.env.example` lives.
 DRYDOCK_ROOT = Path(__file__).resolve().parents[2]
@@ -56,6 +60,59 @@ def resolve_env_file() -> Path | None:
     if not path.is_file():
         raise ConfigError(f"{ENV_FILE_VARIABLE} points at {path}, which is not a file")
     return path
+
+
+# Limits only, never keys or sandbox rules. Like `.env`, never read from the current directory.
+CONFIG_FILE = DRYDOCK_ROOT / "drydock.toml"
+CONFIG_FILE_VARIABLE = "DRYDOCK_CONFIG_FILE"
+# What `[limits]` in that file may set.
+FILE_LIMITS = (
+    "patch_max_files",
+    "patch_max_lines",
+    "review_max_checks",
+    "review_max_nits",
+    "exec_timeout_s",
+    "steward_max_attempts",
+    "run_max_usd",
+    "run_max_minutes",
+    "run_max_tokens",
+)
+
+
+def resolve_config_file() -> Path | None:
+    """`DRYDOCK_CONFIG_FILE` if set (absolute, must exist), else the checkout's own, if any."""
+    chosen = os.environ.get(CONFIG_FILE_VARIABLE)
+    if not chosen:
+        return CONFIG_FILE if _is_checkout() and CONFIG_FILE.is_file() else None
+    path = Path(chosen)
+    if not path.is_absolute() or not path.is_file():
+        raise ConfigError(f"{CONFIG_FILE_VARIABLE} must be an absolute path to a file: {chosen!r}")
+    return path
+
+
+class _LimitsFile(PydanticBaseSettingsSource):
+    """`drydock.toml`: the lowest of the sources, so environment variables and flags win."""
+
+    def get_field_value(self, field: Any, field_name: str) -> tuple[Any, str, bool]:
+        return None, field_name, False  # unused: `__call__` reads the whole file
+
+    def __call__(self) -> dict[str, Any]:
+        path = resolve_config_file()
+        if path is None:
+            return {}
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+            raise ConfigError(f"can't read {path}: {error}") from None
+        limits = data.pop("limits", {})
+        agents = data.pop("agents", {})
+        unknown = [*data, *(k for k in limits if k not in FILE_LIMITS)]
+        if unknown:
+            raise ConfigError(f"{path} can't set {', '.join(sorted(unknown))}; see the README")
+        found = {f"DRYDOCK_{key.upper()}": value for key, value in limits.items()}
+        if agents:
+            found["DRYDOCK_AGENT_LIMITS"] = agents
+        return found
 
 
 # Plain http:// is allowed only to this machine, so a key never crosses a network unencrypted.
@@ -223,6 +280,47 @@ class Settings(BaseSettings):
     run_max_tokens: PositiveInt = Field(
         default=1_000_000, validation_alias="DRYDOCK_RUN_MAX_TOKENS"
     )
+    # Caps with the built-in values as defaults; also settable in drydock.toml.
+    patch_max_files: PositiveInt = Field(default=5, validation_alias="DRYDOCK_PATCH_MAX_FILES")
+    patch_max_lines: PositiveInt = Field(default=200, validation_alias="DRYDOCK_PATCH_MAX_LINES")
+    review_max_checks: PositiveInt = Field(default=20, validation_alias="DRYDOCK_REVIEW_MAX_CHECKS")
+    review_max_nits: NonNegativeInt = Field(default=5, validation_alias="DRYDOCK_REVIEW_MAX_NITS")
+    # One command in the sandbox; the ceiling is the sandbox policy's own.
+    exec_timeout_s: float = Field(
+        default=600, gt=0, le=3600, validation_alias="DRYDOCK_EXEC_TIMEOUT_S"
+    )
+    steward_max_attempts: PositiveInt = Field(
+        default=3, validation_alias="DRYDOCK_STEWARD_MAX_ATTEMPTS"
+    )
+    agent_limits: dict[str, AgentCaps] = Field(
+        default_factory=dict, validation_alias="DRYDOCK_AGENT_LIMITS"
+    )
+
+    @field_validator("agent_limits")
+    @classmethod
+    def _known_agents(cls, value: dict[str, AgentCaps]) -> dict[str, AgentCaps]:
+        check_agent_names(value)
+        return value
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return init_settings, env_settings, dotenv_settings, _LimitsFile(settings_cls)
+
+    def caps(self) -> Caps:
+        return Caps(
+            patch_max_files=self.patch_max_files,
+            patch_max_lines=self.patch_max_lines,
+            review_max_checks=self.review_max_checks,
+            review_max_nits=self.review_max_nits,
+            agents=self.agent_limits,
+        )
 
     def __init__(self, **values: Any) -> None:
         # Let Python callers write `Settings(llm_provider="openai")`. This is done here, not with
