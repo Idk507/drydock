@@ -220,33 +220,42 @@ async def fix_issue(
             content = tidied[tried.test_path]
             # Proven on a copy: a rejected test must not stay in `base` for the fixers.
             proof, proven = await _prove(base, tried.test_path, runner, content)
-            if proven:
-                break
-            why = (
-                f"{tried.test_path} does not fail on the unfixed code "
-                f"(exit code {proof.exit_code}):\n{format_result(proof)[-800:]}"
-            )
+            if not proven:
+                why = (
+                    f"{tried.test_path} does not fail on the unfixed code "
+                    f"(exit code {proof.exit_code}):\n{format_result(proof)[-800:]}"
+                )
+                advice = (
+                    "A test body must run and fail: import what doesn't exist yet inside the "
+                    "test function, never at the top of the file."
+                )
+            else:
+                judgement = take(
+                    await spawner.spawn(
+                        FEATURE_JUDGE if feature else REPRO_JUDGE,
+                        f"{report_text}\n\nTest file {tried.test_path!r}:\n"
+                        f"{fenced('test', content)}\n\n"
+                        f"Its output:\n{fenced('output', format_result(proof)[-4000:])}",
+                        tools=ToolRegistry(),
+                        output_type=Judgement,
+                    )
+                )
+                if judgement.matches_issue:
+                    break
+                what = "request" if feature else "bug"
+                why = f"{tried.test_path} fails, but not for this {what}: {judgement.reason}"
+                advice = (
+                    "Check each expected value by hand against what the report says, and "
+                    "test only that."
+                )
             if last_try:
                 raise _Stop(why)
             feedback = (
-                "\n\nYour last test was rejected. Write it again with tests.write. A test body "
-                "must run and fail: import what doesn't exist yet inside the test function, "
-                f"never at the top of the file.\n{fenced('output', why)}"
+                "\n\nYour last test was rejected. Write it again with tests.write. "
+                f"{advice}\n{fenced('output', why)}"
             )
         repro = tried
         await base.write_text(repro.test_path, content)
-        judgement = take(
-            await spawner.spawn(
-                FEATURE_JUDGE if feature else REPRO_JUDGE,
-                f"{report_text}\n\nTest file {repro.test_path!r}:\n{fenced('test', content)}\n\n"
-                f"Its output:\n{fenced('output', format_result(proof)[-4000:])}",
-                tools=ToolRegistry(),
-                output_type=Judgement,
-            )
-        )
-        if not judgement.matches_issue:
-            what = "request" if feature else "bug"
-            raise _Stop(f"{repro.test_path} fails, but not for this {what}: {judgement.reason}")
         board.put("repro", repro)
         board.put("test", SavedTest(content=content))  # before the stage that promises it
         board.advance("REPRODUCED")
