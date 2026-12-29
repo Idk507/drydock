@@ -9,7 +9,7 @@ import asyncio
 import re
 from collections.abc import Sequence
 
-from drydock.agents.pr_author import PR_AUTHOR, PRDescription
+from drydock.agents.pr_author import PRDescription, pr_author_spec
 from drydock.core.subagent import Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.core.trace import key_like, redact
@@ -75,13 +75,21 @@ async def describe_fix(
         )
         async with asyncio.timeout(AUTHOR_TIMEOUT_S):
             result = await spawner.spawn(
-                PR_AUTHOR, task, tools=ToolRegistry(), output_type=PRDescription, ledger=ledger
+                pr_author_spec(feature=_is_feature(report)),
+                task,
+                tools=ToolRegistry(),
+                output_type=PRDescription,
+                ledger=ledger,
             )
         description = result.output
     except Exception as error:  # cancellation still propagates
         spawner.tracer.event("pr_author_failed", error=f"{type(error).__name__}: {error}")
         description = None
     return description, ledger.total_usd
+
+
+def _is_feature(report: FixReport) -> bool:
+    return report.triage is not None and report.triage.type == "feature"
 
 
 def _title(text: str, secrets: tuple[str, ...]) -> str:
@@ -110,7 +118,9 @@ async def open_fix_pr(
 
     keys = tuple(secrets)
     summary = report.triage.summary if report.triage else f"issue {issue_number}"
-    title = _title(f"fix: {summary}", keys)
+    kind = "feat" if _is_feature(report) else "fix"
+    heading = "Approach" if _is_feature(report) else "Root cause"
+    title = _title(f"{kind}: {summary}", keys)
     checks = (
         f"**Checks Drydock ran**\n\n"
         f"- `{report.repro.test_path}` fails without the change and passes with it.\n"
@@ -119,14 +129,14 @@ async def open_fix_pr(
     )
     cause = report.localization.root_cause_hypothesis if report.localization else ""
     text = (
-        f"**Root cause**\n\n{safe_markdown(cause, keys)}\n\n"
+        f"**{heading}**\n\n{safe_markdown(cause, keys)}\n\n"
         f"**Change**\n\n{safe_markdown(report.fix.rationale, keys)}\n\n"
         f"{checks}"
     )
     if description and description.title.strip() and description.body.strip():
         written = description.title.strip()
-        if not re.match(r"fix(\([^)]*\))?!?:", written):
-            written = f"fix: {written}"
+        if not re.match(rf"{kind}(\([^)]*\))?!?:", written):
+            written = f"{kind}: {written}"
         title = _title(written, keys)
         prose = safe_markdown(visible(description.body.strip()), keys)[:MAX_DESCRIPTION]
         # After the checks, so it can neither pose as them nor swallow them in an open block.

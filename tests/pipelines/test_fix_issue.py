@@ -10,8 +10,9 @@ import pytest
 from pydantic import SecretStr
 
 from drydock.agents.explorer import Candidate, Candidates
-from drydock.agents.fixer import write_file_tool
+from drydock.agents.fixer import fixer_spec, write_file_tool
 from drydock.agents.localizer import merge_candidates
+from drydock.agents.pr_author import pr_author_spec
 from drydock.agents.reproducer import write_test_tool
 from drydock.core.agent import SUBMIT_TOOL
 from drydock.core.blackboard import Blackboard
@@ -552,13 +553,13 @@ async def test_the_reproduction_must_also_pass_with_the_others(tmp_path: Path) -
     assert "whole suite" in report.attempts[0].reason
 
 
-@pytest.mark.parametrize("kind", ["feature", "question", "other"])
-async def test_only_bugs_are_reproduced(tmp_path: Path, kind: str) -> None:
+@pytest.mark.parametrize("kind", ["question", "other"])
+async def test_only_bugs_and_features_are_taken(tmp_path: Path, kind: str) -> None:
     replies = script(triage={**TRIAGE, "type": kind})[:1]
 
     report, _ = await run(tmp_path, MemorySandbox(), replies)
 
-    assert report.stage == "NEEDS_INFO" and f"a {kind}, not a bug" in report.reason
+    assert report.stage == "NEEDS_INFO" and f"a {kind};" in report.reason
 
 
 async def test_a_key_in_the_issue_never_reaches_the_model(tmp_path: Path) -> None:
@@ -714,3 +715,60 @@ async def test_a_broken_memory_does_not_fail_the_run(tmp_path: Path) -> None:
     memory = Memory(MemoryStore(tmp_path / "memory.db"), "o/r")
 
     await remembering(tmp_path, memory, "one")
+
+
+# --- feature requests: an acceptance test, with the same guarantees ---
+
+FEATURE = {**TRIAGE, "type": "feature", "summary": "add a subtract option"}
+
+
+async def run_feature(
+    tmp_path: Path, client: FakeLLMClient, sandbox: MemorySandbox | None = None
+) -> FixReport:
+    return await fix_issue(
+        "please support adding three numbers",
+        sandbox or MemorySandbox(),
+        Spawner(client),
+        Blackboard.open(tmp_path, "r"),
+        strategies=("symbols",),
+        hints=(),
+    )
+
+
+async def test_a_feature_gets_an_acceptance_test_and_a_feature_judge(tmp_path: Path) -> None:
+    client = FakeLLMClient(script(triage=FEATURE))
+
+    report = await run_feature(tmp_path, client)
+
+    assert report.stage == "REPRODUCED" and report.repro is not None
+    assert report.repro.test_path == PATH
+    seen = [r.messages[0].text or "" for r in client.requests]
+    assert any("acceptance test" in p and "submit_result" in p for p in seen[3:5])
+    assert "requested behaviour" in seen[-1] and "bug report" not in seen[-1]
+    assert "feature request" in (client.requests[1].messages[1].text or "")
+
+
+async def test_an_acceptance_test_must_still_fail_on_the_base(tmp_path: Path) -> None:
+    client = FakeLLMClient(script(triage=FEATURE))
+
+    report = await run_feature(tmp_path, client, MemorySandbox(pytest_exit=0))
+
+    assert report.stage == "NEEDS_INFO" and "does not fail" in report.reason
+
+
+async def test_the_judge_can_reject_an_acceptance_test(tmp_path: Path) -> None:
+    replies = script(triage=FEATURE)[:-1]
+    replies.append(submit(matches_issue=False, reason="tests something else"))
+
+    report = await run_feature(tmp_path, FakeLLMClient(replies))
+
+    assert report.stage == "NEEDS_INFO" and "request" in report.reason
+
+
+def test_feature_specs_keep_the_budgets_and_names() -> None:
+    bug, feature = fixer_spec("minimal"), fixer_spec("minimal", feature=True)
+
+    assert "implement" in feature.system_prompt and "fix one bug" not in feature.system_prompt
+    assert feature.model_copy(update={"system_prompt": bug.system_prompt}) == bug
+    assert '"feat: "' in pr_author_spec(feature=True).system_prompt
+    assert pr_author_spec(feature=False).system_prompt.count('"fix: "') == 1

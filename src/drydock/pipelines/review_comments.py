@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import suppress
 
 from drydock.agents.fixer import reviewer_reply_spec
+from drydock.core.caps import Caps
 from drydock.core.subagent import Spawner
 from drydock.core.untrusted import fenced, without_hidden_comments
 from drydock.integrations.github_api import ReviewNote
@@ -18,8 +19,6 @@ from drydock.pipelines.forgery import suspicious_lines
 from drydock.pipelines.runners import TestRunner, detect_runner
 from drydock.pipelines.tidy import tidy
 from drydock.pipelines.verify import (
-    MAX_CHANGED_FILES,
-    MAX_CHANGED_LINES,
     Attempt,
     Baseline,
     FileChange,
@@ -55,7 +54,7 @@ async def address_reviews(
     task = "Address these review comments:\n" + "\n\n".join(blocks)
 
     async def check(hint: str, changes: Mapping[str, str]) -> Attempt:
-        return await checked_change(sandbox, hint, changes, required, broken, runner)
+        return await checked_change(sandbox, hint, changes, required, broken, runner, spawner.caps)
 
     attempts = await run_fixers(
         sandbox,
@@ -85,7 +84,9 @@ async def checked_change(
     required: frozenset[str],
     broken: frozenset[str],
     runner: TestRunner,
+    caps: Caps | None = None,
 ) -> Attempt:
+    caps = caps or Caps()
     before: dict[str, str] = {}
     for path in changes:
         with suppress(OSError, SandboxError, UnicodeDecodeError):  # else it is a new file
@@ -98,7 +99,7 @@ async def checked_change(
         reason = "no source file was changed"
     elif failing_lint:
         reason = f"ruff check fails on {', '.join(failing_lint)}"
-    elif files > MAX_CHANGED_FILES or lines > MAX_CHANGED_LINES:
+    elif files > caps.patch_max_files or lines > caps.patch_max_lines:
         reason = f"too large: {lines} lines in {files} files"
     elif reaching := suspicious_lines(before, changes, runner):
         reason = f"it reaches into the test runner ({reaching})"

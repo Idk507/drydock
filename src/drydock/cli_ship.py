@@ -86,7 +86,9 @@ def ship(
     # Everything the review needs is set up first, so a bad setting stops before the push.
     try:
         client = create_client(settings)
-        policy = SandboxPolicy(image=image, exec_timeout_s=600, lifetime_s=4 * 3600)
+        policy = SandboxPolicy(
+            image=image, exec_timeout_s=settings.exec_timeout_s, lifetime_s=4 * 3600
+        )
         run_id = new_run_id()
         tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
     except (ConfigError, ValidationError, OSError) as error:
@@ -147,6 +149,7 @@ async def _review(
         max_seconds=settings.run_max_minutes * 60,
         max_tokens=settings.run_max_tokens,
         hooks=default_hooks(tracer),
+        caps=settings.caps(),
     )
     with TemporaryDirectory() as folder:
         # The reviewers see the commit being shipped, not whatever else is in the checkout.

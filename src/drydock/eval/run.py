@@ -72,7 +72,11 @@ async def evaluate_case(
         metered = spawner.fresh()  # each case is one run, with the run's limits
     else:
         metered = MeteredSpawner(
-            spawner.client, spawner.tracer, hooks=spawner.hooks, skills=spawner.skills
+            spawner.client,
+            spawner.tracer,
+            hooks=spawner.hooks,
+            skills=spawner.skills,
+            caps=spawner.caps,
         )
     board = History.open(runs_dir, new_run_id())
     assert isinstance(board, History)

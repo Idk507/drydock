@@ -26,7 +26,7 @@ none) and open the PR. It is always a draft and is never merged.
 - The issue text is untrusted. The title and body are taken as they were when the fix was asked
   for; only maintainers' comments are added. Anyone can write an issue, so **read it before you
   label it**, and read the diff: your CI will run it.
-- Each issue gets at most 3 attempts (dry runs counted apart), and the same issue text is tried
+- Each issue gets at most 3 attempts (`steward_max_attempts`; dry runs counted apart), and the same issue text is tried
   once. Add a comment and `@drydock fix` to try again.
 - `@drydock stop` on the issue, from a writer, is permanent for it.
 - Repeated deliveries, bots and Drydock's own comments are ignored.

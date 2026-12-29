@@ -31,8 +31,6 @@ from drydock.tools.shell import shell_tools
 Depth = Literal["quick", "standard", "deep"]
 
 RULES_FILE = "REVIEW.md"
-MAX_CHECKS = 20
-MAX_NITS = 5
 _SEVERITY_ORDER: dict[Severity, int] = {"important": 0, "nit": 1, "pre_existing": 2}
 
 # A change to one of these can alter what CI runs, what gets installed or what agents are told.
@@ -42,6 +40,7 @@ PROTECTED = (
     "*CLAUDE.md",
     "*AGENTS.md",
     "*REVIEW.md",
+    "*drydock.toml",
     ".claude/*",
     ".drydock/*",
     ".githooks/*",
@@ -241,9 +240,10 @@ async def review_pr(
         mark = await fingerprint(finding.path, finding.line)
         if not said(mark, finding.claim, carried) and not said(mark, finding.claim, found):
             fresh.append((candidate, mark))
+    max_checks, max_nits = spawner.caps.review_max_checks, spawner.caps.review_max_nits
     fresh.sort(key=lambda pair: _SEVERITY_ORDER[pair[0].finding.severity])
-    if len(fresh) > MAX_CHECKS:
-        problems.append(f"{len(fresh) - MAX_CHECKS} findings were not checked (limit {MAX_CHECKS})")
+    if len(fresh) > max_checks:
+        problems.append(f"{len(fresh) - max_checks} findings were not checked (limit {max_checks})")
 
     async def check(pair: tuple[_Candidate, str]) -> tuple[Check | None, str, float]:
         finding = pair[0].finding
@@ -266,9 +266,9 @@ async def review_pr(
                 await workspace.close()
         return result.output, f"{result.stop_reason}: {result.summary}", result.cost_usd
 
-    checked = await fan_out(check, fresh[:MAX_CHECKS], max_parallel=max_parallel)
+    checked = await fan_out(check, fresh[:max_checks], max_parallel=max_parallel)
     rejected = 0
-    for (candidate, mark), done in zip(fresh[:MAX_CHECKS], checked, strict=True):
+    for (candidate, mark), done in zip(fresh[:max_checks], checked, strict=True):
         finding = candidate.finding
         verdict, why, spent = done.value or (None, done.error or "cancelled", 0.0)
         cost += spent
@@ -300,7 +300,7 @@ async def review_pr(
     reported: list[ReviewFinding] = []
     for f in found:
         nits += f.severity == "nit"
-        if f.severity != "nit" or nits <= MAX_NITS:
+        if f.severity != "nit" or nits <= max_nits:
             reported.append(f)
     return ReviewReport(
         findings=tuple(reported),
@@ -309,7 +309,7 @@ async def review_pr(
         notices=tuple(notices),
         problems=tuple(problems),
         rejected=rejected,
-        nits_hidden=max(0, nits - MAX_NITS),
+        nits_hidden=max(0, nits - max_nits),
         cost_usd=cost,
     )
 

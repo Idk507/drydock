@@ -318,6 +318,7 @@ async def evaluate_instance(
                         spawner.tracer,
                         hooks=spawner.hooks,
                         skills=spawner.skills,
+                        caps=spawner.caps,
                     )
                 opened = History.open(runs_dir, new_run_id())
                 assert isinstance(opened, History)
@@ -470,6 +471,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_seconds=settings.run_max_minutes * 60,
                 max_tokens=settings.run_max_tokens,
                 hooks=default_hooks(tracer),
+                caps=settings.caps(),
             )
             runs_dir, provider = settings.runs_dir, settings.llm_provider
         variant = f"SWE-bench-Lite subset of {len(chosen)}, fixers={args.fixers}, {args.image}"

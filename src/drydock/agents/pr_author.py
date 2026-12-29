@@ -30,3 +30,17 @@ or links, and don't list the checks that were run: that part is added for you.
 
 {UNTRUSTED}""",
 )
+
+
+def pr_author_spec(*, feature: bool) -> AgentSpec:
+    if not feature:
+        return PR_AUTHOR
+    prompt = (
+        PR_AUTHOR.system_prompt.replace("a bug fix", "a new feature")
+        .replace('"fix: "', '"feat: "')
+        .replace(
+            "what was wrong and what the diff\nchanges",
+            "what was asked for and what the diff\nadds",
+        )
+    )
+    return PR_AUTHOR.model_copy(update={"system_prompt": prompt})

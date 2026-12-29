@@ -37,6 +37,7 @@ async def run_fixers(
     extra_tools: Sequence[Tool] = (),
     stopped: list[str] | None = None,
     plugins: Plugins = NO_PLUGINS,
+    feature: bool = False,
     guidance: bool = True,
 ) -> tuple[Attempt, ...]:
     """One attempt per hint, in order. `base` holds the unfixed code and the failing tests.
@@ -64,9 +65,9 @@ async def run_fixers(
             if spec_for:
                 spec = spec_for(hint)
             elif added:
-                spec = fixer_spec(hint, added.approach, added.skills)
+                spec = fixer_spec(hint, added.approach, added.skills, feature=feature)
             else:
-                spec = fixer_spec(hint)
+                spec = fixer_spec(hint, feature=feature)
             registry = ToolRegistry(tools)
             result = await spawner.spawn(spec, task, tools=registry, output_type=Patch)
             spent(result.cost_usd)  # counted even if checking the patch fails
@@ -85,7 +86,7 @@ async def run_fixers(
         if check:  # a task with no failing test to judge by
             checked = await check(hint, changes)
         else:
-            checked = await verify(base, hint, changes, test_paths, baseline)
+            checked = await verify(base, hint, changes, test_paths, baseline, spawner.caps)
         why = result.output.rationale if result.output else result.summary
         return checked.model_copy(update={"rationale": why})
 

@@ -6,12 +6,12 @@ import pytest
 from drydock.agents.review_checker import Check
 from drydock.agents.reviewer import Finding, Findings, Severity
 from drydock.core.agent import AgentSpec
+from drydock.core.caps import Caps
 from drydock.core.messages import AgentResult, FrozenModel
 from drydock.core.subagent import Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines.review_pr import (
-    MAX_NITS,
     ReviewFinding,
     ReviewReport,
     render,
@@ -215,15 +215,18 @@ async def test_a_made_up_file_is_reported_without_spending_a_check() -> None:
 
 
 async def test_nits_are_capped() -> None:
-    nits = [finding(f"nit{n} word{n} other{n}", severity="nit") for n in range(MAX_NITS + 2)]
+    nits = [
+        finding(f"nit{n} word{n} other{n}", severity="nit")
+        for n in range(Caps().review_max_nits + 2)
+    ]
     spawner = Scripted(
         findings={"correctness": nits},
-        verdicts={f"nit{n} ": "confirmed nit" for n in range(MAX_NITS + 2)},
+        verdicts={f"nit{n} ": "confirmed nit" for n in range(Caps().review_max_nits + 2)},
     )
 
     report = await review_pr(DIFF, Repo({"calc.py": SOURCE}), spawner, depth="quick")
 
-    assert len(report.findings) == MAX_NITS and report.nits_hidden == 2
+    assert len(report.findings) == Caps().review_max_nits and report.nits_hidden == 2
 
 
 async def test_a_second_review_skips_what_was_said_and_notices_fixes() -> None:

@@ -63,3 +63,16 @@ def test_test_output_cannot_give_actions_workflow_commands(
     result, _ = invoke(tmp_path, monkeypatch, "amy", "failed\n::add-mask::x\r::error::y")
 
     assert "failed" in result.output and "::" not in result.output, result.output
+
+
+def test_a_triggered_fix_honours_the_configured_caps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("DRYDOCK_STEWARD_MAX_ATTEMPTS", "1")
+    monkeypatch.setenv("DRYDOCK_PATCH_MAX_LINES", "17")
+
+    run = cli_steward._Run("o/r", "", push=False)
+
+    assert run.state.max_attempts == 1
+    assert run.spawner.fresh().caps.patch_max_lines == 17
