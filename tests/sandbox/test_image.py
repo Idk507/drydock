@@ -132,3 +132,15 @@ async def test_an_unlocked_project_gets_hashed_wheels_only(
     calls.clear()
     assert await built_image(tmp_path) == ""
     assert [argv[0] for argv in calls] == ["docker"] and name in calls[0]
+
+
+@pytest.mark.parametrize(
+    "entry", ["idna;\\n--no-binary=idna", "idna\\nsix", "idna;\\r--no-binary=idna"]
+)
+def test_one_entry_cannot_smuggle_in_a_second_line(tmp_path: Path, entry: str) -> None:
+    """A `--no-binary` line would make uv build a source package, running its code on the host."""
+    text = f'[project]\nname = "a"\ndependencies = ["{entry}"]\n'
+    (tmp_path / "pyproject.toml").write_text(text, encoding="utf-8")
+
+    with pytest.raises(SandboxError):
+        unlocked_requirements(tmp_path)

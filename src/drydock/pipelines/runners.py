@@ -73,7 +73,8 @@ UNITTEST = TestRunner(
     unittest_proof.PROOF_SCRIPT,
     unittest_proof.SUITE_SCRIPT,
     re.compile(
-        r"\bunittest\b(?!\.mock\b| import mock\b)|addSuccess|addFailure|addError|addSubTest"
+        r"\bunittest\b(?!\.mock\b| import mock(?: as \w+)?[ \t]*(?:#|$))"
+        r"|addSuccess|addFailure|addError|addSubTest"
         r"|_callTestMethod|TestResult"
     ),
     _unittest_file,
@@ -88,7 +89,9 @@ def get_runner(name: str) -> TestRunner:
 _PYTEST_FILES = frozenset({"conftest.py", "pytest.ini", ".pytest.ini", "pytest.toml"})
 _IMPORTS_UNITTEST = re.compile(r"(?m)^\s*(?:import|from)\s+unittest\b")
 # Tests `python -m unittest` would not run.
-_PYTEST_STYLE = re.compile(r"(?m)^(?:async\s+)?def\s+test|^class\s+Test\w*\s*:|\bpytest\b")
+_PYTEST_STYLE = re.compile(
+    r"(?m)^(?:async\s+)?def\s+test|^class\s+Test\w*\s*(?:\(\s*(?:object)?\s*\))?\s*:|\bpytest\b"
+)
 
 
 async def detect_runner(sandbox: Sandbox) -> TestRunner:
@@ -122,7 +125,7 @@ async def detect_runner(sandbox: Sandbox) -> TestRunner:
             )
             if name.endswith("_test.py") and not name.startswith("test"):
                 return PYTEST  # pytest collects it, unittest's pattern does not
-            if not packaged:
+            if not packaged or not parts[-1].removesuffix(".py").isidentifier():
                 return PYTEST
             found = found or bool(_IMPORTS_UNITTEST.search(text))
     except SandboxError:

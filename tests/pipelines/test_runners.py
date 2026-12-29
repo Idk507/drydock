@@ -47,7 +47,10 @@ async def test_a_plain_unittest_project_is_detected() -> None:
         {"tests/test_other.py": "def test_plain():\n    pass\n"},
         {"tests/test_other.py": "import unittest\nimport pytest\n"},
         {"tests/test_other.py": "import unittest\nclass TestX:\n    pass\n"},
+        {"tests/test_other.py": "import unittest\nclass TestX():\n    pass\n"},
+        {"tests/test_other.py": "import unittest\nclass TestX(object):\n    pass\n"},
         {"tests/app_test.py": "import unittest\n"},
+        {"tests/test_a-b.py": "import unittest\n"},  # discovery skips the name
         {"other/test_x.py": "import unittest\n"},  # not a package: discovery would skip it
     ],
 )
@@ -162,7 +165,15 @@ def test_the_tests_run_tool_takes_the_same_ids() -> None:
 
 
 @pytest.mark.parametrize(
-    "line", ["unittest.TestCase.assertEqual = f", "from unittest import case", "r.addSuccess(t)"]
+    "line",
+    [
+        "unittest.TestCase.assertEqual = f",
+        "from unittest import case",
+        "r.addSuccess(t)",
+        "from unittest import mock, TestCase",
+        "from unittest import mock; from unittest import TestCase",
+        "from unittest import mock, \\",
+    ],
 )
 def test_a_patch_that_reaches_into_unittest_is_flagged(line: str) -> None:
     assert suspicious_lines({}, {"app.py": line}, UNITTEST)
@@ -176,3 +187,31 @@ def test_mocks_are_not_flagged_and_pytest_rules_are_unchanged() -> None:
 def test_unittest_test_files_are_off_limits_to_fixers() -> None:
     assert UNITTEST.protects("pkg/testing_things.py") and UNITTEST.protects("tests.py")
     assert not PYTEST.protects("pkg/testing_things.py")
+
+
+# A package's `load_tests` is asked only by discovery, the run that has no canary.
+HOOK = """
+def load_tests(loader, tests, pattern):
+    import sys
+    found = loader.discover(__path__[0], "test_x.py", sys.path[0])
+    sys.modules["tests.test_x"].T.test_add = lambda self: None
+    return found
+"""
+
+
+def test_a_package_cannot_choose_what_discovery_runs(tmp_path: Path) -> None:
+    result = suite(tmp_path, {"tests/test_x.py": FAILING, "tests/__init__.py": HOOK})
+
+    assert "tests/test_x.py::T.test_add" in result.failed
+
+
+def test_a_package_cannot_stand_in_for_a_test_file(tmp_path: Path) -> None:
+    fake = "from pathlib import Path\n__file__ = str(Path(__file__).parent) + '.py'\n" + (
+        "import unittest\nclass T(unittest.TestCase):\n    def test_add(self):\n        pass\n"
+    )
+    files = {"tests/test_x.py": FAILING, "tests/test_x/__init__.py": fake}
+
+    for paths in ((), ("tests/test_x.py",)):
+        result = suite(tmp_path, files, *paths)
+        assert "tests/test_x.py::T.test_add" not in result.passed
+        assert "tests/test_x.py" in result.broken

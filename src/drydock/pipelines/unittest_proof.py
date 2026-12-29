@@ -9,7 +9,7 @@ from drydock.pipelines.proof import _MARK, _PROOF_MARK, PROVEN
 
 # Shared by both scripts.
 _COMMON = """
-import contextlib, io, json, os, re, sys, unittest  # before the repo is on sys.path
+import contextlib, importlib, io, json, os, re, sys, traceback, unittest  # before sys.path
 
 def test_id(test):
     cls = type(test)
@@ -19,16 +19,39 @@ def test_id(test):
     path = os.path.relpath(file).replace(os.sep, "/")
     return path + "::" + cls.__qualname__ + "." + test._testMethodName
 
+# Not `discover`: that lets any package's `load_tests` choose what runs, and the canary is only
+# in runs that name their tests.
+def test_files():
+    for folder, folders, names in os.walk("."):
+        folders[:] = sorted(
+            d for d in folders
+            if d.isidentifier() and os.path.isfile(os.path.join(folder, d, "__init__.py"))
+        )
+        for name in sorted(names):
+            if re.fullmatch(r"test\\w*[.]py", name):
+                yield os.path.join(folder, name).removeprefix("." + os.sep).replace(os.sep, "/")
+
 def load(paths):
     loader = unittest.TestLoader()
-    if not paths:
-        return loader.discover(".", pattern="test*.py", top_level_dir=".")
-    names = []
-    for path in paths:
+    suite, broken = unittest.TestSuite(), {}
+    for path in paths or test_files():
         file, _, rest = path.partition("::")
-        name = file.removesuffix(".py").replace("/", ".")
-        names.append(name + "." + rest if rest else name)
-    return loader.loadTestsFromNames(names)
+        stem = file.removesuffix(".py")
+        try:
+            # Python would import the package, not the test file of the same name.
+            if os.path.isfile(stem + "/__init__.py"):
+                raise ImportError("a package stands in for " + file)
+            module = importlib.import_module(stem.replace("/", "."))
+        except unittest.SkipTest:
+            continue
+        except BaseException:
+            broken[file] = traceback.format_exc()
+            continue
+        if rest:
+            suite.addTests(loader.loadTestsFromName(rest, module))
+        else:
+            suite.addTests(loader.loadTestsFromModule(module))
+    return suite, broken
 
 def read_tag():
     with open(sys.argv[1], encoding="ascii") as handle:
@@ -87,7 +110,7 @@ def run():
                 self.proven = True
 
     result = Proof()
-    load(paths).run(result)
+    load(paths)[0].run(result)
     if result.proven and not result.wasSuccessful():
         sys.__stdout__.write(chr(10) + "{_PROOF_MARK} " + nonce + chr(10))
         sys.__stdout__.flush()
@@ -140,7 +163,10 @@ def run():
     result = Results()
     sink = io.StringIO()
     with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
-        load(paths).run(result)
+        suite, unloaded = load(paths)
+        suite.run(result)
+    broken |= set(unloaded)
+    errors += unloaded.values()
     pattern = r"(?m)^ModuleNotFoundError: No module named '([A-Za-z_]\\w*)"
     found = dict(
         code=1 if failed or broken else (0 if result.testsRun else 5),

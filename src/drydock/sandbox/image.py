@@ -43,9 +43,11 @@ REQUIREMENT_FILES = (
 )
 INPUT_FILES = ("pyproject.toml", "uv.lock", *REQUIREMENT_FILES)
 # A name, extras, versions and markers: nothing that names a file, an address or an option.
+# Spaces only, never `\s`: a second line could be `--no-binary`, and uv would then run a source
+# package's build on the host.
 _REQUIREMENT = re.compile(
-    r"[A-Za-z0-9][A-Za-z0-9._-]*\s*(?:\[[A-Za-z0-9._,\s-]*\])?"
-    r"\s*[<>=!~0-9A-Za-z.*,+()\s]*(?:;[A-Za-z0-9._'\"<>=!~,()\s-]*)?"
+    r"[A-Za-z0-9][A-Za-z0-9._-]*[ \t]*(?:\[[A-Za-z0-9._, \t-]*\])?"
+    r"[ \t]*[<>=!~0-9A-Za-z.*,+() \t]*(?:;[A-Za-z0-9._'\"<>=!~,() \t-]*)?"
 )
 _ARCHIVE = re.compile(r"(?i)\.(whl|zip|tar|gz|bz2|xz|tgz)$")
 
