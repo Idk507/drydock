@@ -234,7 +234,10 @@ uv run drydock steward-serve --github owner/name
 ```
 
 The sandbox has no network, so tests that import third-party packages need an image that holds
-them. Build one for a uv project from a checkout you trust. `fix-ci` takes it as `--image`;
+them. Build one from a checkout you trust: from its `uv.lock`, or else from its
+`requirements*.txt` files or `pyproject.toml` (plain package names and versions, wheels only).
+Tests run with pytest, or with `unittest` when the project has a `tests` package and nothing in
+it points to pytest. Other languages are not supported. `fix-ci` takes the image as `--image`;
 `steward` finds the one built for the PR's base branch by itself, and never builds one:
 
 ```powershell

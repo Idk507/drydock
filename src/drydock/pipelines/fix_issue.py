@@ -14,7 +14,7 @@ from drydock.agents.explorer import STRATEGIES, Candidates, explorer_spec
 from drydock.agents.fixer import HINTS
 from drydock.agents.localizer import LOCALIZER, Localization, merge_candidates
 from drydock.agents.repro_judge import REPRO_JUDGE, Judgement
-from drydock.agents.reproducer import REPRODUCER, Repro, write_test_tool
+from drydock.agents.reproducer import Repro, reproducer_spec, write_test_tool
 from drydock.agents.triage import TRIAGE, TriageReport
 from drydock.core.blackboard import Blackboard, Stage
 from drydock.core.fanout import fan_out
@@ -25,7 +25,8 @@ from drydock.core.tools import ToolRegistry
 from drydock.core.untrusted import fenced, without_hidden_comments
 from drydock.integrations.tavily_client import TavilyClient
 from drydock.pipelines.fixers import run_fixers
-from drydock.pipelines.proof import is_proven, new_tag_file, proof_command
+from drydock.pipelines.proof import is_proven, new_tag_file
+from drydock.pipelines.runners import PYTEST, TestRunner, detect_runner
 from drydock.pipelines.tidy import tidy
 from drydock.pipelines.verify import Attempt, best, measure_baseline
 from drydock.sandbox.base import ExecResult, ExecSandbox
@@ -122,6 +123,8 @@ async def fix_issue(
 
     try:
         existing = await sandbox.list_files()
+        runner = await detect_runner(sandbox)  # before anything can write to the workspace
+        spawner.tracer.event("test_runner", runner=runner.name)
         report_text = fenced("issue", without_hidden_comments(issue))
 
         triage = take(
@@ -173,13 +176,14 @@ async def fix_issue(
         written: dict[str, str] = {}
         writer = write_test_tool(sandbox, existing, written)
         # A plugin's guides first: models tend to load the first one that looks close.
-        skills = tuple(dict.fromkeys((*plugins.reproducer_skills, *REPRODUCER.skills)))
+        spec = reproducer_spec(runner.name)
+        skills = tuple(dict.fromkeys((*plugins.reproducer_skills, *spec.skills)))
         research = [research_tool(web, spawner, add, repo=base)] if web else []
         repro = take(
             await spawner.spawn(
-                REPRODUCER.model_copy(update={"skills": skills}),
+                spec.model_copy(update={"skills": skills}),
                 f"{context}\n\nLocalization:\n{localization.model_dump_json()}",
-                tools=ToolRegistry([*readers, writer, *shell_tools(sandbox), *research]),
+                tools=ToolRegistry([*readers, writer, *shell_tools(sandbox, runner), *research]),
                 output_type=Repro,
             )
         )
@@ -191,7 +195,7 @@ async def fix_issue(
             raise _Stop(f"ruff check fails on {repro.test_path}, with no safe fix")
         content = tidied[repro.test_path]
         await base.write_text(repro.test_path, content)
-        proof, proven = await _prove(base, repro.test_path)
+        proof, proven = await _prove(base, repro.test_path, runner)
         if not proven:
             raise _Stop(
                 f"{repro.test_path} does not fail on the unfixed code "
@@ -226,6 +230,7 @@ async def fix_issue(
                 spent=add,
                 web=web,
                 plugins=plugins,
+                runner=runner,
             )
     except _Stop as stop:
         # FIXING can only end in a verdict; anything earlier needs more information.
@@ -270,10 +275,11 @@ async def _fix_stage(
     spent: Callable[[float], None],
     web: TavilyClient | None,
     plugins: Plugins,
+    runner: TestRunner = PYTEST,
 ) -> tuple[tuple[Attempt, ...], Attempt | None]:
     if board.stage != "FIXING":
         board.advance("FIXING")
-    baseline = await measure_baseline(base, test_path)
+    baseline = await measure_baseline(base, test_path, runner)
     if baseline is None:
         raise _Stop("the existing tests did not report results, so no fix can be judged")
     task = (
@@ -340,11 +346,12 @@ async def _resume(
     winner: Attempt | None = None
     reason = ""
     fixing = False
+    runner = await detect_runner(sandbox)
     base = await sandbox.snapshot()
     try:
         await base.write_text(repro.test_path, saved.content)
         # The repository may have moved on since the run stopped: prove it again.
-        proof, proven = await _prove(base, repro.test_path)
+        proof, proven = await _prove(base, repro.test_path, runner)
         if not proven:
             raise _Stop(f"{repro.test_path} no longer fails on this code; start a new run")
         judged = await spawner.spawn(
@@ -373,6 +380,7 @@ async def _resume(
                 spent=add,
                 web=web,
                 plugins=plugins,
+                runner=runner,
             )
             if winner is None:
                 reason = _no_patch(board)
@@ -412,14 +420,14 @@ def _stage(board: Blackboard) -> Stage:
     return board.stage
 
 
-async def _prove(base: ExecSandbox, test_path: str) -> tuple[ExecResult, bool]:
+async def _prove(base: ExecSandbox, test_path: str, runner: TestRunner) -> tuple[ExecResult, bool]:
     """Run the test on a throwaway copy, so its side effects don't stay in `base`."""
     copy = await base.snapshot()
     try:
         nonce = uuid4().hex
         tag_file = new_tag_file()
         await copy.write_text(tag_file, nonce)
-        result = await copy.exec(proof_command(test_path, tag_file))
+        result = await copy.exec(runner.proof_command(test_path, tag_file))
     finally:
         await copy.close()
     return result, not result.timed_out and is_proven(result.exit_code, result.stdout, nonce)

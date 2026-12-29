@@ -64,3 +64,12 @@ Deliverable: a Repro, submitted with submit_result.
 
 {UNTRUSTED}""",
 )
+
+
+def reproducer_spec(runner: str) -> AgentSpec:
+    """The reproducer for a repository whose tests `runner` runs."""
+    if runner == "pytest":
+        return REPRODUCER
+    prompt = REPRODUCER.system_prompt.replace("one pytest test", f"one {runner} test case")
+    skills = (f"python-{runner}-repro", "read-stack-trace")
+    return REPRODUCER.model_copy(update={"system_prompt": prompt, "skills": skills})
