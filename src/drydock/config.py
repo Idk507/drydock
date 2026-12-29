@@ -274,11 +274,11 @@ class Settings(BaseSettings):
     # Remember fixes and failures between runs, in memory.db beside the runs.
     memory: bool = Field(default=True, validation_alias="DRYDOCK_MEMORY")
     # A ceiling for one whole run, on top of each agent's own budget.
-    run_max_usd: PositiveFloat = Field(default=3.0, validation_alias="DRYDOCK_RUN_MAX_USD")
-    run_max_minutes: PositiveFloat = Field(default=30.0, validation_alias="DRYDOCK_RUN_MAX_MINUTES")
+    run_max_usd: PositiveFloat = Field(default=10.0, validation_alias="DRYDOCK_RUN_MAX_USD")
+    run_max_minutes: PositiveFloat = Field(default=90.0, validation_alias="DRYDOCK_RUN_MAX_MINUTES")
     # Bounds a run whose model has no listed price, where the dollar limit counts nothing.
     run_max_tokens: PositiveInt = Field(
-        default=1_000_000, validation_alias="DRYDOCK_RUN_MAX_TOKENS"
+        default=5_000_000, validation_alias="DRYDOCK_RUN_MAX_TOKENS"
     )
     # Caps with the built-in values as defaults; also settable in drydock.toml.
     patch_max_files: PositiveInt = Field(default=5, validation_alias="DRYDOCK_PATCH_MAX_FILES")

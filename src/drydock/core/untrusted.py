@@ -42,6 +42,37 @@ def visible(text: str) -> str:
     )
 
 
+# The delimiters `fenced` writes.
+_FENCE = re.compile(r"<(/?)([a-z][a-z-]*-[0-9a-f]{8})>")
+
+
+def _open_fence(text: str) -> str | None:
+    """The fence still open at the end of `text`. Only its own closing tag ends one."""
+    inside = None
+    for match in _FENCE.finditer(text):
+        closing, name = match.groups()
+        if inside is None and not closing:
+            inside = name
+        elif closing and name == inside:
+            inside = None
+    return inside
+
+
+def clipped(text: str, limit: int) -> str:
+    """`text` with its middle cut out if it is over `limit`: the start and the end are kept.
+    A fence the cut runs through is closed before the gap, or opened again after it, so no
+    fenced text ends up outside its fence."""
+    if len(text) <= limit:
+        return text
+    head = text[: limit // 2]
+    tail = text[len(text) - (limit - len(head)) :]
+    before = _open_fence(head)
+    after = _open_fence(text[: len(text) - len(tail)])
+    close = f"\n</{before}>" if before and before != after else ""
+    reopen = f"<{after}>\n" if after and after != before else ""
+    return f"{head}{close}\n[output cut: {len(text) - limit} characters cut]\n{reopen}{tail}"
+
+
 def fenced(tag: str, text: str, *, limit: int = MAX_CHARS) -> str:
     """`text` between delimiters it can't guess, so it can't close its own block."""
     body = visible(text)

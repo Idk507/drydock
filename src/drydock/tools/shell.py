@@ -5,12 +5,24 @@ characters. These tools can't be built over the read-only `LocalUnsafe` provider
 `exec`, so nothing from the target repo ever runs on the host.
 """
 
-from pydantic import Field
+import json
+
+from pydantic import Field, field_validator
 
 from drydock.core.messages import FrozenModel
 from drydock.core.tools import Tool, tool
 from drydock.pipelines.runners import PYTEST, TestRunner
 from drydock.sandbox.base import ExecResult, ExecSandbox
+
+# Puts a `src` layout project on the import path as the verifier does (pipelines/proof.py). Set
+# per command, not on the container: the verifier's scripts must import pytest before any repo
+# folder is importable.
+IMPORTABLE = (
+    "sh",
+    "-c",
+    'PYTHONPATH="/workspace:/workspace/src${PYTHONPATH:+:$PYTHONPATH}" exec "$@"',
+    "sh",
+)
 
 
 class RunArgs(FrozenModel):
@@ -27,6 +39,19 @@ class TestArgs(FrozenModel):
     )
     keyword: str | None = Field(default=None, description="Only tests matching this (-k)")
 
+    @field_validator("paths", mode="before")
+    @classmethod
+    def _one_path_as_text(cls, value: object) -> object:
+        """Weaker models send `"a.py"` or `'["a.py"]'` where a list is expected."""
+        if not isinstance(value, str):
+            return value
+        if value.lstrip().startswith("["):
+            try:
+                return json.loads(value)
+            except ValueError:
+                pass  # a file name that starts with a bracket
+        return (value,) if value else ()
+
 
 def shell_tools(sandbox: ExecSandbox, runner: TestRunner = PYTEST) -> list[Tool]:
     """Tools that run code in `sandbox`. Its policy sets the time and output limits."""
@@ -34,7 +59,7 @@ def shell_tools(sandbox: ExecSandbox, runner: TestRunner = PYTEST) -> list[Tool]
 
     @tool("shell.run", "Run a program in the sandboxed copy of the repo.", timeout_s=timeout)
     async def run(args: RunArgs) -> str:
-        return format_result(await sandbox.exec(args.argv))
+        return format_result(await sandbox.exec((*IMPORTABLE, *args.argv)))
 
     about = f"Run {runner.name} in the sandboxed copy of the repo."
 
@@ -43,7 +68,8 @@ def shell_tools(sandbox: ExecSandbox, runner: TestRunner = PYTEST) -> list[Tool]
         for path in args.paths:
             if path.startswith("-"):
                 raise ValueError(f"not a test path: {path!r}")  # would be read as an option
-        return format_result(await sandbox.exec(runner.run_argv(args.paths, args.keyword)))
+        argv = runner.run_argv(args.paths, args.keyword)
+        return format_result(await sandbox.exec((*IMPORTABLE, *argv)))
 
     return [run, run_tests]
 

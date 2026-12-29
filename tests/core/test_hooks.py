@@ -26,14 +26,14 @@ from drydock.core.trace import Tracer, read_trace
 from drydock.llm.client import LLMError
 from drydock.llm.fake import FakeLLMClient
 from drydock.sandbox.base import ExecResult
-from drydock.tools.shell import shell_tools
+from drydock.tools.shell import IMPORTABLE, shell_tools
 
 ran: list[tuple[str, ...]] = []
 
 
 class RecordingSandbox:
     async def exec(self, argv: tuple[str, ...]) -> ExecResult:
-        ran.append(tuple(argv))
+        ran.append(tuple(argv[len(IMPORTABLE) :]))
         return ExecResult(exit_code=0, stdout="done", stderr="")
 
 

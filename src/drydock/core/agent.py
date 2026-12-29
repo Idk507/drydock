@@ -42,6 +42,7 @@ SUBMIT_TOOL = "submit_result"
 MIN_EXTRA_TOKENS = 1000  # below this, a second try isn't worth a request
 RETRY_OUTPUT_TOKENS = 16_000  # for the second try at a reply that was cut off
 MAX_LLM_RETRIES = 2
+TOKEN_WARNING_AT = 0.8  # of `max_total_tokens`
 RETRY_DELAY_S = 2.0
 CUT_OFF = (
     "Your last reply was cut off by the length limit before it was usable. Think briefly and "
@@ -126,6 +127,7 @@ class _Run[T: FrozenModel]:
         self.output_limit = agent.spec.max_output_tokens
         self.enlarged = False  # a cut-off reply raises the limit only once
         self.hurried = False  # and after that is asked only once to be brief
+        self.warned = False  # told once that the token budget is nearly used
         self.lost_call = False  # a call failed: it may be billed, with no usage to show
         self.wrapping_up = False  # a typed agent may now only submit
         self.seen: dict[tuple[str, str], str] = {}  # call -> the result it last gave
@@ -155,6 +157,7 @@ class _Run[T: FrozenModel]:
             if self.turns >= limit:
                 return self._stop("max_turns", f"no answer after {self.turns} model calls")
             offered = definitions
+            self._warn_of_budget()
             if self.turns >= self.spec.max_turns - 1:
                 how = "Answer" if self.agent._plain_answer else f"Call {SUBMIT_TOOL}"
                 last = f"This is your last reply. {how} now with what you have."
@@ -231,6 +234,19 @@ class _Run[T: FrozenModel]:
                 else f"Finish by calling the {SUBMIT_TOOL} tool."
             )
             self.messages.append(Message(role="user", text=nudge))
+
+    def _warn_of_budget(self) -> None:
+        """Said in time, a model submits what it has instead of being cut off with nothing."""
+        used = self.ledger.usage.budget_tokens()
+        if self.warned or used < self.spec.max_total_tokens * TOKEN_WARNING_AT:
+            return
+        self.warned = True
+        how = "answer" if self.agent._plain_answer else f"call {SUBMIT_TOOL}"
+        warning = (
+            f"You have used about {used * 100 // self.spec.max_total_tokens}% of your token "
+            f"budget. Finish what matters most and {how} soon, or your work is lost."
+        )
+        self.messages.append(Message(role="user", text=warning))
 
     def _compact(self) -> None:
         cut = compact(self.messages, limit=self.spec.max_context_chars)
@@ -314,13 +330,7 @@ class _Run[T: FrozenModel]:
             return None
         if self.ledger.total_usd >= self.spec.max_usd:
             return f"spent ${self.ledger.total_usd:.4f} of ${self.spec.max_usd:.2f}"
-        usage = self.ledger.usage
-        tokens = (
-            usage.input_tokens
-            + usage.output_tokens
-            + usage.cache_read_tokens
-            + usage.cache_write_tokens
-        )
+        tokens = self.ledger.usage.budget_tokens()
         if tokens >= self.spec.max_total_tokens:
             return f"used {tokens} of {self.spec.max_total_tokens} tokens"
         return None

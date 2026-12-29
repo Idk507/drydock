@@ -398,3 +398,31 @@ async def test_only_the_last_reply_is_forced_to_submit() -> None:
     await Agent(spec, client, ToolRegistry([echo]), Verdict).run("task")
 
     assert [r.require_tool for r in client.requests] == [None, SUBMIT_TOOL]
+
+
+def spent(input_tokens: int = 0, cache_read: int = 0) -> LLMResponse:
+    reply = FakeLLMClient.tool_call("util.echo", value="x")
+    usage = Usage(input_tokens=input_tokens, cache_read_tokens=cache_read)
+    return reply.model_copy(update={"usage": usage})
+
+
+async def test_cache_reads_count_a_tenth_toward_the_token_budget() -> None:
+    spec = AgentSpec(name="t", system_prompt="s", max_total_tokens=1000)
+    agent, _ = make([spent(100, 5000), FakeLLMClient.reply("done")], spec=spec)
+
+    result = await agent.run("go")
+
+    assert result.stop_reason == "final"
+    assert result.usage.cache_read_tokens >= 5000  # reported as it was
+
+
+async def test_the_model_is_warned_once_near_its_token_budget() -> None:
+    spec = AgentSpec(name="t", system_prompt="s", max_total_tokens=1000)
+    agent, client = make([spent(850), spent(10), FakeLLMClient.reply("done")], spec=spec)
+
+    result = await agent.run("go")
+
+    assert result.stop_reason == "final"
+    assert not [m for m in client.requests[0].messages if "token budget" in (m.text or "")]
+    warned = [m for m in client.requests[2].messages if "token budget" in (m.text or "")]
+    assert len(warned) == 1

@@ -17,10 +17,14 @@ from pathlib import Path
 import pytest
 
 from drydock.config import SandboxBackend
+from drydock.core.messages import ToolCall
+from drydock.core.tools import ToolRegistry
 from drydock.sandbox.base import ExecSandbox, SandboxError
 from drydock.sandbox.openshell_provider import DISTRO
 from drydock.sandbox.policy import SandboxPolicy
 from drydock.sandbox.select import create_sandbox
+from drydock.tools.search import search_tools
+from drydock.tools.shell import shell_tools
 
 
 def _succeeds(*argv: str) -> bool:
@@ -420,3 +424,45 @@ async def test_openshell_lets_no_process_outlive_its_command(
     look = "cat beat 2>/dev/null; sleep 1; echo; cat beat 2>/dev/null"
     before, after = (await openshell.exec(["sh", "-c", look])).stdout.split("\n")
     assert before == after
+
+
+async def test_search_reads_what_a_command_changed(sandbox: ExecSandbox) -> None:
+    change = (
+        "import os, pathlib; pathlib.Path('pkg').mkdir(); "
+        "[pathlib.Path(f'pkg/m{i}.py').write_text(f'needle = {i}\\n') for i in range(300)]; "
+        "pathlib.Path('odd name [1].py').write_text('needle\\n'); "
+        "pathlib.Path('.env').write_text('needle\\n'); os.symlink('app.py', 'link.py'); "
+        "os.link('app.py', 'hard.py')"
+    )
+    assert (await sandbox.exec(["python", "-c", change])).exit_code == 0
+
+    files = await sandbox.list_files()
+    result = await ToolRegistry(search_tools(sandbox)).run(
+        ToolCall(id="c", name="search.grep", arguments={"pattern": "needle", "max_matches": 200})
+    )
+
+    assert ".env" not in files and "odd name [1].py" in files
+    assert await sandbox.read_text("pkg/m299.py") == "needle = 299\n"
+    assert (await sandbox.read_text("hard.py")).strip() == "print('hi')"
+    assert (await sandbox.read_text("link.py")).strip() == "print('hi')"  # not listed
+    assert "odd name [1].py:1: needle" in result.content and ".env" not in result.content
+
+    await sandbox.exec(["sh", "-c", "echo changed > app.py"])
+    await sandbox.list_files()
+    assert await sandbox.read_text("app.py") == "changed\n"
+
+
+async def test_agent_commands_import_a_src_layout(sandbox: ExecSandbox) -> None:
+    await sandbox.write_text("src/pkg/__init__.py", "VALUE = 1\n")
+    await sandbox.write_text(
+        "tests/test_pkg.py", "from pkg import VALUE\n\ndef test_v():\n    assert VALUE == 1\n"
+    )
+    tools = ToolRegistry(shell_tools(sandbox))
+
+    tests = await tools.run(ToolCall(id="c", name="tests.run", arguments={}))
+    script = await tools.run(
+        ToolCall(id="c", name="shell.run", arguments={"argv": ["python", "-c", "import pkg"]})
+    )
+
+    assert tests.content.startswith("exit code 0"), tests.content
+    assert script.content == "exit code 0"
