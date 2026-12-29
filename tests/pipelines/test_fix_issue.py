@@ -117,7 +117,9 @@ async def test_reaches_reproduced(tmp_path: Path) -> None:
 async def test_a_test_that_does_not_fail_properly_is_not_accepted(
     tmp_path: Path, exit_code: int
 ) -> None:
-    report, board = await run(tmp_path, MemorySandbox(pytest_exit=exit_code), script())
+    replies = script()[:-1]
+    sandbox = MemorySandbox(pytest_exit=exit_code)
+    report, board = await run(tmp_path, sandbox, [*replies, *replies[3:]])  # one retry
 
     assert (report.stage, board.stage) == ("NEEDS_INFO", "NEEDS_INFO")
     assert "does not fail" in report.reason
@@ -749,11 +751,44 @@ async def test_a_feature_gets_an_acceptance_test_and_a_feature_judge(tmp_path: P
 
 
 async def test_an_acceptance_test_must_still_fail_on_the_base(tmp_path: Path) -> None:
-    client = FakeLLMClient(script(triage=FEATURE))
+    replies = script(triage=FEATURE)[:-1]
+    client = FakeLLMClient([*replies, *replies[3:]])
 
     report = await run_feature(tmp_path, client, MemorySandbox(pytest_exit=0))
 
     assert report.stage == "NEEDS_INFO" and "does not fail" in report.reason
+
+
+class FailsOnce(MemorySandbox):
+    """The first test tried doesn't fail; the second does."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.proofs: list[int] = []
+
+    async def exec(self, argv: Sequence[str]) -> ExecResult:
+        result = await super().exec(argv)
+        self.proofs.append(1)
+        if len(self.proofs) == 1:
+            return ExecResult(exit_code=10, stdout="", stderr="ImportError: no item_count\n")
+        return result
+
+    async def snapshot(self) -> "FailsOnce":
+        copy = FailsOnce()
+        copy.files = dict(self.files)
+        copy.proofs, copy.ran_against = self.proofs, self.ran_against
+        return copy
+
+
+async def test_a_test_that_does_not_fail_gets_one_more_try(tmp_path: Path) -> None:
+    replies = script(triage=FEATURE)
+    client = FakeLLMClient([*replies[:-1], *replies[3:]])
+
+    report = await run_feature(tmp_path, client, FailsOnce())
+
+    assert report.stage == "REPRODUCED"
+    retry = client.requests[5].messages[1].text or ""
+    assert "was rejected" in retry and "ImportError: no item_count" in retry
 
 
 async def test_the_judge_can_reject_an_acceptance_test(tmp_path: Path) -> None:
