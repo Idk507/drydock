@@ -94,10 +94,14 @@ def parse_source(source: bytes, *, is_test_file: bool) -> FileFacts | None:
                     arguments.vararg,
                     arguments.kwarg,
                 )
-                local_names.setdefault(qualname, {}).update({a.arg: None for a in every if a})
+                if len(qualname) <= MAX_NAME:
+                    names = {a.arg: None for a in every if a}
+                    local_names.setdefault(qualname, {}).update(names)
             if len(qualname) <= MAX_NAME and len(defs) < MAX_ITEMS:
                 defs.append((kind, qualname, node.lineno, bases, qualname))
-            scope = qualname
+            # Cut, or one huge name would be copied into everything inside it. Still too long,
+            # so what it holds stays unlisted.
+            scope = qualname[: MAX_NAME + 1]
         elif isinstance(node, ast.Import):
             imports += [
                 Import(module=a.name, level=0, name=None, alias=a.asname or a.name)

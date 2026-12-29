@@ -108,6 +108,9 @@ Run once, 13 instances (every one with a local clone), method fixed beforehand, 
 | Name search (BM25, file names, paths) | 6/13 | 10/13 | 10/13 |
 | The same plus the graph | 5/13 | 10/13 | 10/13 |
 
+Run again after a review fixed crashes and wrongly resolved imports (no scoring constant changed):
+the same totals.
+
 **The graph did not help here.** By the rule below this is not a reason to go on to step 3 as
 planned. It is a small sample (3 repositories, mostly one-file patches) and it measures one fixed
 way of adding graph evidence to a ranking, not an agent asking the graph questions.

@@ -8,6 +8,7 @@ link proves nothing.
 """
 
 import builtins
+import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import PurePosixPath
@@ -64,9 +65,12 @@ class _Resolver:
                     self.methods.setdefault(name, []).append((path, qualname))
         self.aliases: dict[str, dict[str, list[Import]]] = {}
         for path, facts in files.items():
-            table = self.aliases.setdefault(path, {})
+            table: dict[str, dict[Import, None]] = {}  # a repeated import says nothing new
             for item in facts.imports:
-                table.setdefault(item.alias, []).append(item)
+                table.setdefault(item.alias, {})[item] = None
+            self.aliases[path] = {alias: list(items) for alias, items in table.items()}
+        self._bases: dict[Node, list[_Target]] = {}
+        self._open_bases = 0
 
     def _module_names(self, path: str) -> set[str]:
         """The dotted names this file can be imported by: from the repo root, and from the
@@ -77,7 +81,11 @@ class _Resolver:
             start -= 1
         if parts[-1] == "__init__":
             parts.pop()
-        return {".".join(p) for p in (parts, parts[start:]) if p}
+        names = [parts]
+        # `import json` means the standard library, not some `examples/json.py`.
+        if start < len(parts) and parts[start] not in sys.stdlib_module_names:
+            names.append(parts[start:])
+        return {".".join(p) for p in names if p}
 
     def module(self, importer: str, name: str, level: int) -> list[_Target]:
         """The files an import names. Empty when it is not part of the repo."""
@@ -91,13 +99,16 @@ class _Resolver:
                     return [_Target((candidate, ""), "exact")]
             return []
         found = self.modules.get(name, [])
-        if not found:  # a script importing its neighbour
+        folder_init = PurePosixPath(importer).with_name("__init__.py").as_posix()
+        if not found and folder_init not in self.files:  # a script importing its neighbour
             beside = PurePosixPath(importer).parent.joinpath(*name.split(".")).as_posix() + ".py"
             return [_Target((beside, ""), "guess")] if beside in self.files else []
         confidence: Confidence = "exact" if len(found) == 1 else "guess"
         return [_Target((path, ""), confidence) for path in found[:MAX_GUESSES]]
 
-    def bound(self, path: str, item: Import, depth: int = 0) -> list[_Target]:
+    def bound(
+        self, path: str, item: Import, depth: int = 0, seen: set[Node] | None = None
+    ) -> list[_Target]:
         """What the name an import binds stands for: files or definitions."""
         if item.name is None:
             return self.module(path, item.module, item.level)
@@ -106,25 +117,30 @@ class _Resolver:
             return found
         results: list[_Target] = []
         for source in self.module(path, item.module, item.level):
-            for target in self.member(source.node[0], item.name, depth + 1):
+            for target in self.member(source.node[0], item.name, depth + 1, seen):
                 confidence: Confidence = source.confidence
                 results.append(
                     _Target(target.node, confidence if target.confidence == "exact" else "guess")
                 )
         return results
 
-    def member(self, path: str, name: str, depth: int = 0) -> list[_Target]:
+    def member(
+        self, path: str, name: str, depth: int = 0, seen: set[Node] | None = None
+    ) -> list[_Target]:
         """The top-level `name` of a file, following re-exports."""
-        if depth > _MAX_DEPTH:
+        seen = set() if seen is None else seen
+        # Once each: files that star-import each other would otherwise be walked exponentially.
+        if depth > _MAX_DEPTH or (path, name) in seen:
             return []
+        seen.add((path, name))
         if name in self.defs[path]:
             return [_Target((path, name), "exact")]
         for item in self.aliases[path].get(name, []):
-            if found := self.bound(path, item, depth + 1):
+            if found := self.bound(path, item, depth + 1, seen):
                 return found
         for item in self.aliases[path].get("*", []):
             for source in self.module(path, item.module, item.level):
-                if found := self.member(source.node[0], name, depth + 1):
+                if found := self.member(source.node[0], name, depth + 1, seen):
                     return found
         return []
 
@@ -141,12 +157,27 @@ class _Resolver:
                 return found
         return []
 
-    def bases(self, owner: Node) -> Iterator[_Target]:
+    def bases(self, owner: Node) -> list[_Target]:
+        """The base classes of a class that are in the repo."""
+        if owner in self._bases:
+            return self._bases[owner]
+        # `class A(A.x)` leads back here, and a long chain of dotted bases nests deeply.
+        if self._open_bases >= _MAX_DEPTH:
+            return []
+        self._bases[owner] = []
+        self._open_bases += 1
         path, qualname = owner
-        for base in self.defs[path][qualname].bases:
-            for target in self.name(path, qualname.rpartition(".")[0], base.split(".")):
-                if target.node[1] and self.defs[target.node[0]][target.node[1]].kind == "class":
-                    yield target
+        found = [
+            target
+            for base in self.defs[path][qualname].bases
+            for target in self.name(path, qualname.rpartition(".")[0], base.split("."))
+            if target.node[1]
+            and target.node != owner
+            and self.defs[target.node[0]][target.node[1]].kind == "class"
+        ]
+        self._open_bases -= 1
+        self._bases[owner] = found
+        return found
 
     def descend(self, start: _Target, rest: list[str]) -> list[_Target]:
         """Follow `a.b.c` from a file or definition."""

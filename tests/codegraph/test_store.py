@@ -143,3 +143,43 @@ def test_a_broken_file_is_kept_as_a_file(tmp_path: Path) -> None:
         stats = graph.build(tmp_path / "r")
         assert stats.unparsed == 1
         assert [s.label for s in graph.find("bad.py")] == ["bad.py"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "class A(A.Inner):\n    pass\n",
+        "class A(B.x):\n    pass\nclass B(A.x):\n    pass\n",
+        "class C0:\n    pass\n"
+        + "".join(f"class C{i}(C{i - 1}.x):\n    pass\n" for i in range(1, 2_000)),
+    ],
+)
+def test_hostile_base_classes_do_not_recurse_for_ever(tmp_path: Path, source: str) -> None:
+    write(tmp_path / "r", {"a.py": source})
+    with CodeGraph(":memory:") as graph:
+        assert graph.build(tmp_path / "r").files == 1
+
+
+def test_star_imports_in_a_circle_end(tmp_path: Path) -> None:
+    write(
+        tmp_path / "r",
+        {"a.py": "from b import *\n" * 40, "b.py": "from a import *\n" * 40 + "x()\n"},
+    )
+    with CodeGraph(":memory:") as graph:
+        assert graph.build(tmp_path / "r").files == 2
+
+
+def test_a_standard_library_import_is_not_a_file_of_the_repo(tmp_path: Path) -> None:
+    write(
+        tmp_path / "r",
+        {
+            "examples/json.py": "def dumps():\n    pass\n",
+            "use.py": "import json\njson.dumps()\n",
+            "pkg/__init__.py": "",
+            "pkg/logging.py": "def getLogger():\n    pass\n",
+            "pkg/a.py": "import logging\nlogging.getLogger()\n",
+        },
+    )
+    with CodeGraph(":memory:") as graph:
+        graph.build(tmp_path / "r")
+        assert [x for x in graph.links() if x.kind in ("imports", "calls")] == []

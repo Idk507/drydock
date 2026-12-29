@@ -37,3 +37,21 @@ def test_bad_input_is_an_error(repo: Path) -> None:
     assert runner.invoke(app, ["graph", "build", "--repo", str(repo / "no")]).exit_code == 2
     args = ["graph", "query", "eat", "f", "--repo", str(repo)]
     assert runner.invoke(app, args).exit_code == 2
+
+
+def test_names_the_console_cannot_show_do_not_crash(repo: Path) -> None:
+    (repo / "b.py").write_text("def \u4e2d():\n    pass\n", encoding="utf-8")
+    result = CliRunner(charset="cp1252").invoke(
+        app, ["graph", "query", "find", "b.py", "--repo", str(repo)]
+    )
+    assert result.exit_code == 0, result.exception
+    result = CliRunner(charset="cp1252").invoke(
+        app, ["graph", "query", "related", "b.py", "--repo", str(repo)]
+    )
+    assert result.exit_code == 0, result.exception
+    (repo / "c.py").write_text("from b import \u4e2d\n\u4e2d()\n", encoding="utf-8")
+    result = CliRunner(charset="cp1252").invoke(
+        app, ["graph", "query", "callers", "\u4e2d", "--repo", str(repo)]
+    )
+    assert result.exit_code == 0, result.exception
+    assert "c.py" in result.stdout

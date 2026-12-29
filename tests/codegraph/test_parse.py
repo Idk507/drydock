@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from drydock.codegraph.parse import parse_source
+from drydock.codegraph.parse import MAX_NAME, parse_source
 
 SOURCE = b"""
 import os.path
@@ -74,3 +74,10 @@ def test_parsing_never_runs_the_code(tmp_path: Path) -> None:
     source = f"open({str(marker)!r}, 'w').close()\n".encode()
     assert parse_source(source, is_test_file=False) is not None
     assert not marker.exists()
+
+
+def test_a_huge_name_is_not_copied_into_everything_inside_it() -> None:
+    source = b"class " + b"A" * 100_000 + b":\n    def f(self, x):\n        g()\n"
+    facts = parse_source(source, is_test_file=False)
+    assert facts is not None
+    assert all(len(call.caller) <= 2 * MAX_NAME for call in facts.calls)

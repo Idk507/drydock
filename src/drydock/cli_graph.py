@@ -6,6 +6,7 @@ read and parsed, never imported or run.
 
 import hashlib
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Annotated, Literal, Never
 
@@ -64,7 +65,7 @@ def query(
     if not lines:
         typer.echo("Nothing found. Calls made at run time are not seen.")
     for line in lines[:MAX_LINES]:
-        typer.echo("".join(c for c in line if c.isprintable()))
+        typer.echo(_shown(line))
     if len(lines) > MAX_LINES:
         typer.echo(f"... and {len(lines) - MAX_LINES} more")
 
@@ -91,6 +92,13 @@ def _build(graph: CodeGraph, repo: Path) -> BuildStats:
     if stats.truncated:
         typer.echo("Warning: the repository is too large to read all of it.", err=True)
     return stats
+
+
+def _shown(line: str) -> str:
+    """Names come from the repository: no control codes, and nothing the output can't encode."""
+    text = "".join(c for c in line if c.isprintable())
+    encoding = sys.stdout.encoding or "utf-8"
+    return text.encode(encoding, "replace").decode(encoding)
 
 
 def _symbol(symbol: Symbol) -> str:
