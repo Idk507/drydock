@@ -259,6 +259,19 @@ One tool, `fix_issue(repo, issue)`, returns the failing test and the patch. It a
 under `--root`, runs one fix at a time under the run limits, and has no GitHub access. A run takes
 minutes, so raise your host's MCP tool timeout (`MCP_TOOL_TIMEOUT` in Claude Code).
 
+### Memory across runs
+
+`fix` and the MCP server remember, per repository, fixes that passed and approaches that did not,
+in `memory.db` under `DRYDOCK_RUNS_DIR`. Later runs get them as fenced hints. `eval` never does.
+
+```powershell
+uv run drydock memory list --repo C:\path\to\repo     # also show, forget, export, import
+uv run drydock memory add "tests need the dev extra" --repo C:\path\to\repo
+uv run drydock memory sync --repo C:\path\to\repo     # learn from merged or closed PRs
+```
+
+Turn it off with `fix --no-memory` or `DRYDOCK_MEMORY=false`.
+
 ### Measure
 
 These call your model many times, so start with one case.

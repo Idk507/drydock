@@ -19,6 +19,7 @@ import typer
 from pydantic import SecretStr, ValidationError
 
 from drydock.agents.fixer import HINTS
+from drydock.cli_memory import attach_pr, open_memory, register_memory
 from drydock.cli_ship import register_ship
 from drydock.cli_steward import register_steward
 from drydock.config import ConfigError, ModelTier, SandboxBackend, Settings
@@ -41,6 +42,7 @@ from drydock.integrations.tavily_client import TavilyClient
 from drydock.llm.client import LLMClient, LLMError
 from drydock.llm.factory import create_client
 from drydock.llm.pricing import cost_text
+from drydock.memory.memory import Memory
 from drydock.pipelines.approvals import Decision, assess_pull, report_check
 from drydock.pipelines.fix_ci import CiReport, fix_ci
 from drydock.pipelines.fix_issue import RESUMABLE, FixReport, fix_issue
@@ -80,6 +82,7 @@ ReportOption = Annotated[
 app = typer.Typer(no_args_is_help=True, add_completion=False)
 register_steward(app)
 register_ship(app)
+register_memory(app)
 
 
 @app.callback()
@@ -194,6 +197,9 @@ def fix(
         list[Path] | None,
         typer.Option(help="A plugin folder you trust, outside --repo (repeatable)"),
     ] = None,
+    no_memory: Annotated[
+        bool, typer.Option("--no-memory", help="Neither use nor save what earlier runs learned")
+    ] = False,
 ) -> None:
     """Reproduce a bug with a failing test and propose a verified fix, inside a sandbox.
     Your repository is not changed: the fix is saved as a diff. With --open-pr the fix is
@@ -250,6 +256,7 @@ def fix(
             tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
             board = Blackboard.open(settings.runs_dir, run_id)
             spawner = _metered(client, tracer, settings)
+            memory = None if no_memory else open_memory(settings, repo, secrets)
             report = runner.run(
                 _within(
                     _fix(
@@ -261,6 +268,7 @@ def fix(
                         exclude=[settings.runs_dir],
                         web=search,
                         plugins=plugins,
+                        memory=memory,
                         keep=kept,
                         backend=settings.sandbox,
                     ),
@@ -350,6 +358,8 @@ def fix(
         except GitHubError as error:
             _fail(redact(str(error), secrets))
         typer.echo(f"Draft PR: {url}")
+        if memory is not None:
+            attach_pr(memory, run_id, url)
         try:
             pr_opened(board, tracer, url)
         except OSError as error:  # the PR exists: don't report the run as failed
@@ -397,6 +407,7 @@ async def _fix(
     exclude: list[Path],
     web: TavilyClient | None = None,
     plugins: Plugins = NO_PLUGINS,
+    memory: Memory | None = None,
     keep: list[DockerSandbox] | None = None,
     backend: SandboxBackend,
 ) -> FixReport:
@@ -407,7 +418,9 @@ async def _fix(
     try:
         if keep is not None:
             keep.append(await sandbox.snapshot())  # before any agent can change it
-        report = await fix_issue(issue, sandbox, spawner, board, web=web, plugins=plugins)
+        report = await fix_issue(
+            issue, sandbox, spawner, board, web=web, plugins=plugins, memory=memory
+        )
         verified = report.stage == "VERIFIED"
         return report
     finally:
