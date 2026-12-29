@@ -445,7 +445,7 @@ async def _review_fix(
 @app.command(name="sandbox-image")
 def sandbox_image(
     repo: Annotated[
-        Path, typer.Option(help="A checkout you trust, such as the base branch, with a uv.lock")
+        Path, typer.Option(help="A checkout you trust, such as the base branch")
     ] = Path(),
     base: Annotated[str, typer.Option(help="Image to build on")] = BASE_IMAGE,
     tag: Annotated[str, typer.Option(help="Name for the image [default: from its contents]")] = "",

@@ -12,6 +12,7 @@ import pytest
 from drydock.agents.steward import MARKER
 from drydock.core.agent import SUBMIT_TOOL
 from drydock.llm.fake import FakeLLMClient
+from drydock.pipelines.steward_pr import Task
 
 from .test_steward_pr import HEAD, STOP, Fake, run, tarball
 
@@ -333,3 +334,42 @@ async def test_a_merge_is_not_pushed_after_the_pr_is_retargeted(tmp_path: Path) 
 
     assert result.outcome == "SKIPPED" and "base branch" in result.reason, result
     assert repo.writes == []
+
+
+UNIT_TESTS = """import unittest
+
+from app import double
+
+
+class Doubles(unittest.TestCase):
+    def test_double(self):
+        self.assertEqual(double(3), 6)
+"""
+
+
+def unit_files(code: str = CODE) -> dict[str, str]:
+    return {"app.py": code, "tests/__init__.py": "", "tests/test_app.py": UNIT_TESTS}
+
+
+@pytest.mark.parametrize("task", ["reviews", "conflicts"])
+@pytest.mark.parametrize("reaching", [False, True])
+async def test_a_unittest_project_is_judged_by_its_own_runner(
+    tmp_path: Path, task: Task, reaching: bool
+) -> None:
+    if task == "reviews":
+        repo = Repo(unit_files())
+        repo.notes = [note("Return 'drydock' here.")]
+        code = RENAMED
+    else:
+        repo = Repo(unit_files(OURS), unit_files(THEIRS), unit_files())
+        code = BOTH
+    if reaching:  # only the unittest runner's scan refuses this
+        code = "import unittest\n" + code
+
+    result = await run(repo, tmp_path, editor(("app.py", code)), task=task)
+
+    if reaching:
+        assert result.outcome == "NOT_FIXED" and "test runner" in str(result.report), result
+        assert repo.writes == []
+    else:
+        assert result.outcome == "PUSHED", result

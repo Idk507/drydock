@@ -18,6 +18,7 @@ from drydock.integrations.local_git import MARKERS, GitError, merge_text
 from drydock.pipelines.fix_ci import CiReport
 from drydock.pipelines.fixers import run_fixers
 from drydock.pipelines.forgery import suspicious_lines
+from drydock.pipelines.runners import TestRunner, detect_runner
 from drydock.pipelines.verify import (
     MAX_CHANGED_LINES,
     Attempt,
@@ -138,27 +139,29 @@ async def resolve_conflicts(
             raise
         return CiReport(outcome="CANNOT_JUDGE", reason=str(error)), None
 
-    results: list[tuple[frozenset[str], frozenset[str]]] = []
-    for commit in (head_sha, base_sha, plan.merge_base):
-        async with checkout(commit) as sandbox:
-            found = await best_effort_passes(sandbox)
-        if found is None:
-            why = f"the tests did not report results on {commit[:12]}"
-            return CiReport(outcome="CANNOT_JUDGE", reason=why), None
-        results.append(found)
-    (mine, mine_red), (other, other_red), (old, _) = results
-    # A test that passed on either side must still pass, unless one side itself dropped it.
-    required = (mine | other) - (old - mine) - (old - other)
-    broken = mine_red | other_red
-
     async with checkout(head_sha, plan.overlay) as sandbox:
+        # The merged code says which runner judges it and both sides, before any of it runs.
+        runner = await detect_runner(sandbox)
+        results: list[tuple[frozenset[str], frozenset[str]]] = []
+        for commit in (head_sha, base_sha, plan.merge_base):
+            async with checkout(commit) as side:
+                found = await best_effort_passes(side, runner)
+            if found is None:
+                why = f"the tests did not report results on {commit[:12]}"
+                return CiReport(outcome="CANNOT_JUDGE", reason=why), None
+            results.append(found)
+        (mine, mine_red), (other, other_red), (old, _) = results
+        # A test that passed on either side must still pass, unless one side itself dropped it.
+        required = (mine | other) - (old - mine) - (old - other)
+        broken = mine_red | other_red
+
         if not plan.conflicted:
-            reason = await still_passes(sandbox, {}, required, broken)
+            reason = await still_passes(sandbox, {}, required, broken, runner)
             outcome = "NO_VALID_FIX" if reason else "VERIFIED"
             return CiReport(outcome=outcome, reason=reason), plan
 
         async def check(hint: str, changes: Mapping[str, str]) -> Attempt:
-            return await _checked(sandbox, plan, hint, changes, required, broken)
+            return await _checked(sandbox, plan, hint, changes, required, broken, runner)
 
         task = "Resolve the conflict markers in these files:\n" + fenced(
             "files", "\n".join(plan.conflicted)
@@ -167,7 +170,7 @@ async def resolve_conflicts(
             sandbox,
             spawner,
             task,
-            Baseline(passed=required, repro_failed=frozenset()),
+            Baseline(passed=required, repro_failed=frozenset(), runner=runner.name),
             (),
             hints=("minimal",),
             max_parallel=1,
@@ -203,6 +206,7 @@ async def _checked(
     changes: Mapping[str, str],
     required: frozenset[str],
     broken: frozenset[str],
+    runner: TestRunner,
 ) -> Attempt:
     # A model writes plain "\n": keep each file's own line endings.
     changes = {p: _like(plan.conflicted.get(p), text) for p, text in changes.items()}
@@ -224,10 +228,10 @@ async def _checked(
             invented += sum(line not in lines for line in text.splitlines())
         if invented > MAX_CHANGED_LINES:
             reason = f"too large: {invented} lines that neither side has"
-        elif reaching := suspicious_lines(known, changes):
+        elif reaching := suspicious_lines(known, changes, runner):
             reason = f"it reaches into the test runner ({reaching})"
         else:
-            reason = await still_passes(sandbox, changes, required, broken)
+            reason = await still_passes(sandbox, changes, required, broken, runner)
     # Against the PR's own text, so the saved patch shows what the merge changes in these files.
     before = {path: plan.ours[path] for path in changes if path in plan.ours}
     diff, lines_changed, files = unified(before, changes)

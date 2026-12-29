@@ -15,6 +15,7 @@ from drydock.integrations.github_api import ReviewNote
 from drydock.pipelines.fix_ci import CiReport
 from drydock.pipelines.fixers import run_fixers
 from drydock.pipelines.forgery import suspicious_lines
+from drydock.pipelines.runners import TestRunner, detect_runner
 from drydock.pipelines.tidy import tidy
 from drydock.pipelines.verify import (
     MAX_CHANGED_FILES,
@@ -37,7 +38,8 @@ async def address_reviews(
     sandbox: ExecSandbox, spawner: Spawner, notes: Sequence[ReviewNote]
 ) -> CiReport:
     """`sandbox` holds the PR's head. `notes` are from people who may push."""
-    before = await best_effort_passes(sandbox)
+    runner = await detect_runner(sandbox)  # before anything has run in it
+    before = await best_effort_passes(sandbox, runner)
     if before is None or not before[0]:
         why = "no test passes on the unchanged code, so a change can't be checked"
         return CiReport(outcome="CANNOT_JUDGE", reason=why)
@@ -53,13 +55,13 @@ async def address_reviews(
     task = "Address these review comments:\n" + "\n\n".join(blocks)
 
     async def check(hint: str, changes: Mapping[str, str]) -> Attempt:
-        return await checked_change(sandbox, hint, changes, required, broken)
+        return await checked_change(sandbox, hint, changes, required, broken, runner)
 
     attempts = await run_fixers(
         sandbox,
         spawner,
         task,
-        Baseline(passed=required, repro_failed=frozenset()),
+        Baseline(passed=required, repro_failed=frozenset(), runner=runner.name),
         (),
         hints=("minimal",),
         max_parallel=1,
@@ -82,6 +84,7 @@ async def checked_change(
     changes: Mapping[str, str],
     required: frozenset[str],
     broken: frozenset[str],
+    runner: TestRunner,
 ) -> Attempt:
     before: dict[str, str] = {}
     for path in changes:
@@ -97,10 +100,10 @@ async def checked_change(
         reason = f"ruff check fails on {', '.join(failing_lint)}"
     elif files > MAX_CHANGED_FILES or lines > MAX_CHANGED_LINES:
         reason = f"too large: {lines} lines in {files} files"
-    elif reaching := suspicious_lines(before, changes):
+    elif reaching := suspicious_lines(before, changes, runner):
         reason = f"it reaches into the test runner ({reaching})"
     else:
-        reason = await still_passes(sandbox, changes, required, broken)
+        reason = await still_passes(sandbox, changes, required, broken, runner)
     return Attempt(
         hint=hint,
         ok=not reason,

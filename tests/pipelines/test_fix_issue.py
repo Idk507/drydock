@@ -26,6 +26,7 @@ from drydock.memory.store import MemoryStore
 from drydock.pipelines import fix_issue as fix_issue_module
 from drydock.pipelines.fix_issue import FixReport, fix_issue
 from drydock.pipelines.proof import PROVEN
+from drydock.pipelines.runners import UNITTEST
 from drydock.sandbox.base import ExecResult, SandboxError
 
 
@@ -635,6 +636,40 @@ async def test_a_fixer_cannot_change_the_lint_rules(path: str) -> None:
     )
 
     assert result.is_error and not changes
+
+
+async def test_a_unittest_project_is_reproduced_with_unittest(tmp_path: Path) -> None:
+    sandbox = MemorySandbox()
+    sandbox.files |= {
+        "tests/__init__.py": "",
+        "tests/test_app.py": "import unittest\n",
+    }
+    spawner = Spawner(FakeLLMClient(script()))
+    commands: list[Sequence[str]] = []
+    run_in_memory = sandbox.exec
+
+    async def exec_(argv: Sequence[str]) -> ExecResult:
+        commands.append(argv)
+        return await run_in_memory(argv)
+
+    sandbox.snapshot = lambda: _same(sandbox)  # type: ignore[method-assign]
+    sandbox.exec = exec_  # type: ignore[method-assign]
+
+    report = await fix_issue(
+        "add(1, 1) returns 0",
+        sandbox,
+        spawner,
+        Blackboard.open(tmp_path, "r"),
+        strategies=("symbols",),
+        hints=(),
+    )
+
+    assert report.stage == "REPRODUCED"
+    assert commands[-1][3] == UNITTEST.proof_script
+
+
+async def _same(sandbox: MemorySandbox) -> MemorySandbox:
+    return sandbox
 
 
 # --- Memory ---

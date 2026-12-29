@@ -66,7 +66,7 @@ async def test_the_reproduction_must_pass_in_the_full_suite(
 ) -> None:
     repro = "tests/test_x.py::test_bug"
 
-    async def run_suite(base: object, changes: object, *paths: str) -> SuiteResult:
+    async def run_suite(base: object, changes: object, *paths: str, **_: object) -> SuiteResult:
         ran = bool(paths) or in_full_suite == "passed"
         canary = tuple(
             f"{p}::test_canary_{p[:-3].rsplit('_', 1)[1]}" for p in paths if "canary" in p
@@ -119,7 +119,9 @@ async def test_a_run_without_results_is_tried_once_more(
     repro = "tests/test_x.py::test_bug"
     left = lost
 
-    async def run_suite(base: object, changes: object, *paths: str) -> SuiteResult | None:
+    async def run_suite(
+        base: object, changes: object, *paths: str, **_: object
+    ) -> SuiteResult | None:
         nonlocal left
         canary = tuple(
             f"{p}::test_canary_{p[:-3].rsplit('_', 1)[1]}" for p in paths if "canary" in p

@@ -39,7 +39,7 @@ from drydock.pipelines.steward_pr import (
     steward_pr,
 )
 from drydock.sandbox.base import ExecSandbox, SandboxError
-from drydock.sandbox.image import BASE_IMAGE, built_image
+from drydock.sandbox.image import BASE_IMAGE, INPUT_FILES, built_image, unlocked_requirements
 from drydock.sandbox.policy import SandboxPolicy
 
 GRACE_S = 120.0
@@ -304,11 +304,16 @@ async def _deps_image(github: GitHub, number: int, warn: Callable[[str], None]) 
     try:
         base = (await github.pull_state(number)).base_ref
         with TemporaryDirectory(prefix="drydock-base-") as folder:
-            for name in ("pyproject.toml", "uv.lock"):
+            found = False
+            for name in INPUT_FILES:
                 text = await github.file_at(name, base)
-                if text is None:  # not a uv project: there is no such image
-                    return BASE_IMAGE
-                (Path(folder) / name).write_text(text, encoding="utf-8", newline="")
+                if text is not None:
+                    found = True
+                    (Path(folder) / name).write_text(text, encoding="utf-8", newline="")
+            locked = (Path(folder) / "uv.lock").is_file()
+            # Without dependencies there is no such image, and nothing to warn about.
+            if not found or not (locked or unlocked_requirements(Path(folder))):
+                return BASE_IMAGE
             if image := await built_image(Path(folder)):
                 return image
         why = "no dependency image is built for it"

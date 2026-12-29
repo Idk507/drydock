@@ -8,6 +8,7 @@ from drydock.core.fanout import fan_out
 from drydock.core.plugins import NO_PLUGINS, Plugins
 from drydock.core.subagent import Spawner
 from drydock.core.tools import Tool, ToolRegistry
+from drydock.pipelines.runners import get_runner
 from drydock.pipelines.verify import Attempt, Baseline, verify
 from drydock.sandbox.base import ExecSandbox
 from drydock.tools.fs import fs_tools
@@ -37,6 +38,10 @@ async def run_fixers(
     plugins: Plugins = NO_PLUGINS,
 ) -> tuple[Attempt, ...]:
     """One attempt per hint, in order. `base` holds the unfixed code and the failing tests."""
+    runner = get_runner(baseline.runner)
+
+    def protected(path: str) -> bool:
+        return plugins.protects(path) or runner.protects(path)
 
     async def fix_one(hint: str) -> Attempt:
         workspace = await base.snapshot()
@@ -45,8 +50,8 @@ async def run_fixers(
             tools = [
                 *fs_tools(workspace),
                 *search_tools(workspace),
-                *writing_tools(workspace, changes, plugins.protects),
-                *shell_tools(workspace),
+                *writing_tools(workspace, changes, protected),
+                *shell_tools(workspace, runner),
                 *extra_tools,
             ]
             added = plugins.fixers.get(hint)

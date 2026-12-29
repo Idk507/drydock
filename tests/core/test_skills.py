@@ -20,7 +20,12 @@ GUIDE = "python-pytest-repro"
 def test_the_starter_skills_ship_with_the_package() -> None:
     names = [skill.name for skill in builtin_skills()]
 
-    assert names == ["minimal-diff", "python-pytest-repro", "read-stack-trace"]
+    assert names == [
+        "minimal-diff",
+        "python-pytest-repro",
+        "python-unittest-repro",
+        "read-stack-trace",
+    ]
     for spec in (REPRODUCER, *(fixer_spec(hint) for hint in HINTS)):
         assert select(spec.skills, builtin_skills())
 

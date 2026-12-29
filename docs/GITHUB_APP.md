@@ -1,6 +1,6 @@
 # Running the Steward
 
-The Steward looks after pull requests. It fixes failing **pytest** tests, addresses review comments and
+The Steward looks after pull requests. It fixes failing **pytest** (or plain `unittest`) tests, addresses review comments and
 merges the base branch in when the two conflict. All of it happens in a sandbox and, only with `--push`,
 ends in one commit on the PR's branch and a comment saying what changed and how to undo it.
 
