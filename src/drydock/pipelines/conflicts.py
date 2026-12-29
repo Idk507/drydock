@@ -54,6 +54,7 @@ class MergePlan:
     ours: Mapping[str, str]  # the PR's and the base's text of the conflicted files
     theirs: Mapping[str, str]
     overlay: Overlay  # what turns the PR's head into the merged code
+    modes: Mapping[str, str]  # of the files both sides changed
 
 
 async def plan_merge(github: GitHub, head_sha: str, base_sha: str) -> MergePlan:
@@ -74,6 +75,7 @@ async def plan_merge(github: GitHub, head_sha: str, base_sha: str) -> MergePlan:
     ours: dict[str, str] = {}
     theirs: dict[str, str] = {}
     overlay: dict[str, bytes | None] = {}
+    modes: dict[str, str] = {}
     for path in paths:
         old, mine, other = common.get(path), head.get(path), base.get(path)
         if mine == old:  # only the base branch changed it
@@ -93,6 +95,8 @@ async def plan_merge(github: GitHub, head_sha: str, base_sha: str) -> MergePlan:
             raise CannotMerge(f"both sides changed {path}, which a person has to merge")
         if old is not None and old.mode not in _FILES:
             raise CannotMerge(f"{path} was a link or submodule")
+        # Merged like the text: the side that changed the mode wins.
+        modes[path] = other.mode if old is not None and mine.mode == old.mode else mine.mode
         texts = [b"" if e is None else await github.blob(e.sha) for e in (old, mine, other)]
         try:
             data, conflict = merge_text(*texts)
@@ -117,7 +121,7 @@ async def plan_merge(github: GitHub, head_sha: str, base_sha: str) -> MergePlan:
         parts = path.split("/")
         if any("/".join(parts[:n]) in result for n in range(1, len(parts))):
             raise CannotMerge(f"{path}: a file on one side is a folder on the other")
-    return MergePlan(merge_base, entries, merged, conflicted, ours, theirs, overlay)
+    return MergePlan(merge_base, entries, merged, conflicted, ours, theirs, overlay, modes)
 
 
 async def resolve_conflicts(
@@ -183,6 +187,15 @@ async def resolve_conflicts(
     )
 
 
+def _marker_left(plan: MergePlan, path: str, text: str) -> bool:
+    # A bare "=======" is a marker too, unless one side has such a line of its own.
+    own = {*plan.ours[path].splitlines(), *plan.theirs[path].splitlines()}
+    return any(
+        line.startswith(MARKERS) or (line == "=======" and line not in own)
+        for line in text.splitlines()
+    )
+
+
 async def _checked(
     sandbox: ExecSandbox,
     plan: MergePlan,
@@ -198,7 +211,7 @@ async def _checked(
     if set(changes) - set(plan.conflicted):
         reason = "it changes files that were not in conflict"
     elif set(plan.conflicted) - set(changes) or any(
-        line.startswith(MARKERS) for text in changes.values() for line in text.splitlines()
+        _marker_left(plan, path, text) for path, text in changes.items()
     ):
         reason = "conflict markers are left"
     else:

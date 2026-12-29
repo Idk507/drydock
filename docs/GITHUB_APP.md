@@ -80,10 +80,10 @@ Someone with write access comments, on a line of its own:
 @drydock stop
 ```
 
-The stop is saved and is permanent for that pull request. A fix already running finishes, but
-nothing is pushed. It is also read from the PR's comments at the start of a run and just before a
-push, so it counts even if the webhook was missed. To allow the PR again, delete the comment and its
-entry in `runs/steward/state.json`.
+A line comment or a review's text counts too. The stop is saved and is permanent for that pull
+request. A fix already running finishes, but nothing is pushed. It is also read from the PR's
+comments and reviews at the start of a run and just before a push, so it counts even if the webhook
+was missed. To allow the PR again, delete what said it and its entry in `runs/steward/state.json`.
 
 ## What it will not do
 

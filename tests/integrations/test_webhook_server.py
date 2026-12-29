@@ -236,3 +236,27 @@ async def test_reviews_and_changed_pulls_are_queued(
 
     assert response.status_code == 202
     assert server.jobs == [TaskRequested(number=4, head_sha="a" * 40, task=task)]
+
+
+@pytest.mark.parametrize(
+    ("event", "action", "extra"),
+    [
+        ("pull_request_review", "submitted", "review"),
+        ("pull_request_review_comment", "created", "comment"),
+    ],
+)
+async def test_a_stop_in_a_review_is_a_stop(
+    tmp_path: Path, event: str, action: str, extra: str
+) -> None:
+    server = Server(tmp_path)
+    payload: dict[str, Any] = {
+        "repository": {"full_name": "o/r"},
+        "action": action,
+        "pull_request": {"number": 4, "head": {"sha": "a" * 40}},
+        extra: {"body": "@drydock stop", "user": {"login": "amy", "type": "User"}},
+    }
+
+    response = await server.send(event, payload)
+
+    assert response.json() == {"result": ["stopped"]} and server.jobs == []
+    assert server.state.stopped("o/r#4")

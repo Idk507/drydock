@@ -126,6 +126,9 @@ def _task(
         body = written.get("body") or ""
         if written["user"]["type"] == "Bot" or body.startswith(MARKER):
             return Ignored(reason="from a bot or from Drydock")
+        if is_stop_command(body):
+            number = payload["pull_request"]["number"]
+            return StopRequested(number=number, user=written["user"]["login"])
     pull = payload["pull_request"]
     return TaskRequested(number=pull["number"], head_sha=pull["head"]["sha"], task=task)
 

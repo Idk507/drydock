@@ -209,16 +209,20 @@ class GitHub:
             mergeable=data.get("mergeable"),
         )
 
-    async def review_notes(self, number: int) -> tuple[ReviewNote, ...]:
+    async def review_notes(
+        self, number: int, *, everything: bool = False
+    ) -> tuple[ReviewNote, ...]:
         """Line comments that still apply to the diff, and what reviewers wrote in reviews that
-        did not approve. Who wrote them is for the caller to check."""
+        did not approve; with `everything`, outdated comments and other reviews too (a stop command
+        counts wherever it is). Who wrote them is for the caller to check."""
         notes: list[ReviewNote] = []
         for item in await self._pages(f"/pulls/{number}/comments", {}):
-            if item.get("line") is None:  # outdated: the line it was about has changed
-                continue
-            notes.append(_note("c", item, path=item.get("path") or "", line=item["line"]))
+            line = item.get("line")  # None: outdated, the line it was about has changed
+            if line is not None or everything:
+                notes.append(_note("c", item, path=item.get("path") or "", line=line or 0))
         for item in await self._pages(f"/pulls/{number}/reviews", {}):
-            if item.get("state") in ("CHANGES_REQUESTED", "COMMENTED") and item.get("body"):
+            open_review = item.get("state") in ("CHANGES_REQUESTED", "COMMENTED")
+            if (open_review or everything) and item.get("body"):
                 notes.append(_note("r", item))
         return tuple(notes)
 
@@ -447,9 +451,11 @@ class GitHub:
         *,
         expected_head: str,
         base_sha: str,
+        base_ref: str,
         message: str,
         entries: Mapping[str, TreeEntry | None],
         files: Mapping[str, str],
+        modes: Mapping[str, str],
         veto: Callable[[], Awaitable[str]] | None = None,
     ) -> str:
         """Merge `base_sha` into the PR's branch with one merge commit, under the same conditions
@@ -459,7 +465,7 @@ class GitHub:
         `entries` are taken from the base branch as they are (None deletes); `files` hold the
         text of files both sides changed.
         """
-        branch = await self._pushable(number, expected_head)
+        branch = await self._pushable(number, expected_head, base_ref=base_ref)
         if not _SHA.fullmatch(base_sha):
             raise GitHubError("not a commit id")
         tree = (await self._json("GET", f"/git/commits/{expected_head}"))["tree"]["sha"]
@@ -476,7 +482,7 @@ class GitHub:
             blob = await self._json(
                 "POST", "/git/blobs", json={"content": text, "encoding": "utf-8"}
             )
-            mode = ours[path].mode if path in ours else "100644"
+            mode = modes.get(path, "100644")
             changes.append({"path": path, "mode": mode, "type": "blob", "sha": blob["sha"]})
         new_tree = await self._json("POST", "/git/trees", json={"base_tree": tree, "tree": changes})
         made = await self._json(
@@ -492,11 +498,13 @@ class GitHub:
         await self._move(number, branch, commit, veto)
         return commit
 
-    async def _pushable(self, number: int, expected_head: str) -> str:
+    async def _pushable(self, number: int, expected_head: str, *, base_ref: str = "") -> str:
         """The PR's branch, if Drydock may add to it."""
         self._need_token()
         pull = await self.pull_state(number)
         branch = pull.head_ref
+        if base_ref and pull.base_ref != base_ref:  # merging the old one would be wrong
+            raise PushCancelled(f"#{number} now has another base branch")
         if not pull.open:
             raise GitHubError(f"#{number} is not open")
         if pull.head_repo.casefold() != self.repo.casefold():

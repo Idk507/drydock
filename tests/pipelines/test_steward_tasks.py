@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
 from drydock.agents.steward import MARKER
 from drydock.core.agent import SUBMIT_TOOL
@@ -37,6 +38,7 @@ class Repo(Fake):
         self.pull["mergeable"] = base is None
         self.notes: list[dict[str, Any]] = []
         self.reviews: list[dict[str, Any]] = []
+        self.modes: dict[tuple[str, str], str] = {}  # (commit, path); else 100644
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path.removeprefix("/repos/o/r")
@@ -67,9 +69,15 @@ class Repo(Fake):
         if path.startswith("/git/commits/"):
             return {"tree": {"sha": f"tree-{path.split('/')[-1]}"}}
         if path.startswith("/git/trees/tree-"):
-            files = self.commits[path.split("tree-")[1]]
+            commit = path.split("tree-")[1]
+            files = self.commits[commit]
             listed = [
-                {"path": p, "mode": "100644", "type": "blob", "sha": sha(t)}
+                {
+                    "path": p,
+                    "mode": self.modes.get((commit, p), "100644"),
+                    "type": "blob",
+                    "sha": sha(t),
+                }
                 for p, t in files.items()
             ]
             return {"tree": listed, "truncated": False}
@@ -253,3 +261,75 @@ async def test_a_resolution_keeps_crlf_endings(tmp_path: Path) -> None:
     assert result.outcome == "PUSHED", result
     tree = {e["path"]: e["sha"] for e in repo.posted()["/git/trees"]["tree"]}
     assert tree == {"app.py": sha(crlf(BOTH))}
+
+
+@pytest.mark.parametrize("where", ["review", "approval", "outdated line"])
+async def test_a_writers_stop_in_a_review_stops_the_run(tmp_path: Path, where: str) -> None:
+    repo = Repo(files())
+    repo.notes = [note("Return 'drydock' here.")]
+    amy = {"login": "amy", "type": "User"}
+    stop = {"id": 7, "body": "@drydock stop", "user": amy}
+    if where == "outdated line":
+        repo.notes.append({**stop, "path": "app.py", "line": None})
+    else:
+        state = "APPROVED" if where == "approval" else "COMMENTED"
+        repo.reviews = [{**stop, "state": state}]
+
+    result = await run(repo, tmp_path, editor(("app.py", RENAMED)), task="reviews")
+
+    assert result.outcome == "SKIPPED" and "stop" in result.reason, result
+    assert repo.writes == []
+
+
+async def test_a_readers_stop_in_a_review_is_not_a_command(tmp_path: Path) -> None:
+    repo = Repo(files())
+    repo.notes = [note("Return 'drydock' here."), note("@drydock stop", "mallory", 2)]
+
+    result = await run(repo, tmp_path, editor(("app.py", RENAMED)), task="reviews")
+
+    assert result.outcome == "PUSHED", result
+
+
+@pytest.mark.parametrize("changed_by", [BASE, HEAD])
+async def test_a_merge_keeps_the_mode_one_side_changed(tmp_path: Path, changed_by: str) -> None:
+    repo = conflicted()
+    repo.modes[changed_by, "app.py"] = "100755"
+
+    result = await run(repo, tmp_path, editor(("app.py", BOTH)), task="conflicts")
+
+    assert result.outcome == "PUSHED", result
+    modes = {e["path"]: e["mode"] for e in repo.posted()["/git/trees"]["tree"]}
+    assert modes["app.py"] == "100755"
+
+
+async def test_a_resolution_that_leaves_only_the_separator_is_not_pushed(tmp_path: Path) -> None:
+    repo = Repo(
+        {**files(), "NOTES.md": "ours\n"},
+        {**files(), "NOTES.md": "theirs\n"},
+        {**files(), "NOTES.md": "old\n"},
+    )
+
+    result = await run(
+        repo, tmp_path, editor(("NOTES.md", "ours\n=======\ntheirs\n")), task="conflicts"
+    )
+
+    assert result.outcome == "NOT_FIXED" and "markers" in str(result.report), result
+    assert repo.writes == []
+
+
+async def test_a_merge_is_not_pushed_after_the_pr_is_retargeted(tmp_path: Path) -> None:
+    repo = conflicted()
+
+    def retarget() -> None:
+        repo.pull["base"] = {**repo.pull["base"], "ref": "release"}
+
+    result = await run(
+        repo,
+        tmp_path,
+        editor(("app.py", BOTH)),
+        task="conflicts",
+        during_checkout=retarget,
+    )
+
+    assert result.outcome == "SKIPPED" and "base branch" in result.reason, result
+    assert repo.writes == []

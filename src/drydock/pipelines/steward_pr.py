@@ -32,6 +32,7 @@ from drydock.core.subagent import Spawner
 from drydock.core.trace import key_like, redact
 from drydock.integrations.github_api import (
     MAX_LISTED_ITEMS,
+    Comment,
     FileUpdate,
     GitHub,
     GitHubError,
@@ -179,11 +180,13 @@ def pull_key(repo: str, number: int) -> str:
 
 
 async def stop_reason(github: GitHub, number: int) -> str:
-    """Why the PR's comments forbid a run, or "". A `@drydock stop` from someone who may push is
-    read from GitHub, so one sent while no webhook server was listening still counts."""
+    """Why the PR's comments and reviews forbid a run, or "". A `@drydock stop` from someone who
+    may push is read from GitHub, so one sent while no webhook server was listening still counts."""
     comments = await github.comments(number)
+    reviewed = await github.review_notes(number, everything=True)
     writers: dict[str, bool] = {}
-    for comment in comments:
+    written: list[Comment | ReviewNote] = [*comments, *reviewed]
+    for comment in written:
         if comment.bot or not is_stop_command(comment.body):
             continue
         if comment.user not in writers:
@@ -191,7 +194,7 @@ async def stop_reason(github: GitHub, number: int) -> str:
         if writers[comment.user]:
             return STOPPED
     # The oldest come first, so a recent stop could be among those not read.
-    if len(comments) >= MAX_LISTED_ITEMS:
+    if max(len(comments), len(reviewed)) >= MAX_LISTED_ITEMS:
         return "too many comments to be sure nobody said stop"
     return ""
 
@@ -337,9 +340,11 @@ async def steward_pr(
                 number,
                 expected_head=pull.head_sha,
                 base_sha=base_sha,
+                base_ref=pull.base_ref,
                 message=f"Merge {pull.base_ref} into {pull.head_ref}\n\nBy Drydock Steward.",
                 entries=plan.entries,
                 files={**plan.merged, **{u.path: u.after for u in files}},
+                modes=plan.modes,
                 veto=stopped,
             )
         else:
