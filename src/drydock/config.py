@@ -214,6 +214,8 @@ class Settings(BaseSettings):
     sandbox: SandboxBackend = Field(default="docker", validation_alias="DRYDOCK_SANDBOX")
     runs_dir: Path = Field(default=Path("runs"), validation_alias="DRYDOCK_RUNS_DIR")
     log_level: LogLevel = Field(default="INFO", validation_alias="DRYDOCK_LOG_LEVEL")
+    # Remember fixes and failures between runs, in memory.db beside the runs.
+    memory: bool = Field(default=True, validation_alias="DRYDOCK_MEMORY")
     # A ceiling for one whole run, on top of each agent's own budget.
     run_max_usd: PositiveFloat = Field(default=3.0, validation_alias="DRYDOCK_RUN_MAX_USD")
     run_max_minutes: PositiveFloat = Field(default=30.0, validation_alias="DRYDOCK_RUN_MAX_MINUTES")

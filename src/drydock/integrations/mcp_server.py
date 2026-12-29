@@ -26,6 +26,7 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import SecretStr, ValidationError
 
+from drydock.cli_memory import open_memory
 from drydock.config import ConfigError, Settings
 from drydock.core.blackboard import Blackboard
 from drydock.core.hooks import default_hooks
@@ -35,6 +36,7 @@ from drydock.core.trace import Tracer, new_run_id, redact
 from drydock.llm.client import LLMClient, LLMError
 from drydock.llm.factory import create_client
 from drydock.llm.pricing import cost_text
+from drydock.memory.memory import Memory
 from drydock.pipelines.fix_issue import FixReport, fix_issue
 from drydock.sandbox.base import ExecSandbox, SandboxError
 from drydock.sandbox.policy import SandboxPolicy
@@ -175,7 +177,9 @@ async def _run(
                     )
                 )
                 try:
-                    return await fix_issue(issue, sandbox, spawner, board)
+                    return await fix_issue(
+                        issue, sandbox, spawner, board, memory=_memory(settings, repo, secrets)
+                    )
                 finally:
                     await sandbox.close()
 
@@ -189,6 +193,10 @@ async def _run(
         raise ToolError(redact(f"{type(error).__name__}: {error}", secrets)) from None
     except Exception as error:  # the SDK would log the traceback, secrets and all
         raise ToolError(f"Drydock failed ({type(error).__name__}); see {run_dir}") from None
+
+
+def _memory(settings: Settings, repo: Path, secrets: list[str]) -> Memory | None:
+    return open_memory(settings, repo, secrets)
 
 
 async def _watched(

@@ -21,6 +21,8 @@ from drydock.core.tools import ToolRegistry
 from drydock.integrations.tavily_client import TavilyClient
 from drydock.llm.client import LLMError, LLMResponse
 from drydock.llm.fake import FakeLLMClient
+from drydock.memory.memory import Memory
+from drydock.memory.store import MemoryStore
 from drydock.pipelines import fix_issue as fix_issue_module
 from drydock.pipelines.fix_issue import FixReport, fix_issue
 from drydock.pipelines.proof import PROVEN
@@ -668,3 +670,47 @@ async def test_a_unittest_project_is_reproduced_with_unittest(tmp_path: Path) ->
 
 async def _same(sandbox: MemorySandbox) -> MemorySandbox:
     return sandbox
+
+
+# --- Memory ---
+
+
+async def remembering(tmp_path: Path, memory: Memory, run_id: str) -> FakeLLMClient:
+    llm = FakeLLMClient([*script(), *patched(GOOD)])
+    report = await fix_issue(
+        "add(1, 1) returns 0",
+        Suite(),
+        Spawner(llm),
+        Blackboard.open(tmp_path, run_id),
+        strategies=("symbols",),
+        hints=("minimal",),
+        max_parallel=1,
+        memory=memory,
+    )
+    assert report.stage == "VERIFIED"
+    return llm
+
+
+def prompts(llm: FakeLLMClient) -> list[str]:
+    return ["\n".join(m.text or "" for m in request.messages) for request in llm.requests]
+
+
+async def test_a_second_run_is_told_what_the_first_learned(tmp_path: Path) -> None:
+    memory = Memory(MemoryStore(tmp_path / "memory.db"), "o/r")
+
+    first = prompts(await remembering(tmp_path, memory, "one"))
+    second = prompts(await remembering(tmp_path, memory, "two"))
+
+    note = "Notes from earlier runs"
+    assert not any(note in text for text in first)
+    triage, explorer, localizer, reproducer, _, judge, fixer = second[:7]
+    assert all(note in text for text in (explorer, localizer, fixer))
+    assert "A fix that passed" in fixer
+    assert not any(note in text for text in (triage, reproducer, judge))
+
+
+async def test_a_broken_memory_does_not_fail_the_run(tmp_path: Path) -> None:
+    (tmp_path / "memory.db").write_text("not a database" * 100, encoding="utf-8")
+    memory = Memory(MemoryStore(tmp_path / "memory.db"), "o/r")
+
+    await remembering(tmp_path, memory, "one")

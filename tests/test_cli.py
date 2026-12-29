@@ -154,7 +154,7 @@ def test_fix_reports_the_outcome_and_closes_the_sandbox(
     async def create(*args: object, **kwargs: object) -> _NoContainer:
         return _NoContainer()
 
-    async def pipeline(*args: object, web: object = None, plugins: object = None) -> FixReport:
+    async def pipeline(*args: object, **kwargs: object) -> FixReport:
         return FixReport(stage=stage, reason="why" if code else "")
 
     use(monkeypatch, FakeLLMClient([]))
@@ -296,8 +296,7 @@ def test_fix_does_not_call_unpriced_spend_free(repo: Path, monkeypatch: pytest.M
         sandbox: object,
         spawner: MeteredSpawner,
         board: object,
-        web: object = None,
-        plugins: object = None,
+        **kwargs: object,
     ) -> object:
         spawner.spent.append((0.0, True))
         return FixReport(stage="NEEDS_INFO", reason="why")
