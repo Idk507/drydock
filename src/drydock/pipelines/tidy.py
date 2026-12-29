@@ -63,6 +63,19 @@ async def tidy(
         await copy.close()
 
 
+async def lint_output(base: ExecSandbox, path: str, content: str) -> str:
+    """What `ruff check` prints for `content` saved at `path`, on a throwaway copy of `base`."""
+    copy = await base.snapshot()
+    try:
+        await copy.write_text(path, content)
+        result = await copy.exec((*_STEPS[0][0], *_FLAGS, path))
+        return f"{result.stdout}{result.stderr}".strip()[-800:]
+    except SandboxError:
+        return ""
+    finally:
+        await copy.close()
+
+
 async def _runs(sandbox: ExecSandbox, argv: tuple[str, ...]) -> bool:
     result = await sandbox.exec(argv)
     return result.exit_code == 0 and not result.timed_out

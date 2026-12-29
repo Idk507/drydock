@@ -145,7 +145,9 @@ async def test_no_candidates_stops(tmp_path: Path) -> None:
 async def test_an_existing_test_cannot_be_overwritten_or_claimed(tmp_path: Path) -> None:
     sandbox = MemorySandbox()
 
-    report, _ = await run(tmp_path, sandbox, script(repro_path="tests/test_app.py"))
+    replies = script(repro_path="tests/test_app.py")[:-1]
+
+    report, _ = await run(tmp_path, sandbox, [*replies, *replies[3:]])  # one retry
 
     assert report.stage == "NEEDS_INFO" and "not written with tests.write" in report.reason
     assert sandbox.files["tests/test_app.py"] == ""
@@ -192,12 +194,31 @@ async def test_the_proof_ignores_changes_the_reproducer_made(tmp_path: Path) -> 
 
 
 async def test_a_claimed_but_unwritten_test_is_refused(tmp_path: Path) -> None:
-    replies = script()
+    replies = script()[:-1]
     del replies[3]  # never calls tests.write
 
-    report, _ = await run(tmp_path, MemorySandbox(), replies)
+    report, _ = await run(tmp_path, MemorySandbox(), [*replies, replies[3]])  # one retry
 
     assert report.stage == "NEEDS_INFO" and "not written with tests.write" in report.reason
+
+
+async def test_an_unwritten_test_gets_one_more_try(tmp_path: Path) -> None:
+    replies = script()
+    replies.insert(3, submit(test_path=PATH, explanation="forgot to write it"))
+    llm = FakeLLMClient(replies)
+
+    report = await fix_issue(
+        "add(1, 1) returns 0",
+        MemorySandbox(),
+        Spawner(llm),
+        Blackboard.open(tmp_path, "r"),
+        strategies=("symbols",),
+        hints=(),
+    )
+
+    assert report.stage == "REPRODUCED" and llm.remaining == 0
+    retry = llm.requests[4].messages[1].text or ""
+    assert "was rejected" in retry and "not written with tests.write" in retry
 
 
 async def test_the_reproducer_can_research_without_seeing_web_pages(tmp_path: Path) -> None:
@@ -263,7 +284,7 @@ async def test_only_a_test_written_with_the_tool_can_be_claimed(
     replies[4] = submit(test_path=claimed, explanation="trust me")
     sandbox = MemorySandbox()
 
-    report, _ = await run(tmp_path, sandbox, replies)
+    report, _ = await run(tmp_path, sandbox, [*replies[:-1], replies[4]])  # one retry
 
     assert report.stage == "NEEDS_INFO" and report.repro is None
     assert sandbox.ran_against == []
@@ -622,10 +643,27 @@ async def test_a_reproduction_that_still_fails_ruff_is_not_accepted(
 
     monkeypatch.setattr(fix_issue_module, "tidy", tidy)
 
-    report, board = await run(tmp_path, MemorySandbox(), script())
+    class Lints(MemorySandbox):
+        async def exec(self, argv: Sequence[str]) -> ExecResult:
+            return ExecResult(exit_code=1, stdout="E501 line too long", stderr="")
+
+        async def snapshot(self) -> "Lints":
+            copy = Lints()
+            copy.files = dict(self.files)
+            return copy
+
+    replies = script()[:-1]
+    llm = FakeLLMClient([*replies, *replies[3:]])  # one retry
+    board = Blackboard.open(tmp_path, "r")
+
+    report = await fix_issue(
+        "add(1, 1) returns 0", Lints(), Spawner(llm), board, strategies=("symbols",), hints=()
+    )
 
     assert (report.stage, board.stage) == ("NEEDS_INFO", "NEEDS_INFO")
     assert "ruff check fails" in report.reason and report.repro is None
+    assert "E501 line too long" in report.reason
+    assert "E501 line too long" in (llm.requests[5].messages[1].text or "")
 
 
 @pytest.mark.parametrize("path", ["ruff.toml", ".ruff.toml", "pkg/ruff.toml"])
