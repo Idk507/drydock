@@ -31,7 +31,7 @@ flowchart TD
     D -- "--open-pr" --> PR[Draft pull request]
 
     PR -.-> RV["review: reviewers, then a checker per finding"]
-    PR -.-> ST["steward: fix failing CI"]
+    PR -.-> ST["steward: CI, review comments, conflicts"]
     PR -.-> AP["approvals: observe only"]
 
     subgraph sandbox [Docker sandbox: no network]
@@ -244,7 +244,8 @@ uv run drydock sandbox-image --repo C:\path\to\checkout
 
 Without it, `fix-ci` and `steward` stop before calling a model and name the missing modules.
 
-It fixes failing pytest tests on a PR. Read [`docs/GITHUB_APP.md`](docs/GITHUB_APP.md) before using
+It fixes failing pytest tests on a PR, addresses review comments from people with write access and
+merges the base branch in on a conflict (not yet tried against real GitHub). Read [`docs/GITHUB_APP.md`](docs/GITHUB_APP.md) before using
 `--push`. GitHub commands that write, and private repositories, need `GITHUB_TOKEN`.
 
 ### Serve an MCP host

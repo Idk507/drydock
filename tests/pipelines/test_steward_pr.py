@@ -22,9 +22,12 @@ from drydock.core.subagent import Spawner
 from drydock.integrations.github_api import FileUpdate, GitHub, GitHubError
 from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines.steward_pr import (
+    Overlay,
     PushFailed,
     StewardResult,
     StewardState,
+    Task,
+    apply_overlay,
     steward_pr,
     unpack_archive,
 )
@@ -56,6 +59,7 @@ class Fake:
         self.pull: dict[str, Any] = {
             "number": 4,
             "state": "open",
+            "mergeable": True,
             "head": {"ref": "feature/x", "sha": HEAD, "repo": {"full_name": "o/r"}},
             "base": {"ref": "dev", "repo": {"default_branch": "trunk"}},
         }
@@ -80,6 +84,8 @@ class Fake:
         answers: dict[str, Any] = {
             "/pulls/4": self.pull,
             "/issues/4/comments": self.comments[(page - 1) * 100 : page * 100],
+            "/pulls/4/comments": [],
+            "/pulls/4/reviews": [],
             "/branches/feature/x": {"protected": self.protected},
             "/git/ref/heads/feature/x": {"object": {"sha": self.ref}},
             f"/git/commits/{HEAD}": {"tree": {"sha": "tree"}},
@@ -119,13 +125,15 @@ async def run(
     push: bool = True,
     head_sha: str = "",
     during_checkout: Any = None,
+    task: Task = "ci",
 ) -> StewardResult:
     async with fake.client() as github:
 
         @asynccontextmanager
-        async def checkout(sha: str) -> AsyncIterator[ExecSandbox]:
+        async def checkout(sha: str, overlay: Overlay | None = None) -> AsyncIterator[ExecSandbox]:
             folder = Path(mkdtemp(dir=tmp_path))
             unpack_archive(await github.archive(sha), folder)
+            apply_overlay(folder, overlay or {})
             scratch = Path(mkdtemp(dir=tmp_path))
             sandbox = HostSandbox(folder, scratch)
             if during_checkout:
@@ -143,6 +151,7 @@ async def run(
             state=StewardState(tmp_path / "state.json"),
             push=push,
             head_sha=head_sha,
+            task=task,
         )
 
 
