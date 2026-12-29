@@ -432,7 +432,7 @@ async def test_search_reads_what_a_command_changed(sandbox: ExecSandbox) -> None
         "[pathlib.Path(f'pkg/m{i}.py').write_text(f'needle = {i}\\n') for i in range(300)]; "
         "pathlib.Path('odd name [1].py').write_text('needle\\n'); "
         "pathlib.Path('.env').write_text('needle\\n'); os.symlink('app.py', 'link.py'); "
-        "os.link('app.py', 'hard.py')"
+        "os.link('app.py', 'hard.py'); open('big.bin', 'wb').truncate(2_000_000)"
     )
     assert (await sandbox.exec(["python", "-c", change])).exit_code == 0
 
@@ -442,6 +442,9 @@ async def test_search_reads_what_a_command_changed(sandbox: ExecSandbox) -> None
     )
 
     assert ".env" not in files and "odd name [1].py" in files
+    with pytest.raises(SandboxError, match="larger than"):  # listed, not copied out
+        await sandbox.read_bytes("big.bin")
+    assert "big.bin" in files
     assert await sandbox.read_text("pkg/m299.py") == "needle = 299\n"
     assert (await sandbox.read_text("hard.py")).strip() == "print('hi')"
     assert (await sandbox.read_text("link.py")).strip() == "print('hi')"  # not listed

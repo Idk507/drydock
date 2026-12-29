@@ -205,7 +205,7 @@ class DockerSandbox:
         # The workspace's files, so searching doesn't start a `docker exec` per file: as copied
         # in, then read again in one archive by the first listing after a change. Dropped as soon
         # as anything could have changed the workspace.
-        self._cache: dict[str, bytes] | None = None
+        self._cache: dict[str, bytes | None] | None = None  # None: listed, but read live
         self._refilled = False  # a refilled copy lacks links, so what it lacks is read live
         self._unsettled = False  # an interrupted change may still be running: keep nothing
 
@@ -223,7 +223,7 @@ class DockerSandbox:
         contents = await asyncio.to_thread(_contents, archive)
         sandbox = await cls._start(policy or SandboxPolicy(), runner)
         await sandbox._unpack(archive)
-        sandbox._cache = contents
+        sandbox._cache = dict(contents)
         return sandbox
 
     @classmethod
@@ -308,33 +308,48 @@ class DockerSandbox:
         if self._cache is not None:
             return sorted(self._cache)
         async with in_turn(self._exec_lock):  # no command between the listing and the copy
-            names = await self._find()
+            names, large = await self._find()
             if not self._unsettled:
-                await self._refill(names)
+                await self._refill(names, large)
         return names
 
-    async def _find(self) -> list[str]:
-        args = self._command(["find", WORKSPACE, "-type", "f", "-print0"])
+    async def _find(self) -> tuple[list[str], set[str]]:
+        """The listed files, and which of them are too large to read."""
+        # A large one is printed with a "+" before its path.
+        large_first = [
+            "(",
+            "-size",
+            f"+{MAX_READ_BYTES}c",
+            "-printf",
+            "+%p\\0",
+            "-o",
+            "-print0",
+            ")",
+        ]
+        args = self._command(["find", WORKSPACE, "-type", "f", *large_first])
         result = await self._control(args, "list files", limit=5_000_000, locked=True)
         if result.truncated:
             raise SandboxError("too many files to list")
-        names = (
-            raw.decode("utf-8", errors="replace").removeprefix(f"{WORKSPACE}/")
-            for raw in result.stdout.split(b"\0")
-            if raw
-        )
-        return sorted(
-            name
-            for name in names
-            if not is_secret_path(name) and SKIPPED_DIRS.isdisjoint(name.split("/")[:-1])
-        )
+        names: list[str] = []
+        large: set[str] = set()
+        for raw in filter(None, result.stdout.split(b"\0")):
+            found = raw.decode("utf-8", errors="replace")
+            name = found.removeprefix("+").removeprefix(f"{WORKSPACE}/")
+            if is_secret_path(name) or not SKIPPED_DIRS.isdisjoint(name.split("/")[:-1]):
+                continue
+            names.append(name)
+            if found.startswith("+"):
+                large.add(name)
+        return sorted(names), large
 
-    async def _refill(self, names: Sequence[str]) -> None:
+    async def _refill(self, names: Sequence[str], large: set[str]) -> None:
         """Read the listed files in one archive. Only names that passed the listing's filter are
-        asked for, so a secret's contents never leave the sandbox. If it can't be done, nothing
-        is kept and files are read one at a time."""
-        wanted = "".join(f"{name}\0" for name in names).encode("utf-8")
-        if not names or len(wanted) > _MAX_NAMES_BYTES:
+        asked for, so a secret's contents never leave the sandbox. Files too large to read are
+        not asked for: a sparse one can be any size. If it can't be done, nothing is kept and
+        files are read one at a time."""
+        small = [name for name in names if name not in large]
+        wanted = "".join(f"{name}\0" for name in small).encode("utf-8")
+        if not small or len(wanted) > _MAX_NAMES_BYTES:
             return
         tar = ["tar", "-cf", "-", "--hard-dereference", "-C", WORKSPACE]
         args = self._command([*tar, "--null", "--verbatim-files-from", "-T", "-"], stdin=True)
@@ -345,7 +360,9 @@ class DockerSandbox:
             contents = await asyncio.to_thread(_contents, result.stdout)
         except tarfile.TarError:
             return
-        self._cache = {name: contents[name] for name in names if name in contents}
+        self._cache = {
+            name: contents.get(name) for name in names if name in contents or name in large
+        }
         self._refilled = True
 
     async def write_text(self, path: str, text: str) -> None:

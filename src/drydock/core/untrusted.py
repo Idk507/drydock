@@ -65,12 +65,17 @@ def clipped(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     head = text[: limit // 2]
-    tail = text[len(text) - (limit - len(head)) :]
+    start = len(text) - (limit - len(head))
+    for match in _FENCE.finditer(text):
+        if match.end() > start:
+            start = min(start, match.start())  # a tag is never split: the tail takes all of it
+            break
+    tail = text[start:]
     before = _open_fence(head)
-    after = _open_fence(text[: len(text) - len(tail)])
+    after = _open_fence(text[:start])
     close = f"\n</{before}>" if before and before != after else ""
     reopen = f"<{after}>\n" if after and after != before else ""
-    return f"{head}{close}\n[output cut: {len(text) - limit} characters cut]\n{reopen}{tail}"
+    return f"{head}{close}\n[output cut: {start - len(head)} characters cut]\n{reopen}{tail}"
 
 
 def fenced(tag: str, text: str, *, limit: int = MAX_CHARS) -> str:

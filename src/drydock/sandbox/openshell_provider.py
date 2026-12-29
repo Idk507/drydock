@@ -249,7 +249,7 @@ class OpenShellSandbox(DockerSandbox):
         contents = await asyncio.to_thread(_contents, archive)
         sandbox = await cls._start(policy, runner)
         await sandbox._unpack(archive)
-        sandbox._cache = contents
+        sandbox._cache = dict(contents)
         return sandbox
 
     @classmethod

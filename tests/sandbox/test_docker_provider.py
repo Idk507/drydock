@@ -17,6 +17,7 @@ from drydock.sandbox import docker_provider
 from drydock.sandbox.base import SandboxError
 from drydock.sandbox.docker_provider import (
     _RUN_AND_CLEAN,
+    MAX_READ_BYTES,
     DockerSandbox,
     RawResult,
     pack_repo,
@@ -444,3 +445,19 @@ async def test_nothing_is_kept_after_an_interrupted_command() -> None:
         await sandbox.exec(["x"])
 
     assert await sandbox.list_files() == ["a.py"]
+
+
+async def test_a_file_too_large_to_read_is_left_out_of_the_archive() -> None:
+    listing = b"/workspace/a.py\0+/workspace/big.bin\0"  # find marks the large one
+    docker = FakeDocker(
+        RawResult(0, listing, b""),
+        RawResult(0, tar_of({"a.py": b"x"}), b""),
+        RawResult(0, b"y" * (MAX_READ_BYTES + 1), b""),
+    )
+    sandbox = DockerSandbox("c1", SandboxPolicy(), docker)
+
+    assert await sandbox.list_files() == ["a.py", "big.bin"]
+    assert docker.calls[1][1] == b"a.py\0"
+    assert await sandbox.list_files() == ["a.py", "big.bin"]  # still listed from what is kept
+    with pytest.raises(SandboxError, match="larger than"):
+        await sandbox.read_bytes("big.bin")

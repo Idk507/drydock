@@ -7,7 +7,7 @@ from pydantic import Field
 
 from drydock.core.messages import FrozenModel, ToolCall
 from drydock.core.tools import ToolRegistry, tool
-from drydock.core.untrusted import fenced
+from drydock.core.untrusted import clipped, fenced
 
 
 class EchoArgs(FrozenModel):
@@ -162,3 +162,12 @@ def test_the_decorator_checks_the_function_shape() -> None:
         @tool("a", "d")
         async def untyped(args: dict[str, str]) -> str:  # type: ignore[type-var]
             return ""
+
+
+def test_a_cut_through_an_opening_fence_keeps_the_whole_tag() -> None:
+    tag = "<result-0123abcd>"
+    text = "p" * 200 + tag + "B" * 40  # the kept tail would start in the middle of the tag
+
+    cut = clipped(text, 100)
+
+    assert cut.split("characters cut]")[1].strip() == tag + "B" * 40
