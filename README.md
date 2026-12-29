@@ -251,6 +251,7 @@ uv sync --extra steward   # for the server
 uv run drydock steward --github owner/name --pr 12           # dry run: saves a patch
 uv run drydock steward --github owner/name --pr 12 --push    # commit, push, comment
 uv run drydock steward-serve --github owner/name
+uv run drydock steward-serve --github owner/name --fix-issues   # also fix issues: docs/ISSUE_TRIGGERS.md
 ```
 
 The sandbox has no network, so tests that import third-party packages need an image that holds

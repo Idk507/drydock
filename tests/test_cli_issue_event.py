@@ -1,0 +1,55 @@
+"""`drydock issue-event`: one event file, as a GitHub Actions job gives it. No network."""
+
+import json
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+from typer.testing import CliRunner, Result
+
+from drydock import cli_steward
+from drydock.agents.steward import IssueRequested
+from drydock.cli import app
+from drydock.pipelines.issue_fix import IssueResult
+
+from .test_cli_steward import settings_env
+
+
+def invoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, user: str) -> tuple[Result, AsyncMock]:
+    settings_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("GITHUB_TOKEN", "not-a-real-token")  # secret-scan: allow
+    hub = AsyncMock()
+    hub.__aenter__.return_value = hub
+    hub.permission.side_effect = lambda name: "write" if name == "amy" else "read"
+    monkeypatch.setattr(cli_steward, "GitHub", lambda *args: hub)
+    fix = AsyncMock(return_value=(IssueResult(outcome="DRY_RUN"), "$0"))
+    monkeypatch.setattr(cli_steward._Run, "fix_issue", fix)
+    person = {"login": user, "type": "User"}
+    event = tmp_path / "event.json"
+    event.write_text(
+        json.dumps(
+            {
+                "repository": {"full_name": "o/r"},
+                "action": "created",
+                "issue": {"number": 7, "title": "t", "state": "open"},
+                "comment": {"body": "@drydock fix", "user": person},
+            }
+        ),
+        encoding="utf-8",
+    )
+    args = ["issue-event", "--github", "o/r", "--event", "issue_comment", "--payload", str(event)]
+    return CliRunner().invoke(app, args), fix
+
+
+def test_a_writer_starts_a_fix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    result, fix = invoke(tmp_path, monkeypatch, "amy")
+
+    assert result.exit_code == 0 and "DRY_RUN" in result.output, result.output
+    assert fix.await_args is not None and isinstance(fix.await_args.args[0], IssueRequested)
+
+
+def test_others_do_not(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    result, fix = invoke(tmp_path, monkeypatch, "mallory")
+
+    assert result.exit_code == 0 and "no write access" in result.output, result.output
+    assert fix.await_count == 0

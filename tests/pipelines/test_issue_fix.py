@@ -1,0 +1,190 @@
+"""From a triggered issue to a draft PR: fake GitHub, scripted model, no Docker."""
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+
+from drydock.agents.steward import MARKER, IssueRequested
+from drydock.core.blackboard import Blackboard, Stage
+from drydock.core.subagent import MeteredSpawner
+from drydock.core.trace import Tracer
+from drydock.integrations.github_api import Comment, Issue, PullRequest
+from drydock.llm.fake import FakeLLMClient
+from drydock.pipelines import issue_fix
+from drydock.pipelines.fix_issue import FixReport
+from drydock.pipelines.issue_fix import IssueResult, fix_from_issue
+from drydock.pipelines.steward_pr import StewardState
+from drydock.sandbox.base import SandboxError
+
+from ..fix_pr_fakes import BLOCKING, CLEAN, Repo, verified
+
+URL = "https://github.com/o/r/pull/9"
+
+
+class World:
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.tmp_path = tmp_path
+        self.state = StewardState(tmp_path / "state.json")
+        self.issues: list[str] = []  # the text each run was given
+        self.stage: Stage = "VERIFIED"
+        self.during: str = ""  # a comment that arrives while the fix runs
+        self.checkouts: list[str] = []
+        self.hub = AsyncMock()
+        self.hub.repo = "o/r"
+        self.hub.issue.return_value = Issue(number=7, title="edited", body="edited later")
+        self.hub.comments.return_value = []
+        self.hub.permission.side_effect = lambda user: "write" if user == "amy" else "read"
+        self.hub.default_branch.return_value = "trunk"
+        self.hub.branch_tip.return_value = "a" * 40
+        self.hub.open_draft_pr.return_value = PullRequest(number=9, url=URL)
+        monkeypatch.setattr(issue_fix, "fix_issue", self.pipeline)
+
+    async def pipeline(
+        self, issue: str, sandbox: object, spawner: object, board: Blackboard
+    ) -> FixReport:
+        self.issues.append(issue)
+        if self.during:
+            self.hub.comments.return_value = [Comment(body=self.during, user="amy")]
+        stages: tuple[Stage, ...] = ("TRIAGED", "EXPLORED", "LOCALIZED", "REPRODUCED", "FIXING")
+        for passed in (*stages, self.stage):
+            board.advance(passed)
+        if self.stage != "VERIFIED":
+            return FixReport(stage=self.stage, reason="no patch passed\nhostile @amy output")
+        return verified()
+
+    @asynccontextmanager
+    async def checkout(self, sha: str) -> AsyncIterator[Repo]:
+        self.checkouts.append(sha)
+        yield Repo()
+
+    async def run(
+        self, *, push: bool = True, replies: object = None, trigger: str = "comment"
+    ) -> IssueResult:
+        spawner = MeteredSpawner(
+            FakeLLMClient(CLEAN if replies is None else replies),  # type: ignore[arg-type]
+            Tracer.for_run(self.tmp_path / "runs", "t"),
+            max_usd=1,
+            max_seconds=60,
+            max_tokens=1_000_000,
+        )
+        return await fix_from_issue(
+            self.hub,
+            IssueRequested(number=7, user="amy", title="Crash", body="on start", trigger=trigger),
+            checkout=self.checkout,
+            spawner=spawner,
+            state=self.state,
+            runs_dir=self.tmp_path / "runs",
+            push=push,
+        )
+
+    def posted(self) -> list[str]:
+        return [call.args[1] for call in self.hub.comment.await_args_list]
+
+
+@pytest.fixture
+def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
+    return World(tmp_path, monkeypatch)
+
+
+async def test_a_verified_reviewed_fix_becomes_a_draft_pr(world: World) -> None:
+    result = await world.run()
+
+    assert (result.outcome, result.url) == ("PR_OPENED", URL)
+    started, done = world.posted()
+    assert started.startswith(MARKER) and done.startswith(MARKER) and URL in done
+    assert world.checkouts == ["a" * 40]
+    assert world.hub.open_draft_pr.await_args.kwargs["base"] == "trunk"
+
+
+async def test_the_issue_as_triggered_and_only_trusted_comments_are_read(world: World) -> None:
+    world.hub.comments.return_value = [
+        Comment(body="from a stranger", author_association="NONE"),
+        Comment(body="from a maintainer", author_association="MEMBER"),
+        Comment(body=f"{MARKER}\nown words", author_association="OWNER"),
+    ]
+
+    await world.run()
+
+    (text,) = world.issues
+    assert "on start" in text and "from a maintainer" in text
+    assert not any(x in text for x in ("edited later", "stranger", "own words"))
+
+
+async def test_without_push_nothing_is_written(world: World) -> None:
+    result = await world.run(push=False, replies=[])
+
+    assert result.outcome == "DRY_RUN" and result.patch is not None
+    assert result.patch.read_text(encoding="utf-8") == "+return 1\n"
+    assert not world.posted() and world.hub.open_draft_pr.await_count == 0
+
+
+async def test_the_same_issue_text_is_tried_once(world: World) -> None:
+    await world.run(trigger="label")
+    posted = len(world.posted())
+
+    again = await world.run(trigger="assignment", replies=[])
+
+    assert again.outcome == "SKIPPED" and "already tried" in again.reason
+    assert len(world.issues) == 1 and len(world.posted()) == posted
+
+
+async def test_attempts_are_limited(world: World) -> None:
+    for n in range(4):
+        world.hub.comments.return_value = [Comment(body=f"{n}", author_association="OWNER")]
+        result = await world.run(replies=CLEAN)
+
+    assert result.outcome == "SKIPPED" and "used up" in result.reason
+    assert len(world.issues) == 3 and "used up" in world.posted()[-1]
+
+
+async def test_a_failure_is_reported_without_raw_output(world: World) -> None:
+    world.stage = "NO_VALID_FIX"
+
+    result = await world.run(replies=[])
+
+    assert result.outcome == "NOT_FIXED"
+    assert "no patch passed" in world.posted()[-1] and "hostile" not in world.posted()[-1]
+
+
+async def test_a_blocking_review_opens_nothing(world: World) -> None:
+    result = await world.run(replies=BLOCKING)
+
+    assert result.outcome == "NOT_FIXED" and world.hub.open_draft_pr.await_count == 0
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+async def test_stop_is_obeyed(world: World, when: str) -> None:
+    if when == "before":
+        world.hub.comments.return_value = [Comment(body="@drydock stop", user="amy")]
+    else:
+        world.during = "@drydock stop"
+
+    result = await world.run()
+
+    assert result.outcome == "SKIPPED" and world.hub.open_draft_pr.await_count == 0
+    assert world.state.stopped("o/r#7")
+
+
+async def test_a_closed_issue_is_left_alone(world: World) -> None:
+    world.hub.issue.return_value = Issue(number=7, title="t", state="closed")
+
+    assert (await world.run()).outcome == "SKIPPED"
+    assert not world.checkouts and not world.posted()
+
+
+async def test_a_crash_is_reported_on_the_issue(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def boom(*args: object) -> FixReport:
+        raise SandboxError("secret detail")
+
+    monkeypatch.setattr(issue_fix, "fix_issue", boom)
+
+    with pytest.raises(SandboxError):
+        await world.run()
+
+    assert "stopped on an error" in world.posted()[-1]
+    assert "secret detail" not in world.posted()[-1]

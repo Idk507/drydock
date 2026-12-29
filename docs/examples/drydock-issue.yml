@@ -1,0 +1,51 @@
+# Example only: copy to .github/workflows/ in the repository Drydock should fix.
+# It needs the secrets NVIDIA_API_KEY (or another provider's key and DRYDOCK_LLM_PROVIDER),
+# and the setting "Allow GitHub Actions to create and approve pull requests".
+# Pin the actions and the Drydock ref to commits before using it.
+name: Drydock issue fix
+
+on:
+  issues:
+    types: [labeled, assigned]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: drydock-issue-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  fix:
+    # Saves a runner only. Drydock itself checks that the sender has write access.
+    if: >-
+      !github.event.issue.pull_request && github.event.sender.type != 'Bot' &&
+      (github.event.label.name == 'drydock' ||
+      contains(github.event.comment.body, '@drydock'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      # Drydock's code, not the target repository's: that is downloaded into the sandbox.
+      - uses: actions/checkout@v4
+        with:
+          repository: Idk507/drydock
+          ref: main
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen
+      - run: docker build -t drydock-sandbox -f docker/sandbox.Dockerfile docker
+      # Keeps stops and attempt counts between jobs. A cache can be evicted.
+      - uses: actions/cache@v4
+        with:
+          path: runs/steward
+          key: drydock-issue-${{ github.event.issue.number }}-${{ github.run_id }}
+          restore-keys: drydock-issue-${{ github.event.issue.number }}-
+      - run: uv run drydock issue-event --github "$GITHUB_REPOSITORY" --push
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRYDOCK_LLM_PROVIDER: nvidia
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}

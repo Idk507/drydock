@@ -1,11 +1,14 @@
-"""`drydock steward` (one pull request) and `drydock steward-serve` (the webhook server).
+"""`drydock steward` (one pull request), `drydock steward-serve` (the webhook server, which can
+also start fixes from issues) and `drydock issue-event` (one issue event, for GitHub Actions).
 
 Both only report what they would do unless `--push` is given.
 """
 
 import asyncio
 import ipaddress
+import json
 import logging
+import os
 import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
@@ -19,7 +22,15 @@ import typer
 from pydantic import SecretStr, ValidationError
 from structlog.typing import EventDict
 
-from drydock.agents.steward import CiFailed, Job
+from drydock.agents.steward import (
+    CiFailed,
+    IssueRequested,
+    Job,
+    StopRequested,
+    Triggers,
+    actions,
+    may_command,
+)
 from drydock.config import ConfigError, Settings
 from drydock.core.hooks import default_hooks
 from drydock.core.subagent import MeteredSpawner
@@ -30,11 +41,13 @@ from drydock.llm.factory import create_client
 from drydock.llm.pricing import cost_text
 from drydock.pipelines.conflicts import Checkout, Overlay
 from drydock.pipelines.fix_ci import CiReport
+from drydock.pipelines.issue_fix import IssueResult, fix_from_issue
 from drydock.pipelines.steward_pr import (
     PushFailed,
     StewardResult,
     StewardState,
     Task,
+    pull_key,
     sandbox_checkout,
     steward_pr,
 )
@@ -170,6 +183,37 @@ class _Run:
             saved = _save_patch(self.folder, number, result.report)
         return result, cost_text(spawner.cost_usd, spawner.unpriced), saved
 
+    async def fix_issue(self, request: IssueRequested) -> tuple[IssueResult, str]:
+        """One issue's fix, with its own budget, and what it cost."""
+        spawner = self.spawner.fresh()
+        async with (
+            asyncio.timeout(self.settings.run_max_minutes * 60 + GRACE_S),
+            GitHub(self.repo, self.settings.github_token) as github,
+        ):
+
+            @asynccontextmanager
+            async def checkout(sha: str) -> AsyncIterator[ExecSandbox]:
+                policy = self.policy
+                if self.find_image:
+                    warn = structlog.get_logger("drydock.steward").warning
+                    image = await _image_at(github, sha, "the default branch", warn)
+                    policy = policy.model_copy(update={"image": image})
+                make = sandbox_checkout(github, policy, backend=self.settings.sandbox)
+                async with make(sha) as sandbox:
+                    yield sandbox
+
+            result = await fix_from_issue(
+                github,
+                request,
+                checkout=checkout,
+                spawner=spawner,
+                state=self.state,
+                runs_dir=self.settings.runs_dir,
+                push=self.push,
+                secrets=self.secrets,
+            )
+        return result, cost_text(spawner.cost_usd, spawner.unpriced)
+
 
 def steward(
     github: Annotated[str, typer.Option(help="owner/name")],
@@ -227,6 +271,17 @@ def steward_serve(
     host: Annotated[str, typer.Option(help="Address to listen on")] = "127.0.0.1",
     port: Annotated[int, typer.Option(min=1, max=65535)] = 8787,
     image: Annotated[str, typer.Option(help=_IMAGE_HELP)] = "",
+    fix_issues: Annotated[
+        bool,
+        typer.Option(
+            "--fix-issues",
+            help="Also fix issues when a writer labels, assigns or comments `@drydock fix`",
+        ),
+    ] = False,
+    label: Annotated[str, typer.Option(help="The label that starts a fix")] = "drydock",
+    assignee: Annotated[
+        str, typer.Option(help="The bot account whose assignment starts a fix")
+    ] = "",
 ) -> None:
     """Receive GitHub webhooks and look after pull requests. See docs/GITHUB_APP.md."""
     try:
@@ -248,6 +303,18 @@ def steward_serve(
             return await hub.permission(user)
 
     async def job(event: Job) -> None:
+        if isinstance(event, IssueRequested):
+            done, spent = await run.fix_issue(event)
+            log.info(
+                "issue_fix_done",
+                issue=event.number,
+                outcome=done.outcome,
+                reason=redact(done.reason, run.secrets),
+                url=done.url,
+                patch=str(done.patch or ""),
+                cost=spent,
+            )
+            return
         if isinstance(event, CiFailed):
             result, cost, saved = await run.steward(
                 event.number,
@@ -279,13 +346,65 @@ def steward_serve(
         permission=permission,
         run_job=job,
         secrets=run.secrets,
+        triggers=Triggers(label=label, assignee=assignee) if fix_issues else None,
     )
     uvicorn.run(server, host=host, port=port)
+
+
+def issue_event(
+    github: Annotated[str, typer.Option(help="owner/name")],
+    push: Annotated[
+        bool, typer.Option("--push", help="Open a draft PR and reply on the issue")
+    ] = False,
+    event: Annotated[str, typer.Option(help="Event name [default: $GITHUB_EVENT_NAME]")] = "",
+    payload: Annotated[
+        Path | None, typer.Option(help="Event JSON [default: $GITHUB_EVENT_PATH]")
+    ] = None,
+    label: Annotated[str, typer.Option(help="The label that starts a fix")] = "drydock",
+    assignee: Annotated[
+        str, typer.Option(help="The bot account whose assignment starts a fix")
+    ] = "",
+    image: Annotated[str, typer.Option(help=_IMAGE_HELP)] = "",
+) -> None:
+    """Handle one `issues` or `issue_comment` event from a file, as in a GitHub Actions job.
+    The file is believed as it is: only give one that GitHub wrote."""
+    event = event or os.environ.get("GITHUB_EVENT_NAME", "")
+    path = payload or Path(os.environ.get("GITHUB_EVENT_PATH", ""))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        _fail(f"can't read the event: {error}")
+    if not isinstance(data, dict):
+        _fail("the event is not a JSON object")
+    action = actions(event, data, github, Triggers(label=label, assignee=assignee))[0]
+    if not isinstance(action, (IssueRequested, StopRequested)):
+        typer.echo("Nothing to do.")
+        return
+    run = _Run(github, image, push=push)
+    if run.settings.github_token is None:
+        _fail("set GITHUB_TOKEN: it is needed to check who asked")
+
+    async def handle() -> str:
+        async with GitHub(github, run.settings.github_token) as hub:
+            if not may_command(await hub.permission(action.user)):
+                return "Ignored: no write access."
+        if isinstance(action, StopRequested):
+            run.state.stop(pull_key(github, action.number))
+            return "Stopped."
+        result, cost = await run.fix_issue(action)
+        typer.echo(f"cost {cost}", err=True)
+        return f"{result.outcome}: {result.url or redact(result.reason, run.secrets)}"
+
+    try:
+        typer.echo(_printable(asyncio.run(handle())))
+    except (LLMError, GitHubError, SandboxError, ValidationError, OSError, TimeoutError) as error:
+        _fail(redact(str(error) or "the run took too long", run.secrets))
 
 
 def register_steward(app: typer.Typer) -> None:
     app.command()(steward)
     app.command(name="steward-serve")(steward_serve)
+    app.command(name="issue-event")(issue_event)
 
 
 def _is_loopback(host: str) -> bool:
@@ -300,13 +419,21 @@ def _is_loopback(host: str) -> bool:
 async def _deps_image(github: GitHub, number: int, warn: Callable[[str], None]) -> str:
     """The image already built for the base branch's dependencies, else the plain one. Only the
     base branch's files are read: the pull request's own are not trusted. Nothing is built."""
-    base = "the base branch"
     try:
         base = (await github.pull_state(number)).base_ref
+    except GitHubError as error:
+        warn(f"Using {BASE_IMAGE}: the base branch could not be looked up ({error})")
+        return BASE_IMAGE
+    return await _image_at(github, base, base, warn)
+
+
+async def _image_at(github: GitHub, ref: str, base: str, warn: Callable[[str], None]) -> str:
+    """The image already built for the dependencies at `ref`, else the plain one."""
+    try:
         with TemporaryDirectory(prefix="drydock-base-") as folder:
             found = False
             for name in INPUT_FILES:
-                text = await github.file_at(name, base)
+                text = await github.file_at(name, ref)
                 if text is not None:
                     found = True
                     (Path(folder) / name).write_text(text, encoding="utf-8", newline="")

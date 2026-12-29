@@ -1,0 +1,155 @@
+"""A triggered issue -> fix -> review -> draft PR, with what happened written back on the issue.
+
+The webhook has already checked that whoever asked may write to the repository. The issue's text is
+still untrusted: it only reaches models, which work in a sandbox. Every comment here is written by
+code. Without `push`, nothing is written to GitHub and the patch is only saved.
+"""
+
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
+from hashlib import sha256
+from pathlib import Path
+from typing import Literal
+
+from drydock.agents.steward import MARKER, IssueRequested, is_stop_command, may_command
+from drydock.core.blackboard import Blackboard
+from drydock.core.messages import FrozenModel
+from drydock.core.subagent import Spawner
+from drydock.core.trace import new_run_id, redact
+from drydock.integrations.github_api import Comment, GitHub, GitHubError, Issue
+from drydock.integrations.safe_text import safe_markdown
+from drydock.pipelines.fix_issue import FixReport, fix_issue
+from drydock.pipelines.publish import describe_fix, issue_text, open_fix_pr
+from drydock.pipelines.review_fix import pr_opened, review_fix
+from drydock.pipelines.steward_pr import STOPPED, StewardState, pull_key
+from drydock.sandbox.base import ExecSandbox
+
+MAX_REASON = 300
+
+Checkout = Callable[[str], AbstractAsyncContextManager[ExecSandbox]]
+
+
+class IssueResult(FrozenModel):
+    outcome: Literal["PR_OPENED", "DRY_RUN", "NOT_FIXED", "SKIPPED"]
+    reason: str = ""
+    url: str = ""
+    run_id: str = ""
+    patch: Path | None = None
+
+
+async def fix_from_issue(
+    github: GitHub,
+    request: IssueRequested,
+    *,
+    checkout: Checkout,
+    spawner: Spawner,
+    state: StewardState,
+    runs_dir: Path,
+    push: bool,
+    secrets: tuple[str, ...] = (),
+) -> IssueResult:
+    number = request.number
+    key = pull_key(github.repo, number)
+    mode = "issue-push" if push else "issue-dry"
+
+    async def say(text: str) -> None:
+        if push:
+            footer = "To stop Drydock here, comment `@drydock stop` on a line of its own."
+            await github.comment(number, f"{MARKER}\n{text}\n\n_{footer}_")
+
+    if state.stopped(key):
+        return IssueResult(outcome="SKIPPED", reason=STOPPED)
+    if (await github.issue(number)).state != "open":
+        return IssueResult(outcome="SKIPPED", reason="the issue is closed")
+    comments = await github.comments(number)
+    if await _stopped(github, comments):
+        state.stop(key)
+        return IssueResult(outcome="SKIPPED", reason=STOPPED)
+    # The title and body as they were when the writer asked: an edit made since is not read.
+    issue = Issue(number=number, title=request.title, body=request.body)
+    text = issue_text(issue, [c for c in comments if not c.body.startswith(MARKER)])
+    refused = state.claim(key, sha256(text.encode()).hexdigest(), mode)
+    if refused:
+        # A label and an assignment often arrive together: only a typed command gets a reply.
+        if request.trigger == "comment":
+            await say(f"**Drydock did not start:** {refused.replace('commit', 'issue text')}.")
+        return IssueResult(outcome="SKIPPED", reason=refused)
+
+    run_id = new_run_id()
+    board = Blackboard.open(runs_dir, run_id)
+    await say(f"**Drydock is working on this issue** (run `{run_id}`).")
+    try:
+        base = await github.default_branch()
+        tip = await github.branch_tip(base)
+        if tip is None:
+            raise GitHubError(f"no branch {base!r}")
+        async with checkout(tip) as sandbox:
+            # For the review: taken before any agent can change the code.
+            kept = await sandbox.snapshot() if push else None
+            try:
+                report = await fix_issue(text, sandbox, spawner, board)
+                patch = _save(runs_dir / run_id, report, run_id)
+                if report.stage != "VERIFIED" or report.fix is None:
+                    await say(_not_fixed(report, secrets))
+                    return IssueResult(
+                        outcome="NOT_FIXED", reason=report.reason, run_id=run_id, patch=patch
+                    )
+                if kept is None:
+                    return IssueResult(outcome="DRY_RUN", run_id=run_id, patch=patch)
+                review = await review_fix(report, kept, spawner, board, secrets=secrets)
+            finally:
+                if kept is not None:
+                    await kept.close()
+        if not review.passed:
+            why = "found something important" if review.report.blocking else "is incomplete"
+            await say(f"**No pull request:** the fix passed its tests, but the review {why}.")
+            return IssueResult(
+                outcome="NOT_FIXED", reason=f"the review {why}", run_id=run_id, patch=patch
+            )
+        description, _ = await describe_fix(text, report, spawner, secrets=secrets)
+        if state.stopped(key) or await _stopped(github, await github.comments(number)):
+            state.stop(key)
+            return IssueResult(outcome="SKIPPED", reason=STOPPED, run_id=run_id, patch=patch)
+        pr = await open_fix_pr(
+            github,
+            report,
+            issue_number=number,
+            base=base,
+            run_id=run_id,
+            secrets=secrets,
+            description=description,
+        )
+    except Exception as error:
+        # Only the kind of error: its text may quote code or output.
+        try:
+            await say(f"**Drydock stopped on an error** ({type(error).__name__}, run `{run_id}`).")
+        except GitHubError as failed:
+            spawner.tracer.event("issue_reply_failed", error=redact(str(failed), secrets))
+        raise
+    await say(f"**Draft pull request:** {pr.url}\n\nRead the diff before merging.")
+    pr_opened(board, spawner.tracer, pr.url)
+    return IssueResult(outcome="PR_OPENED", url=pr.url, run_id=run_id, patch=patch)
+
+
+async def _stopped(github: GitHub, comments: tuple[Comment, ...]) -> bool:
+    for comment in comments:
+        if comment.bot or comment.body.startswith(MARKER) or not is_stop_command(comment.body):
+            continue
+        if may_command(await github.permission(comment.user)):
+            return True
+    return False
+
+
+def _not_fixed(report: FixReport, secrets: tuple[str, ...]) -> str:
+    # The first line only: the rest of a reason can be raw test output.
+    first = next(iter(report.reason.splitlines()), "")[:MAX_REASON]
+    advice = "Add what is missing in a comment, then comment `@drydock fix`."
+    return f"**No fix** ({report.stage}): {safe_markdown(first, secrets)}\n\n{advice}"
+
+
+def _save(folder: Path, report: FixReport, run_id: str) -> Path | None:
+    if report.fix is None:
+        return None
+    path = folder / "fix.patch"
+    path.write_text(report.fix.diff, encoding="utf-8", errors="replace", newline="\n")
+    return path
