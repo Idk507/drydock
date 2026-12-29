@@ -8,15 +8,19 @@ import pytest
 from mcp import Client
 from mcp.server.mcpserver import MCPServer
 
+from drydock.core.agent import AgentSpec, Answer
 from drydock.core.hooks import Deny, Hook, Hooks, PreToolUse, default_hooks
 from drydock.core.messages import ToolCall, ToolResult
+from drydock.core.subagent import Spawner
 from drydock.core.tools import Tool, ToolRegistry
 from drydock.integrations.mcp_client import (
     McpError,
     McpServerConfig,
     connect_mcp,
     load_server_configs,
+    offered_to,
 )
+from drydock.llm.fake import FakeLLMClient
 
 KEY = "sk-" + "a" * 30
 CONFIG = McpServerConfig(
@@ -175,3 +179,24 @@ def test_bad_config_is_refused(tmp_path: Path, fields: dict[str, object]) -> Non
 
     with pytest.raises(McpError, match="bad MCP config"):
         load_server_configs(write_config(tmp_path / "mcp.json", **fields), target_repo=repo)
+
+
+async def test_only_the_named_agents_are_offered_a_servers_tools() -> None:
+    config = McpServerConfig(name="docs", command=sys.executable, agents=("fixer", "ask"))
+
+    async with connect_mcp([config], client_for=fake) as tools:
+        offered = offered_to(tools)
+        llm = FakeLLMClient([FakeLLMClient.reply("ok") for _ in range(3)])
+        spawner = Spawner(llm, extra_tools=offered)
+        for name in ("fixer-minimal", "ask", "reviewer-correctness"):
+            spec = AgentSpec(name=name, system_prompt="s")
+            await spawner.spawn(spec, "go", tools=ToolRegistry(), output_type=Answer)
+
+    fixer, asker, reviewer = ([t.name for t in r.tools] for r in llm.requests)
+    assert "mcp.docs.echo" in fixer and "mcp.docs.echo" in asker
+    assert reviewer == []
+
+
+async def test_a_server_with_no_agents_is_offered_to_nobody() -> None:
+    async with connect_mcp([CONFIG], client_for=fake) as tools:
+        assert offered_to(tools)("fixer-minimal") == []

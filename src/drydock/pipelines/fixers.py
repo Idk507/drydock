@@ -7,6 +7,7 @@ from drydock.core.fanout import fan_out
 from drydock.core.plugins import NO_PLUGINS, Plugins
 from drydock.core.subagent import Spawner
 from drydock.core.tools import Tool, ToolRegistry
+from drydock.pipelines.guidance import agent_guidance
 from drydock.pipelines.runners import get_runner
 from drydock.pipelines.verify import Attempt, Baseline, verify
 from drydock.sandbox.base import ExecSandbox
@@ -33,9 +34,14 @@ async def run_fixers(
     extra_tools: Sequence[Tool] = (),
     stopped: list[str] | None = None,
     plugins: Plugins = NO_PLUGINS,
+    guidance: bool = True,
 ) -> tuple[Attempt, ...]:
-    """One attempt per hint, in order. `base` holds the unfixed code and the failing tests."""
+    """One attempt per hint, in order. `base` holds the unfixed code and the failing tests.
+    With `guidance`, fixers also see its CLAUDE.md / AGENTS.md: pass False unless `base` is a
+    commit the user trusts enough to take advice from."""
     runner = get_runner(baseline.runner)
+    if guidance and (notes := await agent_guidance(base)):
+        task = f"{task}\n\n{spawner.tracer.redact(notes)}"
 
     def protected(path: str) -> bool:
         return plugins.protects(path) or runner.protects(path)
