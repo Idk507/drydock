@@ -6,6 +6,7 @@ goes for fixes: `verify` runs each one. A run that can't reproduce stops at NEED
 acceptable patch at NO_VALID_FIX. The user's repository is never changed; the fix is a diff.
 """
 
+import sqlite3
 from collections.abc import Callable
 from dataclasses import replace
 from uuid import uuid4
@@ -24,6 +25,7 @@ from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.core.untrusted import fenced, without_hidden_comments
 from drydock.integrations.tavily_client import TavilyClient
+from drydock.memory.memory import Memory
 from drydock.pipelines.fixers import run_fixers
 from drydock.pipelines.proof import is_proven, new_tag_file, proof_command
 from drydock.pipelines.tidy import tidy
@@ -71,6 +73,7 @@ async def fix_issue(
     max_parallel: int = 4,
     web: TavilyClient | None = None,
     plugins: Plugins = NO_PLUGINS,
+    memory: Memory | None = None,
 ) -> FixReport:
     """`sandbox` holds a copy of the repo at the base commit. Without `hints`, stop once the
     bug is reproduced. A board that already reached `RESUMABLE` goes straight to fixing."""
@@ -99,6 +102,7 @@ async def fix_issue(
             max_parallel=max_parallel,
             web=web,
             plugins=plugins,
+            memory=memory,
         )
     spent = 0.0
     triage: TriageReport | None = None
@@ -137,10 +141,12 @@ async def fix_issue(
         board.advance("TRIAGED")
 
         context = f"{report_text}\n\nTriage:\n{triage.model_dump_json()}"
+        query = f"{triage.summary}\n{issue}"
+        known = _recall(spawner, memory, lambda m: m.hints(query, existing))
         outcomes = await fan_out(
             lambda strategy: spawner.spawn(
                 explorer_spec(strategy),
-                context,
+                f"{context}{known}",
                 tools=ToolRegistry(readers),
                 output_type=Candidates,
             ),
@@ -159,7 +165,7 @@ async def fix_issue(
         localization = take(
             await spawner.spawn(
                 LOCALIZER,
-                f"{context}\n\nCandidates:\n{listed}",
+                f"{context}{known}\n\nCandidates:\n{listed}",
                 tools=ToolRegistry(readers),
                 output_type=Localization,
             )
@@ -214,11 +220,12 @@ async def fix_issue(
 
         winner: Attempt | None = None
         if hints:
+            learned = _recall(spawner, memory, lambda m: m.fix_hints(query, existing))
             attempts, winner = await _fix_stage(
                 base,
                 spawner,
                 board,
-                context,
+                f"{context}{learned}",
                 localization,
                 repro.test_path,
                 hints=hints,
@@ -230,7 +237,7 @@ async def fix_issue(
     except _Stop as stop:
         # FIXING can only end in a verdict; anything earlier needs more information.
         board.advance("NO_VALID_FIX" if _stage(board) == "FIXING" else "NEEDS_INFO")
-        return FixReport(
+        stopped_report = FixReport(
             stage=board.stage,
             reason=str(stop),
             triage=triage,
@@ -240,10 +247,12 @@ async def fix_issue(
             test_content=content if board.get("repro", Repro) else "",
             cost_usd=spent,
         )
+        _remember(spawner, memory, board, issue, stopped_report)
+        return stopped_report
     finally:
         if base is not None:
             await base.close()
-    return FixReport(
+    report = FixReport(
         stage=board.stage,
         reason=_no_patch(board) if hints and winner is None else "",
         triage=triage,
@@ -255,6 +264,36 @@ async def fix_issue(
         attempts=attempts,
         cost_usd=spent,
     )
+    _remember(spawner, memory, board, issue, report)
+    return report
+
+
+def _recall(spawner: Spawner, memory: Memory | None, find: Callable[[Memory], str]) -> str:
+    """Memory is a help, not a need: a broken store is noted and the run goes on."""
+    if memory is None:
+        return ""
+    try:
+        block = find(memory)
+    except (sqlite3.Error, OSError, ValueError) as error:
+        spawner.tracer.event("memory_failed", error=str(error))
+        return ""
+    if not block:
+        return ""
+    spawner.tracer.event("memory_recalled", chars=len(block))
+    return f"\n\n{block}"
+
+
+def _remember(
+    spawner: Spawner, memory: Memory | None, board: Blackboard, issue: str, report: FixReport
+) -> None:
+    if memory is None:
+        return
+    try:
+        saved = memory.remember(board.run_id, issue, report)
+    except (sqlite3.Error, OSError, ValueError) as error:
+        spawner.tracer.event("memory_failed", error=str(error))
+        return
+    spawner.tracer.event("memory_saved", records=saved)
 
 
 async def _fix_stage(
@@ -320,6 +359,7 @@ async def _resume(
     max_parallel: int,
     web: TavilyClient | None,
     plugins: Plugins,
+    memory: Memory | None,
 ) -> FixReport:
     triage = board.get("triage", TriageReport)
     localization = board.get("localization", Localization)
@@ -361,11 +401,14 @@ async def _resume(
             raise _Stop(f"{repro.test_path} fails, but not shown to be for this bug: {why}")
         if hints:
             fixing = True
+            query = f"{triage.summary}\n{issue}"
+            files = await base.list_files()
+            learned = _recall(spawner, memory, lambda m: m.fix_hints(query, files))
             attempts, winner = await _fix_stage(
                 base,
                 spawner,
                 board,
-                context,
+                f"{context}{learned}",
                 localization,
                 repro.test_path,
                 hints=hints,
@@ -383,7 +426,7 @@ async def _resume(
         reason = str(stop)
     finally:
         await base.close()
-    return FixReport(
+    report = FixReport(
         # A failed proof leaves the saved run resumable, but this attempt did not get there.
         stage="NEEDS_INFO" if reason and board.stage == "REPRODUCED" else board.stage,
         reason=reason,
@@ -396,6 +439,9 @@ async def _resume(
         attempts=attempts,
         cost_usd=spent,
     )
+    if fixing:
+        _remember(spawner, memory, board, issue, report)
+    return report
 
 
 def _no_patch(board: Blackboard) -> str:

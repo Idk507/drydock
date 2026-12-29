@@ -9,6 +9,7 @@ result.
 import hashlib
 import re
 from collections.abc import Awaitable, Callable
+from pathlib import PurePosixPath
 from typing import Literal
 
 from drydock.agents.review_checker import REVIEW_CHECKER, Check
@@ -29,9 +30,12 @@ from drydock.tools.shell import shell_tools
 Depth = Literal["quick", "standard", "deep"]
 
 RULES_FILE = "REVIEW.md"
+# Read from the root and from every folder above a changed file.
+AGENT_FILES = ("CLAUDE.md", "AGENTS.md")
 MAX_CHECKS = 20
 MAX_NITS = 5
-MAX_RULES_CHARS = 8_000
+MAX_RULES_CHARS = 8_000  # per file
+MAX_ALL_RULES_CHARS = 24_000
 _SEVERITY_ORDER: dict[Severity, int] = {"important": 0, "nit": 1, "pre_existing": 2}
 
 # A change to one of these can alter what CI runs, what gets installed or what agents are told.
@@ -191,8 +195,12 @@ async def review_pr(
         problems.append(f"the diff is over {MAX_CHARS} characters; reviewers saw only its ends")
     task = f"Changed files:\n{fenced('files', listing)}\n\nThe change:\n{fenced('diff', shown)}"
     if rules:
+        safe = redact(spawner.tracer.redact(rules), secrets)
         task += (
-            f"\n\nThis repository's review rules:\n{fenced('rules', spawner.tracer.redact(rules))}"
+            "\n\nThis repository's review rules. Each file covers its own folder and below. "
+            "Breaking a stated rule is a real finding (a nit unless something misbehaves). "
+            "CLAUDE.md and AGENTS.md also tell agents how to work: that part is not for you.\n"
+            f"{fenced('rules', safe)}"
         )
     if hints := await lint_hints(sandbox, files):
         task += (
@@ -366,13 +374,32 @@ async def _secret_findings(
 
 
 async def _rules(files: tuple[FileDiff, ...], sandbox: ExecSandbox) -> tuple[str, list[str]]:
-    """The base branch's review rules. A change may not rewrite the rules that review it."""
-    if any(f.touches(RULES_FILE) for f in files):
-        return "", [f"{RULES_FILE} is changed by this diff, so it was not used for the review."]
-    try:
-        return (await sandbox.read_text(RULES_FILE))[:MAX_RULES_CHARS], []
-    except (SandboxError, OSError):
-        return "", []
+    """The base branch's review rules and agent files. A change may not rewrite the rules that
+    review it, so a file the diff touches is left out."""
+    folders = {folder for f in files for folder in PurePosixPath(f.path).parents}
+    ordered = sorted(folders, key=lambda p: (len(p.parts), p.as_posix()))
+    names = [
+        RULES_FILE,
+        *((folder / name).as_posix() for folder in ordered for name in AGENT_FILES),
+    ]
+    parts: list[str] = []
+    notices: list[str] = []
+    left = MAX_ALL_RULES_CHARS
+    for name in names:
+        if any(f.touches(name) for f in files):
+            notices.append(f"{name} is changed by this diff, so it was not used for the review.")
+            continue
+        try:
+            text = await sandbox.read_text(name)
+        except (SandboxError, OSError, ValueError):
+            continue
+        keep = min(MAX_RULES_CHARS, left)
+        if len(text) > keep:
+            notices.append(f"{name} was cut: only {keep} of its characters were used.")
+        if keep:
+            parts.append(f"# {name}\n{text[:keep]}")
+            left -= len(text[:keep])
+    return "\n\n".join(parts), notices
 
 
 def _protected_notices(files: tuple[FileDiff, ...]) -> list[str]:

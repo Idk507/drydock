@@ -8,7 +8,7 @@ branch is `push_to_pr`: a fast-forward of a same-repository PR branch, never the
 import base64
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import Any, Self
+from typing import Any, Literal, Self
 from urllib.parse import quote
 
 import httpx
@@ -184,6 +184,29 @@ class GitHub:
                 bot=(item.get("user") or {}).get("type") == "Bot",
             )
             for item in items
+        )
+
+    async def pull_outcome(self, number: int) -> Literal["open", "merged", "closed"]:
+        data = await self._json("GET", f"/pulls/{number}")
+        if data["state"] == "open":
+            return "open"
+        return "merged" if data.get("merged") else "closed"
+
+    async def review_comments(self, number: int) -> tuple[Comment, ...]:
+        """What was written on a PR's code and in its reviews. Untrusted text."""
+        items = [
+            *await self._pages(f"/pulls/{number}/reviews", {}),
+            *await self._pages(f"/pulls/{number}/comments", {}),
+        ]
+        return tuple(
+            Comment(
+                body=item.get("body") or "",
+                author_association=item.get("author_association", "NONE"),
+                user=(item.get("user") or {}).get("login") or "",
+                bot=(item.get("user") or {}).get("type") == "Bot",
+            )
+            for item in items
+            if item.get("body")
         )
 
     async def permission(self, user: str) -> str:
