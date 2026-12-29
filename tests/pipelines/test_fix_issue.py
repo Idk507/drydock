@@ -273,7 +273,7 @@ async def test_a_failure_for_another_reason_is_rejected(tmp_path: Path) -> None:
     replies = script()
     replies[-1] = submit(matches_issue=False, reason="it asserts False")
 
-    report, board = await run(tmp_path, MemorySandbox(), replies)
+    report, board = await run(tmp_path, MemorySandbox(), [*replies, *replies[3:]])  # one retry
 
     assert (report.stage, board.stage) == ("NEEDS_INFO", "NEEDS_INFO")
     assert "asserts False" in report.reason and report.repro is None
@@ -791,11 +791,23 @@ async def test_a_test_that_does_not_fail_gets_one_more_try(tmp_path: Path) -> No
     assert "was rejected" in retry and "ImportError: no item_count" in retry
 
 
+async def test_a_test_the_judge_rejects_gets_one_more_try(tmp_path: Path) -> None:
+    replies = script(triage=FEATURE)
+    rejected = submit(matches_issue=False, reason="the expected value is wrong")
+    client = FakeLLMClient([*replies[:-1], rejected, *replies[3:]])
+
+    report = await run_feature(tmp_path, client)
+
+    assert report.stage == "REPRODUCED"
+    retry = client.requests[6].messages[1].text or ""
+    assert "was rejected" in retry and "the expected value is wrong" in retry
+
+
 async def test_the_judge_can_reject_an_acceptance_test(tmp_path: Path) -> None:
     replies = script(triage=FEATURE)[:-1]
     replies.append(submit(matches_issue=False, reason="tests something else"))
 
-    report = await run_feature(tmp_path, FakeLLMClient(replies))
+    report = await run_feature(tmp_path, FakeLLMClient([*replies, *replies[3:]]))
 
     assert report.stage == "NEEDS_INFO" and "request" in report.reason
 
