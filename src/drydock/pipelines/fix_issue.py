@@ -198,28 +198,43 @@ async def fix_issue(
         spec = reproducer_spec(runner.name, feature=feature)
         skills = tuple(dict.fromkeys((*plugins.reproducer_skills, *spec.skills)))
         research = [research_tool(web, spawner, add, repo=base)] if web else []
-        repro = take(
-            await spawner.spawn(
-                spec.model_copy(update={"skills": skills}),
-                f"{context}\n\nLocalization:\n{localization.model_dump_json()}",
-                tools=ToolRegistry([*readers, writer, *shell_tools(sandbox, runner), *research]),
-                output_type=Repro,
+        task = f"{context}\n\nLocalization:\n{localization.model_dump_json()}"
+        feedback = ""
+        for last_try in (False, True):
+            tried = take(
+                await spawner.spawn(
+                    spec.model_copy(update={"skills": skills}),
+                    task + feedback,
+                    tools=ToolRegistry(
+                        [*readers, writer, *shell_tools(sandbox, runner), *research]
+                    ),
+                    output_type=Repro,
+                )
             )
-        )
-        # Only the text given to tests.write counts, never what a command left on disk.
-        if repro.test_path not in written:
-            raise _Stop(f"{repro.test_path!r} was not written with tests.write")
-        tidied, failing_lint = await tidy(base, {repro.test_path: written[repro.test_path]}, {})
-        if failing_lint:  # it is published with the fix, so it would turn CI red
-            raise _Stop(f"ruff check fails on {repro.test_path}, with no safe fix")
-        content = tidied[repro.test_path]
-        await base.write_text(repro.test_path, content)
-        proof, proven = await _prove(base, repro.test_path, runner)
-        if not proven:
-            raise _Stop(
-                f"{repro.test_path} does not fail on the unfixed code "
+            # Only the text given to tests.write counts, never what a command left on disk.
+            if tried.test_path not in written:
+                raise _Stop(f"{tried.test_path!r} was not written with tests.write")
+            tidied, failing_lint = await tidy(base, {tried.test_path: written[tried.test_path]}, {})
+            if failing_lint:  # it is published with the fix, so it would turn CI red
+                raise _Stop(f"ruff check fails on {tried.test_path}, with no safe fix")
+            content = tidied[tried.test_path]
+            # Proven on a copy: a rejected test must not stay in `base` for the fixers.
+            proof, proven = await _prove(base, tried.test_path, runner, content)
+            if proven:
+                break
+            why = (
+                f"{tried.test_path} does not fail on the unfixed code "
                 f"(exit code {proof.exit_code}):\n{format_result(proof)[-800:]}"
             )
+            if last_try:
+                raise _Stop(why)
+            feedback = (
+                "\n\nYour last test was rejected. Write it again with tests.write. A test body "
+                "must run and fail: import what doesn't exist yet inside the test function, "
+                f"never at the top of the file.\n{fenced('output', why)}"
+            )
+        repro = tried
+        await base.write_text(repro.test_path, content)
         judgement = take(
             await spawner.spawn(
                 FEATURE_JUDGE if feature else REPRO_JUDGE,
@@ -487,10 +502,14 @@ def _stage(board: Blackboard) -> Stage:
     return board.stage
 
 
-async def _prove(base: ExecSandbox, test_path: str, runner: TestRunner) -> tuple[ExecResult, bool]:
+async def _prove(
+    base: ExecSandbox, test_path: str, runner: TestRunner, content: str | None = None
+) -> tuple[ExecResult, bool]:
     """Run the test on a throwaway copy, so its side effects don't stay in `base`."""
     copy = await base.snapshot()
     try:
+        if content is not None:
+            await copy.write_text(test_path, content)
         nonce = uuid4().hex
         tag_file = new_tag_file()
         await copy.write_text(tag_file, nonce)

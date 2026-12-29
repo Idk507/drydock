@@ -110,7 +110,10 @@ def run():
                 self.proven = True
 
     result = Proof()
-    load(paths)[0].run(result)
+    suite, broken = load(paths)
+    for trace in broken.values():  # says why nothing ran
+        print(trace, file=sys.stderr)
+    suite.run(result)
     if result.proven and not result.wasSuccessful():
         sys.__stdout__.write(chr(10) + "{_PROOF_MARK} " + nonce + chr(10))
         sys.__stdout__.flush()
