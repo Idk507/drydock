@@ -10,7 +10,7 @@ Every path crossing this boundary is relative to the repo root and uses `/`.
 from collections.abc import Sequence
 from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from drydock.core.messages import FrozenModel
 
@@ -108,6 +108,16 @@ class ExecResult(FrozenModel):
     truncated: bool = False
 
 
+class JobStatus(FrozenModel):
+    """A background command, as last seen."""
+
+    id: str
+    running: bool
+    output: str  # stdout and stderr together
+    exit_code: int | None = None  # None while running, or if it was stopped
+    truncated: bool = False
+
+
 def path_matches(path: str, pattern: str) -> bool:
     """Glob match on a whole relative path. `*` crosses `/`, and a leading `**/` is optional,
     so `**/*.py` also finds files in the root."""
@@ -144,8 +154,10 @@ class ExecSandbox(Sandbox, Protocol):
 
     async def write_text(self, path: str, text: str) -> None: ...
 
-    async def exec(self, argv: Sequence[str]) -> ExecResult:
-        """Run a program (no shell) in the repo root, under the policy's limits."""
+    async def exec(self, argv: Sequence[str], *, timeout_s: float | None = None) -> ExecResult:
+        """Run a program (no shell) in the repo root, under the policy's limits.
+
+        `timeout_s` replaces the policy's default time limit, up to the policy's ceiling."""
         ...
 
     async def snapshot(self) -> "ExecSandbox":
@@ -153,3 +165,18 @@ class ExecSandbox(Sandbox, Protocol):
         ...
 
     async def close(self) -> None: ...
+
+
+@runtime_checkable
+class BackgroundSandbox(Protocol):
+    """A sandbox that can also leave commands running. They end with the sandbox at the latest."""
+
+    supports_background: bool
+
+    async def start(self, argv: Sequence[str]) -> str:
+        """Start a program and return its job id at once."""
+        ...
+
+    async def poll(self, job_id: str) -> JobStatus: ...
+
+    async def stop(self, job_id: str) -> JobStatus: ...
