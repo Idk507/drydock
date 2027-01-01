@@ -517,3 +517,28 @@ def test_an_mcp_config_inside_the_repository_is_refused(tmp_path: Path) -> None:
 
     assert result.exit_code != 0
     assert "must not come from the target repository" in result.output
+
+
+def test_fix_solo_mode_runs_the_solo_pipeline(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def create(*args: object, **kwargs: object) -> _NoContainer:
+        return _NoContainer()
+
+    async def solo(*args: object, **kwargs: object) -> FixReport:
+        return FixReport(stage="NEEDS_INFO", reason="solo ran")
+
+    use(monkeypatch, FakeLLMClient([]))
+    monkeypatch.setattr(cli.DockerSandbox, "create", create)
+    monkeypatch.setattr(cli, "solve_issue", solo)
+
+    result = runner.invoke(cli.app, [*_fix_args(repo, "it breaks"), "--mode", "solo"])
+
+    assert "solo ran" in result.output
+
+
+def test_fix_solo_mode_cannot_resume(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    use(monkeypatch, FakeLLMClient([]))
+
+    args = [*_fix_args(repo, "it breaks"), "--mode", "solo", "--resume", "abc"]
+    result = runner.invoke(cli.app, args)
+
+    assert result.exit_code == 2 and "--resume" in result.output

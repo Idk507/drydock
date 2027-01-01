@@ -58,6 +58,7 @@ from drydock.pipelines.fix_issue import RESUMABLE, FixReport, fix_issue
 from drydock.pipelines.publish import describe_fix, issue_text, open_fix_pr, post_review
 from drydock.pipelines.review_fix import FixReview, pr_opened, review_fix
 from drydock.pipelines.review_pr import Depth, ReviewReport, render, review_pr, scrubbed
+from drydock.pipelines.solo import solve_issue
 from drydock.pipelines.steward_pr import unpack_archive
 from drydock.pipelines.triage_issue import TriageResult, triage_issue
 from drydock.sandbox.base import SandboxError
@@ -232,6 +233,10 @@ def fix(
     max_minutes: Annotated[float | None, typer.Option(help="Time for the whole run")] = None,
     max_patch_files: Annotated[int | None, typer.Option(help="Most files a fix may change")] = None,
     max_patch_lines: Annotated[int | None, typer.Option(help="Most lines a fix may change")] = None,
+    mode: Annotated[
+        Literal["pipeline", "solo"],
+        typer.Option(help="solo: one agent reproduces and fixes, judged by the same checks"),
+    ] = "pipeline",
 ) -> None:
     """Reproduce a bug (or write an acceptance test for a feature request) with a failing
     test and propose a verified change, inside a sandbox.
@@ -243,6 +248,8 @@ def fix(
         _fail("give either --issue-file, or --github with --issue")
     if open_pr and (github is None or issue_number is None):
         _fail("--open-pr needs --github and --issue")
+    if mode == "solo" and resume is not None:
+        _fail("--resume is not available with --mode solo")
     issue = ""
     if issue_file is not None:
         try:
@@ -317,6 +324,7 @@ def fix(
                         keep=kept,
                         backend=settings.sandbox,
                         servers=servers,
+                        mode=mode,
                     ),
                     settings.run_max_minutes,
                 )
@@ -457,6 +465,7 @@ async def _fix(
     keep: list[DockerSandbox] | None = None,
     backend: SandboxBackend,
     servers: Sequence[McpServerConfig] = (),
+    mode: Literal["pipeline", "solo"] = "pipeline",
 ) -> FixReport:
     """With `keep`, a verified fix also leaves an untouched copy of the code there, for the
     caller to review on and close."""
@@ -466,7 +475,8 @@ async def _fix(
         if keep is not None:
             keep.append(await sandbox.snapshot())  # before any agent can change it
         async with _with_mcp(spawner, servers) as tooled:
-            report = await fix_issue(
+            solve = solve_issue if mode == "solo" else fix_issue
+            report = await solve(
                 issue, sandbox, tooled, board, web=web, plugins=plugins, memory=memory
             )
         verified = report.stage == "VERIFIED"

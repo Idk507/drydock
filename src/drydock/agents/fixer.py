@@ -163,9 +163,10 @@ def writing_tools(
     sandbox: ExecSandbox,
     changes: MutableMapping[str, str],
     also_protected: Callable[[str], bool] = lambda path: False,
+    lock: asyncio.Lock | None = None,
 ) -> list[Tool]:
-    """`fs.edit` and `fs.write`, taking turns."""
-    lock = asyncio.Lock()
+    """`fs.edit` and `fs.write`, taking turns. Holding `lock` keeps both from writing."""
+    lock = lock or asyncio.Lock()
     return [
         edit_file_tool(sandbox, changes, also_protected, lock),
         write_file_tool(sandbox, changes, also_protected, lock),

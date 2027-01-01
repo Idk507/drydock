@@ -28,7 +28,7 @@ Stage = Literal[
 
 _NEXT: dict[Stage, tuple[Stage, ...]] = {
     "INTAKE": ("TRIAGED", "NEEDS_INFO"),
-    "TRIAGED": ("EXPLORED", "NEEDS_INFO"),
+    "TRIAGED": ("EXPLORED", "REPRODUCED", "NEEDS_INFO"),  # REPRODUCED: solo mode
     "EXPLORED": ("LOCALIZED", "NEEDS_INFO"),
     "LOCALIZED": ("REPRODUCED", "NEEDS_INFO"),
     "REPRODUCED": ("FIXING",),

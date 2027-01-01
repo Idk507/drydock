@@ -30,7 +30,7 @@ _NO_CHANGE_NOTE = (
 )
 # Rounds after the first in the same workspace, before the fresh start.
 FEEDBACK_ROUNDS = 2
-_NOT_ACCEPTED = (
+NOT_ACCEPTED = (
     "the patch was not accepted. Fix the source code only, without touching how tests are found, "
     "run or reported."
 )
@@ -38,7 +38,7 @@ _NOT_ACCEPTED = (
 
 def _told(attempt: Attempt) -> str:
     """The rejection as a fixer may hear it."""
-    return _NOT_ACCEPTED if attempt.private else attempt.reason
+    return NOT_ACCEPTED if attempt.private else attempt.reason
 
 
 def _fresh_start(notes: Sequence[str]) -> str:

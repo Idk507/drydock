@@ -28,6 +28,7 @@ AGENT_NAMES = frozenset(
         "reproducer",
         "review-checker",
         "reviewer",
+        "solver",
         "steward",
         "triage",
     }

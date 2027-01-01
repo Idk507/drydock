@@ -51,6 +51,7 @@ class FixReport(FrozenModel):
     attempts: tuple[Attempt, ...] = ()
     failure_output: str = ""
     cost_usd: float = 0.0
+    solo: bool = False  # one agent tried to reproduce it: there is no localization
 
 
 class SavedTest(FrozenModel):

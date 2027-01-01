@@ -164,6 +164,7 @@ uv run drydock fix --repo C:\path\to\project --issue-file bug.md
 uv run drydock fix --repo C:\path\to\checkout --github owner/name --issue 42 --open-pr
 uv run drydock fix --repo C:\path\to\project --issue-file bug.md --web
 uv run drydock fix --repo C:\path\to\project --resume <run id>
+uv run drydock fix --repo C:\path\to\project --issue-file bug.md --mode solo    # one agent, same checks
 uv run drydock fix --repo C:\path\to\project --issue-file bug.md --plugin C:\path\to\plugin
 ```
 

@@ -56,6 +56,7 @@ from drydock.eval.run import (
 from drydock.llm.client import LLMError
 from drydock.llm.factory import create_client
 from drydock.pipelines.fix_issue import fix_issue
+from drydock.pipelines.solo import solve_issue
 from drydock.sandbox.base import ExecSandbox, SandboxError
 from drydock.sandbox.docker_provider import DockerSandbox
 from drydock.sandbox.policy import SandboxPolicy
@@ -294,6 +295,7 @@ async def evaluate_instance(
     runs_dir: Path,
     *,
     hints: tuple[str, ...] = tuple(HINTS),
+    mode: str = "pipeline",
 ) -> CaseResult:
     """Without a `spawner`, grade the reference patch instead of running the agents."""
     started = time.monotonic()
@@ -327,9 +329,14 @@ async def evaluate_instance(
                 await checkout(clone, instance.base_commit, repo)
                 sandbox = await create(repo)
                 try:
-                    report = await fix_issue(
-                        instance.problem_statement, sandbox, metered, board, hints=hints
-                    )
+                    if mode == "solo":
+                        report = await solve_issue(
+                            instance.problem_statement, sandbox, metered, board
+                        )
+                    else:
+                        report = await fix_issue(
+                            instance.problem_statement, sandbox, metered, board, hints=hints
+                        )
                 finally:
                     await sandbox.close()
                 stage, reason = report.stage, why_stopped(report)
@@ -360,6 +367,7 @@ async def evaluate(
     runs_dir: Path,
     *,
     hints: tuple[str, ...] = tuple(HINTS),
+    mode: str = "pipeline",
     done: Callable[[Sequence[CaseResult]], None] | None = None,
 ) -> list[CaseResult]:
     """One instance at a time. `done` gets the results so far after each, to save them."""
@@ -370,7 +378,7 @@ async def evaluate(
         try:
             async with asyncio.timeout(None if seconds is None else seconds + GRACE_S):
                 result = await evaluate_instance(
-                    instance, repos, images(instance), spawner, runs_dir, hints=hints
+                    instance, repos, images(instance), spawner, runs_dir, hints=hints, mode=mode
                 )
         except TimeoutError:
             result = CaseResult(
@@ -427,6 +435,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--limit", type=int, default=SUBSET_SIZE, help="size of the subset")
     parser.add_argument("--instance", action="append", help="run only these ids (repeatable)")
     parser.add_argument("--fixers", type=int, choices=range(1, len(HINTS) + 1), default=len(HINTS))
+    parser.add_argument(
+        "--mode", choices=("pipeline", "solo"), default="pipeline", help="solo: one agent"
+    )
     parser.add_argument("--exec-timeout", type=float, default=900, help="seconds per command")
     parser.add_argument("--gold", action="store_true", help="grade the reference patches; no model")
     args = parser.parse_args(argv)
@@ -474,7 +485,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 caps=settings.caps(),
             )
             runs_dir, provider = settings.runs_dir, settings.llm_provider
-        variant = f"SWE-bench-Lite subset of {len(chosen)}, fixers={args.fixers}, {args.image}"
+        how = "mode=solo" if args.mode == "solo" else f"fixers={args.fixers}"
+        if args.gold:  # neither mode ran
+            how = "gold patches"
+        variant = f"SWE-bench-Lite subset of {len(chosen)}, {how}, {args.image}"
 
         def save(results: Sequence[CaseResult]) -> None:
             run = new_eval_run("fix", results, run_id=run_id, provider=provider, variant=variant)
@@ -488,6 +502,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 spawner,
                 runs_dir,
                 hints=tuple(HINTS)[: args.fixers],
+                mode=args.mode,
                 done=save,
             )
         )
