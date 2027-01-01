@@ -9,7 +9,7 @@ import json
 import shutil
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from tempfile import mkdtemp
 
@@ -258,6 +258,29 @@ def test_main_refuses_a_bad_dataset_before_reading_settings(
     args = [str(dataset), "--repos", str(tmp_path), "--report", str(tmp_path / "r.html")]
     assert swe.main(args) == 2
     assert "line 1" in capsys.readouterr().err
+
+
+def test_a_gold_run_is_not_labelled_with_an_agent_mode(
+    toy: tuple[Path, swe.Instance], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repos, _ = toy
+    variants: list[str] = []
+
+    async def evaluate(*args: object, done: Callable[[list[object]], None], **kwargs: object):  # type: ignore[no-untyped-def]
+        done([])
+        return []
+
+    def new_eval_run(*args: object, variant: str, **kwargs: object) -> None:
+        variants.append(variant)
+
+    monkeypatch.setattr(swe, "evaluate", evaluate)
+    monkeypatch.setattr(swe, "new_eval_run", new_eval_run)
+    monkeypatch.setattr(swe, "save_report", lambda *args: None)
+    monkeypatch.setattr(swe, "summary", lambda results: "")
+
+    args = [str(tmp_path / "lite.jsonl"), "--repos", str(repos), "--gold", "--mode", "solo"]
+    assert swe.main([*args, "--report", str(tmp_path / "r.html")]) == 0
+    assert "gold patches" in variants[0] and "solo" not in variants[0]
 
 
 async def test_solo_mode_is_graded_the_same_way_and_sees_no_hidden_information(

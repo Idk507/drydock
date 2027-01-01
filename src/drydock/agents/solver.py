@@ -20,10 +20,17 @@ class SoloResult(FrozenModel):
 
 
 def solver_spec(
-    runner: str, caps: Caps, *, feature: bool, skills: tuple[str, ...] = ()
+    runner: str,
+    caps: Caps,
+    *,
+    feature: bool,
+    skills: tuple[str, ...] = (),
+    approaches: tuple[str, ...] = (),
 ) -> AgentSpec:
+    """`approaches` are the ones plugins give their fixers."""
     kind = "feature request" if feature else "bug report"
     fails = "because the requested behaviour is missing" if feature else "for the reported reason"
+    added = "".join(f"\nApproach from a plugin: {approach}\n" for approach in approaches)
     return AgentSpec(
         name="solver",
         model_tier="strong",
@@ -45,8 +52,11 @@ Done means two things are accepted:
 is applied to a clean copy. Your test must pass, every test that passed before must still pass,
 the change is at most {caps.patch_max_files} files and {caps.patch_max_lines} lines, and tests and
 test configuration can't be changed.
+fs.edit and fs.write are refused until your test is accepted. The workspace is then the unchanged
+code plus your test again: what commands changed before that is gone.
+Implement the reported behaviour generally; do not special-case your test.
 A rejection says why: correct it and submit again. Only a few tests and patches are judged, so
 check each before you submit it. Then call submit_result. How you get there is up to you.
-
+{added}
 {UNTRUSTED}""",
     )

@@ -124,10 +124,12 @@ class _Workspace:
         return await self._current.snapshot()
 
     async def replace_with_copy_of(self, source: ExecSandbox) -> None:
-        """Files and background jobs of the old sandbox go with it."""
+        """Files and background jobs of a replacement go with it; the first sandbox stays open,
+        for its caller to close."""
         fresh = await source.snapshot()
         old, self._current = self._current, fresh
-        await old.close()
+        if old is not self._first:
+            await old.close()
 
     async def close(self) -> None:
         """Closes only a replacement: the first sandbox is the caller's."""
@@ -159,8 +161,11 @@ class _Gates:
     refused_tests: set[tuple[str, str]] = field(default_factory=set)
     refused_patches: set[tuple[tuple[str, str], ...]] = field(default_factory=set)
     patches_left: int = PATCH_ATTEMPTS
+    tests_left: int = REPRO_ATTEMPTS
     gamed: bool = False  # a patch already got a verdict that is not explained
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    judging: bool = False  # a patch is being judged
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)  # one submission at a time
+    writes: asyncio.Lock = field(default_factory=asyncio.Lock)  # held by fs.edit and fs.write
 
     def reject(self, why: str, advice: str = "") -> str:
         why = self.spawner.tracer.redact(why)  # it holds test output, and goes in the report
@@ -180,18 +185,21 @@ class _Gates:
         # Not judged twice: asking again would only be fishing for another answer.
         if (path, draft) in self.refused_tests:
             return "this exact test was already rejected; change it first"
-        if len(self.refused_tests) >= REPRO_ATTEMPTS:
+        if not self.tests_left:
             return f"no more tests are judged. {_NO_MORE}"
         try:
             proven = Repro(test_path=path, explanation=explanation)
         except ValueError:
             return self.reject("the test must be a new file tests/.../test_<name>.py")
 
+        self.tests_left -= 1  # every try counts, whatever stops it: each one costs a run
+
+        def again(advice: str) -> str:
+            return advice if self.tests_left else f"No more tests are judged. {_NO_MORE}"
+
         def refuse(why: str, advice: str) -> str:
             self.refused_tests.add((path, draft))
-            if len(self.refused_tests) >= REPRO_ATTEMPTS:
-                advice = f"No more tests are judged. {_NO_MORE}"
-            return self.reject(why, advice)
+            return self.reject(why, again(advice))
 
         tidied, failing_lint = await tidy(self.base, {path: draft}, {})
         content = tidied[path]
@@ -219,7 +227,8 @@ class _Gates:
         )
         self.spent(judged.cost_usd)
         if judged.output is None:  # a limit or a model error: nothing was decided
-            return self.reject(f"the test could not be judged: {judged.summary}", "Submit again.")
+            why = f"the test could not be judged: {judged.summary}"
+            return self.reject(why, again("Submit again."))
         if not judged.output.matches_issue:
             what = "request" if self.feature else "bug"
             return refuse(
@@ -238,10 +247,15 @@ class _Gates:
             self.why = "the existing tests did not report results, so no fix can be judged"
             return f"{self.why}. {_NO_MORE}"
         await self.base.write_text(path, content)
+        # What commands changed so far must not reach the patch through a later fs.edit.
+        await self.workspace.replace_with_copy_of(self.base)
         self.repro, self.content, self.baseline = proven, content, baseline
         self.failure_output = format_result(proof)
         self.why = ""
-        return f"accepted: {path} fails on the unfixed code. Now fix it and call submit.patch."
+        return (
+            f"accepted: {path} fails on the unfixed code. The workspace is the unchanged code "
+            "plus this test again. Now fix it and call submit.patch."
+        )
 
     async def submit_patch(self, rationale: str) -> str:
         if self.repro is None or self.baseline is None:
@@ -294,12 +308,26 @@ class _Gates:
             f"test again. {then}",
         )
 
+    def guarded(self, write: Tool) -> Tool:
+        """`write`, refused before a test is accepted and while a patch is judged."""
+
+        async def function(args: FrozenModel) -> str:
+            if self.repro is None:
+                raise ValueError(
+                    "no source changes before your test is accepted: submit.test first"
+                )
+            if self.judging:
+                raise ValueError("a patch is being judged; change the source after its result")
+            return await write.function(args)
+
+        return replace(write, function=function)
+
     async def _kept_changes(self) -> dict[str, str]:
         """The edits, minus those undone since: a new file removed, or a file put back."""
         kept: dict[str, str] = {}
         tracked = set(await self.base.list_files())
         present = set(await self.workspace.list_files())
-        for path, content in list(self.changes.items()):  # edits may run beside this
+        for path, content in self.changes.items():
             if path not in tracked:
                 if path not in present:
                     continue
@@ -328,7 +356,12 @@ class _Gates:
         )
         async def submit_patch(args: SubmitPatchArgs) -> str:
             async with self.lock:
-                return await self.submit_patch(args.rationale)
+                self.judging = True  # before waiting: no new edit starts from here on
+                try:
+                    async with self.writes:  # and those already begun are finished first
+                        return await self.submit_patch(args.rationale)
+                finally:
+                    self.judging = False
 
         return [submit_test, submit_patch]
 
@@ -436,13 +469,18 @@ async def solve_issue(
         tools = [
             *readers,
             write_test_tool(workspace, existing, gates.written),
-            *writing_tools(workspace, gates.changes, protected),
+            *map(gates.guarded, writing_tools(workspace, gates.changes, protected, gates.writes)),
             *shell_tools(workspace, runner),
             *gates.tools(),
             *([research_tool(web, spawner, add, repo=base)] if web else []),
         ]
+        fixers = plugins.fixers.values()
         spec = solver_spec(
-            runner.name, spawner.caps, feature=feature, skills=plugins.reproducer_skills
+            runner.name,
+            spawner.caps,
+            feature=feature,
+            skills=(*plugins.reproducer_skills, *(s for f in fixers for s in f.skills)),
+            approaches=tuple(f.approach for f in fixers),
         )
         result = await spawner.spawn(
             spec, context, tools=ToolRegistry(tools), output_type=_result_type(gates)
@@ -482,6 +520,7 @@ async def solve_issue(
         fix=gates.winner,
         attempts=tuple(gates.attempts),
         cost_usd=spent,
+        solo=True,
     )
     _remember(spawner, memory, board, issue, report)
     return report

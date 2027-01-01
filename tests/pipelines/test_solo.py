@@ -10,12 +10,17 @@ from pathlib import Path
 import pytest
 from tests.eval.test_swebench_lite import BUG, FIX, OLD_TEST, REPRO, HostSandbox
 
+from drydock.agents.solver import solver_spec
 from drydock.core.agent import SUBMIT_TOOL
 from drydock.core.blackboard import Blackboard
+from drydock.core.caps import Caps
 from drydock.core.messages import Usage
+from drydock.core.plugins import NO_PLUGINS, Manifest, Plugin, PluginFixer, Plugins
 from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.llm.client import LLMResponse
 from drydock.llm.fake import FakeLLMClient, FakeRequest
+from drydock.memory.memory import Memory
+from drydock.memory.store import MemoryStore
 from drydock.pipelines import solo
 from drydock.pipelines.fix_issue import FixReport
 from drydock.pipelines.runners import TestRunner
@@ -46,7 +51,13 @@ SOLVED = [TRIAGE, WRITE, SUBMIT_TEST, JUDGED, EDIT, SUBMIT_PATCH, DONE]
 
 
 async def run(
-    tmp_path: Path, script: list[LLMResponse], spawner: Spawner | None = None
+    tmp_path: Path,
+    script: list[LLMResponse],
+    spawner: Spawner | None = None,
+    *,
+    host: type[HostSandbox] = HostSandbox,
+    plugins: Plugins = NO_PLUGINS,
+    memory: Memory | None = None,
 ) -> tuple[FixReport, FakeLLMClient, Blackboard]:
     repo, scratch = tmp_path / "repo", tmp_path / "scratch"
     (repo / "tests").mkdir(parents=True)
@@ -55,11 +66,17 @@ async def run(
     (repo / "tests" / "test_calc.py").write_bytes(OLD_TEST.encode())
     client = FakeLLMClient(script)
     board = Blackboard.open(tmp_path / "runs", "run-1")
-    sandbox = HostSandbox(repo, scratch)
+    sandbox = host(repo, scratch)
     try:
         report = await solve_issue(
-            "double(3) returns 5", sandbox, spawner or MeteredSpawner(client), board
+            "double(3) returns 5",
+            sandbox,
+            spawner or MeteredSpawner(client),
+            board,
+            plugins=plugins,
+            memory=memory,
         )
+        assert sandbox.root.exists()  # the first sandbox is the caller's to close
     finally:
         await sandbox.close()
     assert list(scratch.iterdir()) == []  # every copy was closed
@@ -88,6 +105,7 @@ async def test_one_conversation_reproduces_and_fixes(tmp_path: Path) -> None:
     first, *_, last = solver_requests(client)
     assert last.messages[: len(first.messages)] == first.messages  # one conversation
     assert "submit.patch" in (first.messages[0].text or "")
+    assert "do not special-case your test" in (first.messages[0].text or "")
 
 
 async def test_the_test_must_fail_on_a_clean_copy_and_rejections_come_back(
@@ -96,7 +114,7 @@ async def test_the_test_must_fail_on_a_clean_copy_and_rejections_come_back(
     passing = call("tests.write", path=PATH, content=PASSING)
     script = [
         TRIAGE,
-        EDIT,  # a fix in the workspace first: the proof runs on the unchanged code anyway
+        EDIT,  # no fixing before the test is accepted
         passing,
         SUBMIT_TEST,
         SUBMIT_TEST,  # the same test again is not proven or judged again
@@ -106,6 +124,7 @@ async def test_the_test_must_fail_on_a_clean_copy_and_rejections_come_back(
         call("tests.write", path=PATH, content=REPRO + "# again\n"),
         SUBMIT_TEST,
         JUDGED,
+        EDIT,
         SUBMIT_PATCH,
         DONE,
     ]
@@ -114,6 +133,7 @@ async def test_the_test_must_fail_on_a_clean_copy_and_rejections_come_back(
 
     assert report.stage == "VERIFIED", report.reason
     said = results(client)
+    assert "no source changes before your test is accepted" in said
     assert "does not fail on the unfixed code" in said
     assert "already rejected" in said
     assert "JUDGE SAYS NO" in said
@@ -324,9 +344,19 @@ async def test_a_test_with_no_baseline_does_not_stay_in_the_base(
     assert seen == [True, False]  # measured with its own test, never an earlier one
 
 
-async def test_an_edit_in_the_same_turn_as_the_patch_does_not_break_the_gate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def in_one_turn(*responses: LLMResponse) -> LLMResponse:
+    calls = tuple(
+        call.model_copy(update={"id": f"turn-{number}"})
+        for number, call in enumerate(c for r in responses for c in r.message.tool_calls)
+    )
+    first = responses[0]
+    return first.model_copy(
+        update={"message": first.message.model_copy(update={"tool_calls": calls})}
+    )
+
+
+@pytest.fixture
+def slow_reads(monkeypatch: pytest.MonkeyPatch) -> None:
     read = HostSandbox.read_bytes
 
     async def slow(self: HostSandbox, path: str) -> bytes:
@@ -334,24 +364,101 @@ async def test_an_edit_in_the_same_turn_as_the_patch_does_not_break_the_gate(
         return await read(self, path)
 
     monkeypatch.setattr(HostSandbox, "read_bytes", slow)
-    second = call("fs.write", path="extra.py", content="X = 1\n")
-    together = SUBMIT_PATCH.model_copy(
-        update={
-            "message": SUBMIT_PATCH.message.model_copy(
-                update={
-                    "tool_calls": (
-                        *SUBMIT_PATCH.message.tool_calls,
-                        *(c.model_copy(update={"id": "second"}) for c in second.message.tool_calls),
-                    )
-                }
-            )
-        }
-    )
-    script = [TRIAGE, WRITE, SUBMIT_TEST, JUDGED, EDIT, together, DONE]
+
+
+@pytest.mark.usefixtures("slow_reads")
+async def test_an_edit_begun_before_the_patch_in_the_same_turn_is_part_of_it(
+    tmp_path: Path,
+) -> None:
+    script = [TRIAGE, WRITE, SUBMIT_TEST, JUDGED, in_one_turn(EDIT, SUBMIT_PATCH), DONE]
 
     report, client, _ = await run(tmp_path, script)
 
     assert report.stage == "VERIFIED", results(client)
+    assert len(report.attempts) == 1
+
+
+@pytest.mark.usefixtures("slow_reads")
+async def test_an_edit_while_a_patch_is_judged_is_refused(tmp_path: Path) -> None:
+    extra = call("fs.write", path="extra.py", content="X = 1\n")
+    script = [TRIAGE, WRITE, SUBMIT_TEST, JUDGED, EDIT, in_one_turn(SUBMIT_PATCH, extra), DONE]
+
+    report, client, _ = await run(tmp_path, script)
+
+    assert report.fix is not None, results(client)
+    assert [c.path for c in report.fix.changes] == ["calc.py"]
+    assert "a patch is being judged" in results(client)
+
+
+class Smuggling(HostSandbox):
+    """A command that edits the source, as `shell.run` can."""
+
+    async def exec(self, argv):  # type: ignore[no-untyped-def]
+        if "smuggle" in argv:
+            with (self.root / "calc.py").open("ab") as source:
+                source.write(b"# smuggled\n")
+            argv = ["python", "-c", ""]
+        return await super().exec(argv)
+
+    async def snapshot(self) -> "Smuggling":
+        return Smuggling(self.root, self.scratch)
+
+
+async def test_a_command_edit_made_before_the_test_is_accepted_is_not_in_the_patch(
+    tmp_path: Path,
+) -> None:
+    smuggle = call("shell.run", argv=["smuggle"])
+    script = [TRIAGE, smuggle, WRITE, SUBMIT_TEST, JUDGED, EDIT, SUBMIT_PATCH, DONE]
+
+    report, _, _ = await run(tmp_path, script, host=Smuggling)
+
+    assert report.fix is not None, report.reason
+    assert "smuggled" not in report.fix.diff
+
+
+async def test_a_test_with_no_baseline_counts_toward_the_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    measured: list[str] = []
+
+    async def measure(base: ExecSandbox, path: str, runner: TestRunner) -> Baseline | None:
+        measured.append(path)
+        return None
+
+    monkeypatch.setattr(solo, "measure_baseline", measure)
+    script = [TRIAGE]
+    for number in range(3):
+        draft = call("tests.write", path=PATH, content=f"{REPRO}# {number}\n")
+        script += [draft, SUBMIT_TEST, JUDGED]
+    script += [WRITE, SUBMIT_TEST, GIVE_UP]
+
+    report, client, _ = await run(tmp_path, script)
+
+    assert report.stage == "NEEDS_INFO"
+    assert len(measured) == 3
+    assert "no more tests are judged" in results(client)
+    assert client.remaining == 0
+
+
+async def test_the_solver_gets_the_plugins_fixer_approaches_and_skills(tmp_path: Path) -> None:
+    fixer = PluginFixer(hint="db", approach="CHECK THE SCHEMA FIRST")
+    manifest = Manifest(name="p", version="1", description="d", fixers=(fixer,))
+    plugins = Plugins(loaded=(Plugin(path="p", manifest=manifest),))
+
+    _, client, _ = await run(tmp_path, [TRIAGE, GIVE_UP], plugins=plugins)
+
+    assert "CHECK THE SCHEMA FIRST" in (solver_requests(client)[0].messages[0].text or "")
+    skills = solver_spec("pytest", Caps(), feature=False, skills=("a", "b")).skills
+    assert {"a", "b"} <= set(skills)
+
+
+async def test_a_run_that_reproduces_nothing_is_remembered(tmp_path: Path) -> None:
+    memory = Memory(MemoryStore(tmp_path / "memory.db"), "me/calc")
+
+    await run(tmp_path, [TRIAGE, GIVE_UP], memory=memory)
+
+    [record] = memory.store.all("me/calc")
+    assert record.kind == "pitfall" and "not reproduced" in record.summary
 
 
 async def test_a_test_that_fails_ruff_is_refused_with_its_output(
@@ -363,7 +470,8 @@ async def test_a_test_that_fails_ruff_is_refused_with_its_output(
         return changes, tuple(changes)
 
     async def exec(self: HostSandbox, argv: list[str]) -> ExecResult:
-        return ExecResult(exit_code=1, stdout="E501 line too long", stderr="")
+        said = "E501 line too long" if argv[0] == "ruff" else "the test ran"
+        return ExecResult(exit_code=1, stdout=said, stderr="")
 
     monkeypatch.setattr(solo, "tidy", tidy)
     monkeypatch.setattr(HostSandbox, "exec", exec)
@@ -371,4 +479,5 @@ async def test_a_test_that_fails_ruff_is_refused_with_its_output(
     report, client, _ = await run(tmp_path, [TRIAGE, WRITE, SUBMIT_TEST, GIVE_UP])
 
     assert report.stage == "NEEDS_INFO"
-    assert "E501 line too long" in results(client)
+    said = results(client)
+    assert f"ruff check fails on {PATH}" in said and "E501 line too long" in said

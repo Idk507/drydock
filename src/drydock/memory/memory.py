@@ -90,7 +90,8 @@ class Memory:
                         paths,
                     )
                 )
-        if report.stage == "NEEDS_INFO" and report.localization is not None:
+        tried = report.localization is not None or report.solo
+        if report.stage == "NEEDS_INFO" and tried:
             records.append(
                 ("pitfall", f"{title}: not reproduced", self._redact(report.reason)[:600], paths)
             )

@@ -486,6 +486,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             runs_dir, provider = settings.runs_dir, settings.llm_provider
         how = "mode=solo" if args.mode == "solo" else f"fixers={args.fixers}"
+        if args.gold:  # neither mode ran
+            how = "gold patches"
         variant = f"SWE-bench-Lite subset of {len(chosen)}, {how}, {args.image}"
 
         def save(results: Sequence[CaseResult]) -> None:
