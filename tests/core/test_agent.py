@@ -335,6 +335,57 @@ async def test_a_refusal_naming_max_tokens_does_not_loop() -> None:
     assert [r.max_tokens for r in client.requests] == [32_000, 16_000, 8_000, 4096]
 
 
+@pytest.mark.parametrize("output_type", [Answer, Verdict])
+async def test_cut_off_replies_that_use_up_the_turns_end_as_output_limit(
+    output_type: type[FrozenModel],
+) -> None:
+    cut = FakeLLMClient.reply("thinking", stop_reason="max_tokens")
+    spec = SPEC.model_copy(update={"max_turns": 2})
+    agent, _ = make([cut] * 3, output_type, spec=spec)
+
+    result = await agent.run("go")
+
+    assert result.stop_reason == "output_limit"
+
+
+async def test_a_reply_is_given_no_more_room_than_the_token_budget_has() -> None:
+    used = Usage(input_tokens=0, output_tokens=30_000)
+    cut = FakeLLMClient.reply("half", stop_reason="max_tokens", usage=used)
+    spec = BIG.model_copy(update={"max_total_tokens": 50_000})
+    agent, client = make([cut, FakeLLMClient.reply("done")], spec=spec)
+
+    await agent.run("go")
+
+    assert [r.max_tokens for r in client.requests] == [32_000, 20_000]
+
+
+async def test_a_reply_is_given_no_more_room_than_the_money_left_buys() -> None:
+    work = FakeLLMClient.tool_call(
+        "util.echo",
+        value="x",
+        model="claude-sonnet-5-5",  # $10 per million output tokens
+        usage=Usage(input_tokens=0, output_tokens=100_000),
+    )
+    spec = BIG.model_copy(update={"max_usd": 1.25})
+    agent, client = make([work, FakeLLMClient.reply("done")], spec=spec)
+
+    await agent.run("go")
+
+    assert [r.max_tokens for r in client.requests] == [32_000, 25_000]
+
+
+async def test_a_nearly_spent_budget_still_leaves_a_usable_reply() -> None:
+    work = FakeLLMClient.tool_call(
+        "util.echo", value="x", usage=Usage(input_tokens=0, output_tokens=49_000)
+    )
+    spec = BIG.model_copy(update={"max_total_tokens": 50_000})
+    agent, client = make([work, FakeLLMClient.reply("done")], spec=spec)
+
+    await agent.run("go")
+
+    assert client.requests[-1].max_tokens == 4096
+
+
 async def test_the_model_is_told_when_its_last_reply_has_come() -> None:
     spec = AgentSpec(name="t", system_prompt="s", max_turns=2)
     agent, client = make(

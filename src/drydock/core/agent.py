@@ -16,7 +16,9 @@ the model's context window the conversation is compacted (core/compact.py), and 
 said again after it. A request refused as too long is compacted and sent once more.
 
 A reply cut off by the output limit is asked again with double the room, up to the spec's ceiling,
-then asked to be shorter. A provider that refuses a large limit is given a smaller one.
+then asked to be shorter. A provider that refuses a large limit is given a smaller one. No request
+is given more output than the token and dollar budgets have left, down to a floor. A reply cut off
+by the context window instead compacts the conversation and is asked again.
 
 Every way out is a result, not an exception: `final`, `max_turns`, `budget`, `output_limit` or
 `error`.
@@ -69,7 +71,8 @@ from drydock.llm.pricing import CostLedger
 SUBMIT_TOOL = "submit_result"
 MIN_EXTRA_TOKENS = 1000  # below this, a second try isn't worth a request
 RETRY_OUTPUT_TOKENS = 16_000  # the least a cut-off reply is asked again with
-FALLBACK_OUTPUT_TOKENS = 4096  # a refused limit is not halved below this
+# Neither a refused limit nor a nearly spent budget takes a request's limit below this.
+FALLBACK_OUTPUT_TOKENS = 4096
 MAX_CUT_OFFS = 3  # requests in a row to be shorter, once there is no more room to give
 MAX_LLM_RETRIES = 2
 MAX_SUMMARY_FAILURES = 2  # then old results are only cleared
@@ -160,7 +163,11 @@ class _Run[T: FrozenModel]:
         self.turns = 0
         self.output_limit = agent.spec.max_output_tokens
         self.ceiling = max(self.output_limit, agent.spec.max_output_ceiling)
+        self.requested = self.output_limit  # what was last asked for, within the budget
         self.accepted = self.output_limit  # the last limit the provider answered
+        self.model: str | None = None  # the last to answer: its price bounds the next request
+        # Why the run ends if the turns run out before a cut-off reply is replaced.
+        self.cut_off: StopReason | None = None
         self.cut_offs = 0  # replies in a row cut off with no more room to give
         self.warned = False  # told once that the token budget is nearly used
         self.lost_call = False  # a call failed: it may be billed, with no usage to show
@@ -206,6 +213,8 @@ class _Run[T: FrozenModel]:
             if over:
                 return self._stop("budget", over)
             if self.turns >= limit:
+                if self.cut_off:
+                    return self._stop(self.cut_off, f"still cut off after {self.turns} model calls")
                 return self._stop("max_turns", f"no answer after {self.turns} model calls")
             offered = definitions
             self._warn_of_budget()
@@ -227,14 +236,15 @@ class _Run[T: FrozenModel]:
                 if over := self._over_budget():  # a summary is a model call too
                     return self._stop("budget", over)
             sent = len(self.messages)
+            self.requested = self._allowance(self.output_limit)
             try:
                 response = await self._ask(offered)
             except LLMError as error:
                 # Some servers refuse a reply limit that doesn't fit the model's context next to
                 # the prompt. Meet halfway until it fits, or is no longer worth it.
-                room = self.output_limit - self.accepted
+                room = self.requested - self.accepted
                 if error.status_code == 400 and room >= MIN_EXTRA_TOKENS:
-                    self.output_limit -= room // 2
+                    self.output_limit = self.requested - room // 2
                     self.ceiling = self.output_limit
                     continue
                 if is_overflow(error) and not self.overflowed:
@@ -249,8 +259,11 @@ class _Run[T: FrozenModel]:
                 self.lost_call = True
                 return self._stop("error", f"model call failed: {type(error).__name__}: {error}")
             self.turns += 1
-            self.overflowed = False
-            self.accepted = self.output_limit
+            if response.stop_reason != "context_window":  # compacting once must be enough
+                self.overflowed = False
+            self.accepted = self.requested
+            self.model = response.model
+            self.cut_off = None
             usage = response.usage
             prompt = usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens
             self.measured = (prompt, sent) if prompt else None
@@ -269,13 +282,22 @@ class _Run[T: FrozenModel]:
 
             if response.stop_reason == "refusal":
                 return self._stop("error", f"the model refused: {response.message.text or ''}")
+            if response.stop_reason == "context_window":
+                # More room for the reply would not help: the conversation has to shrink.
+                self.cut_off = "error"
+                self.messages.pop()
+                if not self.overflowed and await self._compact(offered, force=True):
+                    self.overflowed = True
+                    continue
+                return self._stop("error", "the context window is full, even after compacting")
             if response.stop_reason == "max_tokens":
+                self.cut_off = "output_limit"
                 # A cut-off reply can't be trusted, and its tool calls may be incomplete. A model
                 # that thinks before it answers can need far more room, so drop it and ask again
                 # with a larger limit.
-                if self.output_limit < self.ceiling:
-                    larger = max(RETRY_OUTPUT_TOKENS, self.output_limit * 2)
-                    self.output_limit = min(self.ceiling, larger)
+                larger = min(self.ceiling, max(RETRY_OUTPUT_TOKENS, self.output_limit * 2))
+                if self.output_limit < self.ceiling and self._allowance(larger) > self.requested:
+                    self.output_limit = larger
                     self.messages.pop()
                     continue
                 # A model that reasons can use up any limit. Asking for less thought helps
@@ -287,7 +309,7 @@ class _Run[T: FrozenModel]:
                         self.messages.append(Message(role="user", text=CUT_OFF))
                     continue
                 return self._stop(
-                    "output_limit", f"the reply hit the {self.output_limit}-token output limit"
+                    "output_limit", f"the reply hit the {self.requested}-token output limit"
                 )
             self.cut_offs = 0
             if response.message.tool_calls:
@@ -311,12 +333,21 @@ class _Run[T: FrozenModel]:
         if (
             error.status_code not in (400, 422)
             or not _LIMIT_NAMED.search(str(error))
-            or self.output_limit <= FALLBACK_OUTPUT_TOKENS
+            or self.requested <= FALLBACK_OUTPUT_TOKENS
         ):
             return False
-        self.output_limit = max(FALLBACK_OUTPUT_TOKENS, self.output_limit // 2)
+        self.output_limit = max(FALLBACK_OUTPUT_TOKENS, self.requested // 2)
         self.ceiling = self.accepted = self.output_limit
         return True
+
+    def _allowance(self, limit: int) -> int:
+        """`limit`, within what the budgets have left: a reply is billed before it is checked."""
+        left = self.spec.max_total_tokens - self.ledger.usage.budget_tokens()
+        if self.model is not None:
+            usd = self.spec.max_usd - self.ledger.total_usd
+            if (bought := self.ledger.output_tokens_for(self.model, usd)) is not None:
+                left = min(left, bought)
+        return min(limit, max(FALLBACK_OUTPUT_TOKENS, left))
 
     def _warn_of_budget(self) -> None:
         """Said in time, a model submits what it has instead of being cut off with nothing."""
@@ -412,7 +443,7 @@ class _Run[T: FrozenModel]:
         # Passed only when wanted, so a client need not know the argument otherwise.
         force = {"require_tool": SUBMIT_TOOL} if self.wrapping_up else {}
         return await self._complete(
-            self.messages, max_tokens=self.output_limit, tools=definitions, **force
+            self.messages, max_tokens=self.requested, tools=definitions, **force
         )
 
     async def _complete(
