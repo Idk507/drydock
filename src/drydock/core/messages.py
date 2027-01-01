@@ -211,7 +211,7 @@ class Usage(FrozenModel):
 
 
 # Matches the agent loop's stop conditions (Session 1.4).
-StopReason = Literal["final", "max_turns", "budget", "error"]
+StopReason = Literal["final", "max_turns", "budget", "output_limit", "error"]
 
 
 # Leaf values that can't be changed in place. Anything not listed here (or a container handled

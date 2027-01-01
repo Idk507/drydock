@@ -5,7 +5,15 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from drydock.agents.explorer import explorer_spec
+from drydock.agents.fixer import fixer_spec, resolver_spec
+from drydock.agents.localizer import LOCALIZER
+from drydock.agents.repro_judge import REPRO_JUDGE
 from drydock.agents.reproducer import REPRODUCER
+from drydock.agents.review_checker import REVIEW_CHECKER
+from drydock.agents.reviewer import reviewer_spec
+from drydock.agents.solver import solver_spec
+from drydock.agents.triage import TRIAGE
 from drydock.config import CONFIG_FILE_VARIABLE, Settings
 from drydock.core.agent import SUBMIT_TOOL, AgentSpec
 from drydock.core.caps import AgentCaps, Caps
@@ -106,3 +114,25 @@ async def test_a_spawner_applies_agent_caps(metered: bool) -> None:
 
     assert result.stop_reason == "max_turns" and result.turns == 2  # one extra to submit
     assert SUBMIT_TOOL
+
+
+def test_agents_have_room_to_finish() -> None:
+    """The dollar and token budgets bound a run; a low turn limit only loses its work."""
+    assert LOCALIZER.max_turns == 40
+    for spec in (explorer_spec("symbols"), reviewer_spec("security"), REVIEW_CHECKER):
+        assert spec.max_turns >= 40
+    assert TRIAGE.max_turns >= 20 and REPRO_JUDGE.max_turns >= 10
+    big = (
+        fixer_spec("minimal"),
+        solver_spec("pytest", Caps(), feature=False),
+        REPRODUCER,
+        resolver_spec("a"),
+    )
+    for spec in big:
+        assert (spec.max_output_tokens, spec.max_output_ceiling) == (32_000, 64_000)
+
+
+def test_the_output_ceiling_is_a_cap() -> None:
+    caps = Caps(agents={"fixer": AgentCaps(max_output_ceiling=128_000)})
+
+    assert caps.apply(fixer_spec("minimal")).max_output_ceiling == 128_000

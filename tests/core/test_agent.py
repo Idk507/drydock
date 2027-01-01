@@ -141,10 +141,8 @@ async def test_dollar_budget() -> None:
     assert result.cost_usd > 0.001
 
 
-@pytest.mark.parametrize("stop_reason", ["refusal", "max_tokens"])
-async def test_refusal_and_truncation_are_errors(stop_reason: str) -> None:
-    cut = FakeLLMClient.reply("partial", stop_reason=stop_reason)  # type: ignore[arg-type]
-    agent, _ = make([cut, cut, cut])
+async def test_a_refusal_is_an_error() -> None:
+    agent, _ = make([FakeLLMClient.reply("partial", stop_reason="refusal")])
 
     result = await agent.run("go")
 
@@ -287,9 +285,105 @@ async def test_lowering_the_limit_gives_up_and_never_loops() -> None:
     assert result.stop_reason == "error" and "context too long" in result.summary
     assert len(client.requests) < 8
 
-    agent, client = make([cut, full, cut, cut])
+    agent, client = make([cut, full, *[cut] * 5])
+    assert (await agent.run("go")).stop_reason == "output_limit"
+    assert len(client.requests) == 6
+
+
+BIG = AgentSpec(name="t", system_prompt="s", max_output_tokens=32_000, max_output_ceiling=64_000)
+
+
+async def test_the_limit_doubles_up_to_the_ceiling_then_the_model_is_asked_to_be_brief() -> None:
+    cut = FakeLLMClient.reply("thinking", stop_reason="max_tokens")
+    agent, client = make([cut] * 5, spec=BIG)
+
+    result = await agent.run("go")
+
+    assert result.stop_reason == "output_limit" and "64000-token" in result.summary
+    assert [r.max_tokens for r in client.requests] == [32_000, *[64_000] * 4]
+    last = client.requests[-1].messages
+    assert [m.role for m in last] == ["system", "user", "user"]  # one nudge, not a pile
+    assert "shorter" in (last[-1].text or "") and "tool" in (last[-1].text or "")
+
+
+async def test_a_good_reply_gives_the_cut_off_retries_back() -> None:
+    cut = FakeLLMClient.reply("thinking", stop_reason="max_tokens")
+    work = FakeLLMClient.tool_call("util.echo", value="x")
+    agent, _ = make([cut, cut, cut, work, cut, cut, FakeLLMClient.reply("done")], spec=BIG)
+
+    assert (await agent.run("go")).stop_reason == "final"
+
+
+@pytest.mark.parametrize("status", [400, 422])
+async def test_a_provider_that_refuses_a_large_limit_gets_a_smaller_one(status: int) -> None:
+    no = LLMError("max_tokens must be at most 8192", provider="fake", status_code=status)
+    cut = FakeLLMClient.reply("half", stop_reason="max_tokens")
+    agent, client = make([no, no, cut, cut, FakeLLMClient.reply("done")], spec=BIG)
+
+    result = await agent.run("go")
+
+    assert result.stop_reason == "final"
+    # Having been refused, it does not grow back.
+    assert [r.max_tokens for r in client.requests] == [32_000, 16_000, *[8_000] * 3]
+
+
+async def test_a_refusal_naming_max_tokens_does_not_loop() -> None:
+    no = LLMError("bad max_tokens", provider="fake", status_code=400)
+    agent, client = make([no] * 10, spec=BIG)
+
     assert (await agent.run("go")).stop_reason == "error"
-    assert len(client.requests) == 4
+    assert [r.max_tokens for r in client.requests] == [32_000, 16_000, 8_000, 4096]
+
+
+@pytest.mark.parametrize("output_type", [Answer, Verdict])
+async def test_cut_off_replies_that_use_up_the_turns_end_as_output_limit(
+    output_type: type[FrozenModel],
+) -> None:
+    cut = FakeLLMClient.reply("thinking", stop_reason="max_tokens")
+    spec = SPEC.model_copy(update={"max_turns": 2})
+    agent, _ = make([cut] * 3, output_type, spec=spec)
+
+    result = await agent.run("go")
+
+    assert result.stop_reason == "output_limit"
+
+
+async def test_a_reply_is_given_no_more_room_than_the_token_budget_has() -> None:
+    used = Usage(input_tokens=0, output_tokens=30_000)
+    cut = FakeLLMClient.reply("half", stop_reason="max_tokens", usage=used)
+    spec = BIG.model_copy(update={"max_total_tokens": 50_000})
+    agent, client = make([cut, FakeLLMClient.reply("done")], spec=spec)
+
+    await agent.run("go")
+
+    assert [r.max_tokens for r in client.requests] == [32_000, 20_000]
+
+
+async def test_a_reply_is_given_no_more_room_than_the_money_left_buys() -> None:
+    work = FakeLLMClient.tool_call(
+        "util.echo",
+        value="x",
+        model="claude-sonnet-5-5",  # $10 per million output tokens
+        usage=Usage(input_tokens=0, output_tokens=100_000),
+    )
+    spec = BIG.model_copy(update={"max_usd": 1.25})
+    agent, client = make([work, FakeLLMClient.reply("done")], spec=spec)
+
+    await agent.run("go")
+
+    assert [r.max_tokens for r in client.requests] == [32_000, 25_000]
+
+
+async def test_a_nearly_spent_budget_still_leaves_a_usable_reply() -> None:
+    work = FakeLLMClient.tool_call(
+        "util.echo", value="x", usage=Usage(input_tokens=0, output_tokens=49_000)
+    )
+    spec = BIG.model_copy(update={"max_total_tokens": 50_000})
+    agent, client = make([work, FakeLLMClient.reply("done")], spec=spec)
+
+    await agent.run("go")
+
+    assert client.requests[-1].max_tokens == 4096
 
 
 async def test_the_model_is_told_when_its_last_reply_has_come() -> None:

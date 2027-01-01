@@ -189,6 +189,33 @@ async def test_a_second_overflow_in_a_row_ends_the_run() -> None:
     assert client.remaining == 0
 
 
+def full(text: str = "half") -> LLMResponse:
+    return FakeLLMClient.reply(text, stop_reason="context_window", usage=UNCOUNTED)
+
+
+async def test_a_reply_cut_off_by_the_context_window_compacts_and_retries() -> None:
+    script: list[Any] = [call(t, text=t * 2_000) for t in "abcd"]
+    script += [full(), FakeLLMClient.reply("HANDOFF"), FakeLLMClient.reply("done")]
+    agent, client = make(script)
+
+    result = await agent.run("go")
+
+    assert result.stop_reason == "final"
+    assert "HANDOFF" in all_text(client.requests[-1].messages)
+    assert client.requests[-1].max_tokens == client.requests[0].max_tokens  # not enlarged
+
+
+async def test_a_context_window_still_full_after_compacting_ends_the_run() -> None:
+    script: list[Any] = [call(t, text=t * 2_000) for t in "abcd"]
+    script += [full(), FakeLLMClient.reply("HANDOFF"), full()]
+    agent, client = make(script)
+
+    result = await agent.run("go")
+
+    assert result.stop_reason == "error" and "context window" in result.summary
+    assert client.remaining == 0
+
+
 async def test_long_output_can_be_read_back_in_pages() -> None:
     first = FakeLLMClient.tool_call("util.huge", call_id="h", tag="x")
     seen: list[str] = []

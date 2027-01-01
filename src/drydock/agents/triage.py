@@ -21,7 +21,7 @@ class TriageReport(FrozenModel):
 TRIAGE = AgentSpec(
     name="triage",
     model_tier="fast",
-    max_turns=6,
+    max_turns=20,
     max_usd=0.05,
     system_prompt=f"""You triage one bug report against a repository you can only read.
 

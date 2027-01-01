@@ -719,6 +719,29 @@ async def test_a_fixer_that_failed_with_a_model_error_is_not_asked_again(tmp_pat
     assert report.fix is None and client.remaining == 2
 
 
+def cut_off(replies: int) -> list[LLMResponse]:
+    return [FakeLLMClient.reply("thinking", stop_reason="max_tokens")] * replies
+
+
+async def test_a_fixer_cut_off_by_the_output_limit_is_asked_again(tmp_path: Path) -> None:
+    # One whole run: 32k, then 64k, then three requests to be shorter.
+    client = FakeLLMClient([*script(), *cut_off(5), *patched(GOOD)])
+
+    report = await fix_with_model(tmp_path, client)
+
+    assert report.stage == "VERIFIED" and client.remaining == 0
+
+
+async def test_fixers_that_only_hit_the_output_limit_are_not_a_verdict(tmp_path: Path) -> None:
+    # Two corrections and a fresh start, each cut off.
+    client = FakeLLMClient([*script(), *cut_off(20)])
+
+    report = await fix_with_model(tmp_path, client)
+
+    assert client.remaining == 0
+    assert report.stage == "FIXING" and "--resume" in report.reason
+
+
 @pytest.mark.parametrize(
     "path",
     [

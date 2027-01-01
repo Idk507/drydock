@@ -217,7 +217,7 @@ run_max_usd = 20            # 10; also run_max_minutes (90), run_max_tokens (500
 
 [agents.fixer]              # also triage, explorer, localizer, reproducer, reviewer, ...
 max_turns = 120
-max_usd = 5.0               # also max_total_tokens, max_output_tokens, max_context_tokens
+max_usd = 5.0               # also max_total_tokens, max_output_tokens, max_output_ceiling, max_context_tokens
 ```
 
 Sandbox isolation (network, memory, processes, disk) cannot be changed here.

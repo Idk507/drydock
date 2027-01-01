@@ -30,7 +30,8 @@ __all__ = [
 
 # Vendors' stop reasons, normalised. A refusal is a normal result: the agent loop decides
 # what to do with it.
-LLMStopReason = Literal["end_turn", "tool_use", "max_tokens", "refusal", "other"]
+# "max_tokens" is the reply's own limit; "context_window" means the conversation left it no room.
+LLMStopReason = Literal["end_turn", "tool_use", "max_tokens", "context_window", "refusal", "other"]
 
 
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]+")

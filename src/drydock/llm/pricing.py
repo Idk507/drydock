@@ -115,6 +115,14 @@ class CostLedger:
             cost += self.record(attempt.model, attempt.usage)
         return cost
 
+    def output_tokens_for(self, model: str, usd: float) -> int | None:
+        """How much output `usd` buys, at the dearest rate. None if that isn't limited."""
+        price = find_price(model, self._prices)
+        if price is None:
+            return None
+        rate = max(price.output, price.long_prompt.output if price.long_prompt else 0.0)
+        return int(max(usd, 0.0) * 1_000_000 / rate) if rate else None
+
     @property
     def total_usd(self) -> float:
         return self._total_usd

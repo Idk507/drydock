@@ -18,7 +18,7 @@ class Judgement(FrozenModel):
 REPRO_JUDGE = AgentSpec(
     name="repro-judge",
     model_tier="fast",
-    max_turns=3,
+    max_turns=10,
     max_usd=0.05,
     system_prompt=f"""You check a test that was written to reproduce a bug report. It has been
 run on the unfixed code and it failed.

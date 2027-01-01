@@ -45,15 +45,21 @@ The defaults are set in code, on each `AgentSpec`:
 
 | Agent | max_turns | max_usd |
 |---|---|---|
-| triage | 6 | 0.05 |
-| explorer (4 in parallel) | 24 | 0.20 |
-| localizer | 16 | 0.30 |
+| triage | 20 | 0.05 |
+| explorer (4 in parallel) | 40 | 0.20 |
+| localizer | 40 | 0.30 |
 | reproducer | 50 | 1.50 |
 | fixer (3 in parallel) | 80 | 3.00 |
-| reviewer (4 in parallel) | 20 | 0.30 |
-| review checker | 20 | 0.50 |
+| reviewer (4 in parallel) | 40 | 0.30 |
+| review checker | 40 | 0.50 |
 | pr-author | 3 | 0.05 |
 | docs_researcher | 6 | 0.05 |
+
+A model call returns at most 4,096 tokens (fixer, reproducer and solver: 32,000). A reply cut off
+by that limit is asked again with double the room, up to `max_output_ceiling` (16,000; 64,000
+for those three), then asked to be shorter. A provider that refuses a large limit gets a
+smaller one. No call is given more output than the agent's token and dollar budgets have left
+(never below 4,096).
 
 A run makes at most 8 web searches. The whole run is capped by `DRYDOCK_RUN_MAX_USD` (10.00),
 `DRYDOCK_RUN_MAX_MINUTES` (90) and `DRYDOCK_RUN_MAX_TOKENS` (5,000,000). The fixer's token
