@@ -163,6 +163,8 @@ async def run_fixers(
                     note = f"- {reason}"
                     if note not in notes:
                         notes.append(note)
+                    if tried.private:  # it gamed the check: none of that workspace is kept
+                        break
                     prompt = f"{task}\n\n{await _feedback(tried, reason)}"
             finally:
                 await workspace.close()

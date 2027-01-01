@@ -29,7 +29,7 @@ from drydock.core.untrusted import fenced, without_hidden_comments
 from drydock.integrations.tavily_client import TavilyClient
 from drydock.memory.memory import Memory
 from drydock.pipelines.fixers import run_fixers
-from drydock.pipelines.proof import is_proven, new_tag_file
+from drydock.pipelines.proof import is_proven, new_tag_file, without_marks
 from drydock.pipelines.runners import PYTEST, TestRunner, detect_runner
 from drydock.pipelines.tidy import lint_output, tidy
 from drydock.pipelines.verify import Attempt, best, measure_baseline
@@ -261,6 +261,7 @@ async def fix_issue(
                         "that part. Check each expected value by hand against what the report "
                         "says, and test only that."
                     )
+            why = spawner.tracer.redact(why)  # it holds test output
             if number == REPRO_ATTEMPTS:
                 raise _Stop(why)
             feedback = (
@@ -396,7 +397,7 @@ async def _fix_stage(
         "Why its author says it fails:\n"
         f"{fenced('explanation', spawner.tracer.redact(repro.explanation))}\n"
         "Its output on the unfixed code:\n"
-        f"{fenced('output', spawner.tracer.redact(format_result(proof))[-4000:])}"
+        f"{fenced('output', without_marks(spawner.tracer.redact(format_result(proof)))[-4000:])}"
     )
     stopped: list[str] = []
     cut_before = len(spawner.cut_short) if isinstance(spawner, MeteredSpawner) else 0

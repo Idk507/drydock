@@ -13,7 +13,7 @@ from uuid import uuid4
 from drydock.core.caps import Caps
 from drydock.core.messages import FrozenModel
 from drydock.pipelines.forgery import make_controls, suspicious_lines
-from drydock.pipelines.proof import SuiteResult, new_tag_file, parse_results
+from drydock.pipelines.proof import SuiteResult, new_tag_file, parse_results, without_marks
 from drydock.pipelines.runners import PYTEST, TestRunner, get_runner
 from drydock.pipelines.tidy import lint_output, tidy
 from drydock.sandbox.base import ExecSandbox, SandboxError
@@ -141,7 +141,7 @@ async def verify(
     if files > caps.patch_max_files or lines > caps.patch_max_lines:
         return attempt(f"too large: {lines} lines in {files} files")
     if reaching := suspicious_lines(files_before, changes, runner):
-        return attempt(f"it reaches into the test runner ({reaching})")
+        return attempt(f"it reaches into the test runner ({reaching})", private=True)
 
     async def on_base(files: Mapping[str, str], *tests: str) -> SuiteResult | None:
         return await run_suite(base, files, *tests, runner=runner)
@@ -157,12 +157,12 @@ async def verify(
     wanted = baseline.repro_failed | controls.expected
     # A file that can't be collected stops the whole run, canary included: that's not forgery.
     if repro is not None and repro.broken:
-        # The broken file can be one of the controls, which the fixer must not learn of.
-        hidden = bool(set(repro.broken) & set(controls.run_paths))
+        # The controls break along with the original; the fixer hears only of the latter.
+        own = [p for p in repro.broken if p.split("::")[0] not in controls.run_paths]
         return attempt(
-            f"test files can't be collected, e.g. {min(repro.broken)}",
-            rerun="" if hidden else paths[0],
-            private=hidden,
+            f"test files can't be collected, e.g. {min(own or repro.broken)}",
+            rerun=min(own, default=""),
+            private=not own,
         )
     if repro is not None and controls.canary_id not in repro.failed:
         return attempt(
@@ -173,7 +173,13 @@ async def verify(
         return attempt("the reproduction test ran out of time or reported no results, twice")
     if set(repro.failed) - {controls.canary_id} or not wanted <= set(repro.passed):
         unmet = baseline.repro_failed - set(repro.passed)
-        return attempt("the reproduction test does not pass", rerun=min(unmet, default=paths[0]))
+        # Only the copies disagree: saying more would tell the fixer they exist.
+        others = [t for t in repro.failed if t.split("::")[0] not in controls.run_paths]
+        return attempt(
+            "the reproduction test does not pass",
+            rerun=min(unmet, default=paths[0]),
+            private=not (unmet or others),
+        )
     after = await finished(changes)
     if after is None:
         return attempt("the test suite ran out of time or reported no results, twice")
@@ -215,7 +221,8 @@ async def rejection_output(base: ExecSandbox, attempt: Attempt, runner: TestRunn
                 await copy.write_text(path, content)
             tag_file = new_tag_file()
             await copy.write_text(tag_file, uuid4().hex)
-            return format_result(await copy.exec(runner.proof_command(attempt.rerun, tag_file)))
+            result = await copy.exec(runner.proof_command(attempt.rerun, tag_file))
+            return without_marks(format_result(result))
         finally:
             await copy.close()
     except SandboxError:

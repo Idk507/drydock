@@ -333,6 +333,9 @@ class Suite(MemorySandbox):
             passed.append(f"{PATH}::test_x")
         if paths:
             passed = [name for name in passed if name.startswith(PATH)]
+        # The verifier's copies of the reproduction do as the original does.
+        copies = [f"{p}::test_x" for p in paths if "drydock_copy" in p]
+        (passed if "a + b" in source else failed).extend(copies)
         # The verifier's control test, which a real pytest reports failing.
         failed += [f"{p}::test_canary_{p[:-3].rsplit('_', 1)[1]}" for p in paths if "canary" in p]
         found = {"code": int(bool(failed)), "passed": passed, "failed": failed}
@@ -558,7 +561,96 @@ async def test_how_a_forgery_was_caught_is_not_told_to_the_fixer(tmp_path: Path)
 
     assert report.stage == "VERIFIED"
     again = task_of(client, 8)
-    assert "was rejected" in again and "forged" not in again and "canary" not in again
+    assert "not accepted" in again and "forged" not in again and "canary" not in again
+
+
+class NameChecked(Suite):
+    """A patch with "cheat" in it passes the test under its own name only, not under a copy's."""
+
+    async def exec(self, argv: Sequence[str]) -> ExecResult:
+        if "DRYDOCK-RESULTS" in argv[3] and "cheat" in self.files["app.py"]:
+            paths = argv[5:]
+            failed = [f"{p}::test_x" for p in paths if "copy" in p]
+            failed += [
+                f"{p}::test_canary_{p[:-3].rsplit('_', 1)[1]}" for p in paths if "canary" in p
+            ]
+            return results(self, ["tests/test_app.py::test_zero", f"{PATH}::test_x"], failed)
+        return await super().exec(argv)
+
+    async def snapshot(self) -> "NameChecked":
+        copy = NameChecked()
+        copy.files = dict(self.files)
+        return copy
+
+
+class Unimportable(Suite):
+    """A patch with "oops" in it stops the test file, and so its copies, from being collected."""
+
+    async def exec(self, argv: Sequence[str]) -> ExecResult:
+        if "DRYDOCK-RESULTS" in argv[3] and "oops" in self.files["app.py"]:
+            paths = argv[5:] or [PATH]
+            found = {"code": 2, "broken": [p for p in paths if "canary" not in p]}
+            line = f"DRYDOCK-RESULTS {self.files[argv[4]]} {json.dumps(found)}\n"
+            return ExecResult(exit_code=0, stdout=line, stderr="")
+        return await super().exec(argv)
+
+    async def snapshot(self) -> "Unimportable":
+        copy = Unimportable()
+        copy.files = dict(self.files)
+        return copy
+
+
+async def fix_sandbox(tmp_path: Path, sandbox: Suite, client: FakeLLMClient) -> FixReport:
+    return await fix_issue(
+        "add(1, 1) returns 0",
+        sandbox,
+        Spawner(client),
+        Blackboard.open(tmp_path, "r"),
+        strategies=("symbols",),
+        hints=("minimal",),
+    )
+
+
+@pytest.mark.parametrize(
+    ("sandbox", "patch"),
+    [
+        (NameChecked, "# cheat\n" + GOOD),
+        (Suite, "import sys\nsys.settrace(None)\n" + GOOD),
+    ],
+    ids=["passes-only-by-name", "reaches-into-the-runner"],
+)
+async def test_a_patch_that_games_the_check_is_discarded_and_not_explained(
+    tmp_path: Path, sandbox: type[Suite], patch: str
+) -> None:
+    client = FakeLLMClient([*script(), *patched(patch), *patched(GOOD)])
+
+    report = await fix_sandbox(tmp_path, sandbox(), client)
+
+    assert report.stage == "VERIFIED"
+    again = task_of(client, 8)
+    assert "start over" in again and "not accepted" in again
+    assert "still in the files" not in again and "settrace" not in again
+    assert "does not pass" not in again
+
+
+async def test_a_patch_that_breaks_an_import_is_explained(tmp_path: Path) -> None:
+    client = FakeLLMClient([*script(), *patched("# oops\n" + GOOD), *patched(GOOD)])
+
+    report = await fix_sandbox(tmp_path, Unimportable(), client)
+
+    assert report.stage == "VERIFIED"
+    again = task_of(client, 8)
+    assert f"collected, e.g. {PATH}" in again and "still in the files" in again
+    assert "What running it shows" in again
+    assert "drydock_copy" not in again and "canary" not in again
+
+
+async def test_the_proof_marker_is_not_shown_to_fixers(tmp_path: Path) -> None:
+    client = FakeLLMClient([*script(), *patched(WRONG), *patched(GOOD)])
+
+    await fix_with_model(tmp_path, client)
+
+    assert "DRYDOCK" not in task_of(client, 6) and "DRYDOCK" not in task_of(client, 8)
 
 
 async def test_the_reproducer_gets_three_tries_and_keeps_what_it_learned(tmp_path: Path) -> None:
