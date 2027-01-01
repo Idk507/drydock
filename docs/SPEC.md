@@ -20,7 +20,7 @@ The idea behind it: **do not trust what a model says, run the code.**
 | It claims a fix works | Code runs the tests on a clean copy |
 | It passes by weakening tests | Tests and test config are off limits to fixers |
 | It fakes test output | Canary test, copied tests and a scan of added lines |
-| It runs commands on your machine | Repo code runs only inside a sandbox |
+| It runs commands on your machine | Agents run repo code only inside a sandbox ([one host exception](#72-known-limits): git hooks on `ship --push`) |
 | Issue or web text steers it | Untrusted text is fenced. Web pages reach one agent only |
 
 ## 2. Spec
@@ -46,23 +46,23 @@ All run as `uv run drydock <command>`.
 
 | Command | Input | Output |
 |---|---|---|
-| `ask` | A question and `--repo` | Answer with file and line citations |
-| `fix` | `--repo` and `--issue-file`, or `--github` with `--issue` | Failing test, `fix.patch`, optional draft PR |
-| `fix-ci` | A checkout with red tests, optional `--log-file` | `fix.patch` |
-| `review` | `--diff-file`, a PR URL, or `--github` with `--pr` | `review.md`, `review.json`, optional PR comments |
-| `ship` | The current branch | Dry run. With `--push`, a draft PR and a review |
-| `steward` | One PR number | Dry run. With `--push`, a commit on the PR branch |
-| `steward-serve` | Signed GitHub webhooks | The same, as a server. `--fix-issues` adds issue fixes |
-| `issue-event` | One GitHub event file | Fix from an issue, for GitHub Actions |
-| `triage` | An issue number | Type, priority, labels, duplicates. `--apply` adds labels |
-| `approvals` | A PR number | "Needs human" or not. `--post` adds a check run |
-| `sandbox-image` | A trusted checkout | A Docker image with the project's dependencies |
-| `memory` | `--repo` | List, show, add, forget, export, import, sync |
-| `graph` | `--repo` | `build` and `query` a code graph |
+| `ask` | A question; `--repo` (default: current folder) | Answer with file and line citations |
+| `fix` | `--repo` (required), plus `--issue-file`, or `--github` and `--issue` | Failing test, `fix.patch`, optional draft PR |
+| `fix-ci` | `--repo` (required) with red tests, optional `--log-file` | `fix.patch` |
+| `review` | `--diff-file` with `--repo`, a PR URL, or `--github` and `--pr` | `review.md`, `review.json`, optional PR comments |
+| `ship` | The current branch of `--repo` (default: current folder) | Dry run. With `--push`, a draft PR and a review |
+| `steward` | `--github` and `--pr` | Dry run. With `--push`, a commit on the PR branch |
+| `steward-serve` | `--github`, then signed webhooks (needs a webhook secret) | The same, as a server. `--fix-issues` adds issue fixes |
+| `issue-event` | `--github` and one GitHub event file | Fix from an issue, for GitHub Actions |
+| `triage` | `--github` and `--issue` | Type, priority, labels, duplicates. `--apply` adds labels |
+| `approvals` | `--github` and `--pr` | "Needs human" or not. `--post` adds a check run |
+| `sandbox-image` | A trusted `--repo` (default: current folder) | A Docker image with the project's dependencies |
+| `memory` | `--repo` (default: current folder) | List, show, add, forget, export, import, sync |
+| `graph` | `--repo` (default: current folder) | `build` and `query` a code graph |
 | `eval`, `eval-review` | Built-in cases | Pass rates, optional HTML report |
 | `mcp-serve` | MCP calls over stdio | One tool, `fix_issue` |
 
-Useful `fix` flags: `--open-pr`, `--mode solo`, `--resume <run id>`, `--web`, `--plugin <folder>`,
+Useful `fix` flags: `--open-pr` (needs `--github` and `--issue`), `--mode solo`, `--resume <run id>`, `--web`, `--plugin <folder>`,
 `--mcp-config <file>`, `--no-memory`, `--max-usd`, `--max-minutes`, `--max-patch-files`, `--max-patch-lines`.
 
 ### 2.4 Inputs and outputs of `fix`
@@ -97,7 +97,7 @@ The reproducer gets 3 tries. After that the run ends at `NEEDS_INFO`.
 
 **Gate 2: the fix** ([verify.py](../src/drydock/pipelines/verify.py))
 
-1. At least one source file changed.
+1. The diff is not empty. It is not checked that a source file is among the changed files.
 2. `ruff check` is clean on files that were clean before.
 3. The reproduction test itself is unchanged.
 4. Size is within budget: 5 files and 200 lines by default.
@@ -116,10 +116,10 @@ The review must be complete and have no important finding. The PR is always a dr
 
 | Invariant | Where enforced |
 |---|---|
-| Repo code runs only in a sandbox. `LocalUnsafe` only lists files to copy | [sandbox/](../src/drydock/sandbox/) |
+| Agents run repo code only in a sandbox. Exception: `ship --push` runs your git hooks on the host. `LocalUnsafe` is not isolation: no command gives it to an agent, and it only picks the files to copy | [sandbox/](../src/drydock/sandbox/), [local_git.py](../src/drydock/integrations/local_git.py) |
 | Sandbox has no network. A policy that cannot be enforced refuses to start | [policy.py](../src/drydock/sandbox/policy.py) |
-| Secret files are never copied, read or listed. `.git` is not copied | [base.py](../src/drydock/sandbox/base.py) |
-| Keys are removed from tool results and traces | [trace.py](../src/drydock/core/trace.py), [hooks.py](../src/drydock/core/hooks.py) |
+| Files with known credential names are never copied, read or listed. Other names are not detected. `.git` is not copied | [base.py](../src/drydock/sandbox/base.py) |
+| Drydock's own keys and common key shapes are removed from tool results and traces. Other secrets are not detected | [trace.py](../src/drydock/core/trace.py), [hooks.py](../src/drydock/core/hooks.py) |
 | Outside text is fenced with a random tag | [untrusted.py](../src/drydock/core/untrusted.py) |
 | Only the Docs Researcher sees web results | [research.py](../src/drydock/tools/research.py) |
 | No merge, approve or close. Pushes are fast-forward to non-default branches | [github_api.py](../src/drydock/integrations/github_api.py) |
@@ -186,7 +186,7 @@ Design choices:
 - **Pipelines are plain Python.** The order of stages is not a model's choice.
 - **Agents are data.** An `AgentSpec` is a prompt, budgets and a typed output.
 - **Every subagent starts fresh** and returns a typed `AgentResult`. The parent never sees its transcript.
-- **One seam per outside system.** Only `llm/` imports vendor SDKs. Only `github_api.py` talks to GitHub.
+- **One seam per outside system.** Only `llm/` imports vendor SDKs. `github_api.py` is the only GitHub REST client. [local_git.py](../src/drydock/integrations/local_git.py) also reaches GitHub through git itself: the push in `ship` and the PR-head fetch in `review`.
 
 ## 4. End-to-end flows
 
@@ -276,7 +276,7 @@ stateDiagram-v2
     PR_OPENED --> [*]
 ```
 
-- `--resume` works from `REPRODUCED` or `FIXING`. It proves and judges the test again first.
+- `--resume` works from `REPRODUCED` or `FIXING`. It proves and judges the test again first. Run only one resume of a run at a time.
 - A run cut off by run limits or model errors while fixing stays at `FIXING`, so it can resume.
 - An incomplete review with nothing important leaves the run at `VERIFIED` and opens no PR.
 
@@ -348,7 +348,7 @@ flowchart TB
     SIG -->|"no"| R401["401"]
     SIG -->|"yes"| ACT["Code reads the event"]
     ACT -->|"stop comment from a writer"| STOP["Save stop at once"]
-    ACT -->|"failed check"| Q["Job queue<br/>one at a time, max 20"]
+    ACT -->|"failed check"| Q["Job queue in memory<br/>one at a time, max 20"]
     ACT -->|"review or review comment"| Q
     ACT -->|"PR opened or updated"| Q
     ACT -->|"label, assign or fix comment<br/>with --fix-issues"| Q
@@ -368,7 +368,8 @@ Steward rules ([steward_pr.py](../src/drydock/pipelines/steward_pr.py)):
 
 - No model decides what an event means. [steward.py](../src/drydock/agents/steward.py) is code only.
 - It refuses closed PRs, fork PRs, and any push to a default or base branch.
-- 3 attempts per PR and one per thing to do. Counted before work starts, so events cannot loop.
+- 3 attempts per PR and one per thing to do. Counted before work starts, so events cannot loop. The count is safe within one process only.
+- Queued jobs are not saved. A server restart loses them ([known limits](#72-known-limits)).
 - `--task auto` takes conflicts first, then review comments, then CI.
 - CI fixing: the suite runs twice. Tests that fail both times are fixed. One-off failures are called flaky.
 - Review comments: only from people with write access. The check is "nothing that passed now fails".
@@ -415,7 +416,8 @@ Three layers. The tightest one stops the agent.
 **Per agent:** each agent has its own turn, token and USD caps. See the table in [6.3](#63-agents-agents).
 
 **Per run** ([subagent.py](../src/drydock/core/subagent.py)): $10, 90 minutes, 5M tokens. Each child gets
-at most half the remaining tokens (floor 50k). A hard stop fires 120 s after the time limit.
+half the remaining tokens, but at least 50k (or all that is left, if less), and never more than its own
+cap. So below 100k remaining, one child can take more than half. A hard stop fires 120 s after the time limit.
 
 **Token counting:** cache reads count as one tenth. Fresh input, output and cache writes count in full.
 
@@ -466,7 +468,7 @@ Every call goes through three built-in [hooks](../src/drydock/core/hooks.py):
 
 ### 5.5 Sandbox
 
-Your checkout is copied in, without secrets or `.git`. Proof, fixer and verification runs each get their own snapshot.
+Your checkout is copied in, without `.git` or files with known credential names. Proof, fixer and verification runs each get their own snapshot.
 
 The Docker sandbox ([docker_provider.py](../src/drydock/sandbox/docker_provider.py)):
 
@@ -570,9 +572,9 @@ Each file is a prompt, a budget and an output type. **Why separate agents:** fre
 | Module | What and why |
 |---|---|
 | [tools/](../src/drydock/tools/) | `fs`, `search`, `shell`, `git`, `deps`, `research`. Section 5.4 |
-| [sandbox/](../src/drydock/sandbox/) | One protocol, two backends, plus `local_unsafe` for file listing and tests. Section 5.5 |
-| [github_api.py](../src/drydock/integrations/github_api.py) | The only GitHub client. Agents never see it or the token |
-| [local_git.py](../src/drydock/integrations/local_git.py) | Host git reads for `ship` and `review`, without running programs named by the repo |
+| [sandbox/](../src/drydock/sandbox/) | One protocol, two backends. `local_unsafe` is not a backend: both use it to pick the files to copy, and tests use it as a stand-in. Section 5.5 |
+| [github_api.py](../src/drydock/integrations/github_api.py) | The only GitHub REST client. Agents never see it or the token |
+| [local_git.py](../src/drydock/integrations/local_git.py) | Host git for `ship` and `review`. Reads run no program named by the repo. The `ship` push runs your hooks and git settings. `review` fetches a PR head into a throwaway repository |
 | [webhook_server.py](../src/drydock/integrations/webhook_server.py) | Verifies signatures before parsing. Needs the `steward` extra |
 | [mcp_server.py](../src/drydock/integrations/mcp_server.py) | Lets an MCP host call `fix_issue`. Repos inside chosen roots, no GitHub. Uses the sandbox set in settings |
 | [mcp_client.py](../src/drydock/integrations/mcp_client.py) | Offers your MCP servers' tools to the agents you list (`ask`, `fix`) |
@@ -616,6 +618,14 @@ are unsupported (django, sympy, pytest), and the grading script is not the offic
 | Languages | Python only for proof and verification. The JS plugin reproduces through a pytest file that runs node |
 | Reproduction test | Must be a new file under a top-level `tests/` folder |
 | Forgery checks | Tests and code share a process. A determined patch could still lie. Read the diff |
+| Source change | `verify` requires a non-empty diff, not a source file. A patch that changes only other unprotected files can pass |
+| Secret files | Found by name and suffix only ([base.py](../src/drydock/sandbox/base.py)). A credential in any other file is copied into the sandbox, can be read by agents and so sent to the model provider |
+| Redaction | Covers Drydock's configured secrets and a fixed list of key shapes. Any other secret can reach agents and traces. Check a trace before sharing it |
+| Git hooks | `ship --push` runs `git push` on the host with your hooks and git settings. A hook can run code from the repository outside the sandbox |
+| Webhook jobs | Held in memory, but the delivery id is saved on receipt. A restart drops queued and running jobs, and a redelivery is ignored as a duplicate. A job cut off while running has already used its attempt |
+| Concurrent steward runs | Attempt claims are not locked across processes. Two processes on one PR can both start work and miss the attempt limit, and one can overwrite the other's saved state. Run one at a time |
+| Concurrent `--resume` | Runs are not locked. Two resumes of one run can overwrite each other's `state.json` or fail on the shared temporary file |
+| Token shares | The 50k floor lets a child take more than half of what is left once less than 100k remains |
 | OpenShell | No disk cap. Only half the memory limit is RAM. Process limit is shared across uid 1000. No network allowlist. `/dev/shm` not writable. No background jobs. SWE-bench refuses it |
 | OpenShell timeouts | One timeout test failed (exit 137 not reported as timed out) and was not rerun |
 | OpenShell images | Dependency images started and imported. No project suite has run in one |
