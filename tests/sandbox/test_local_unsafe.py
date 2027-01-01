@@ -157,3 +157,76 @@ async def test_a_link_to_a_folder_is_not_listed_as_a_file(repo: Path) -> None:
         pytest.skip("creating symlinks needs developer mode on Windows")
 
     assert "linked" not in await LocalUnsafeSandbox(repo).list_files()
+
+
+# Built at runtime, so the repository's own secret check sees no key here.
+_BODY = "Ab3dE6gH9jK2mN5pQ8sT1vW4"
+_KEY = "sk-ant-" + _BODY
+_DASHES = "-" * 5
+_PEM_HEAD = f"{_DASHES}BEGIN RSA PRIVATE KEY{_DASHES}"
+_PEM = f"{_PEM_HEAD}\n{_BODY * 3}\n{_DASHES}END RSA PRIVATE KEY{_DASHES}\n"
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        ("settings.ini", f"api = {_KEY}\n"),
+        ("notes/deploy.txt", _PEM),
+        ("service.json", '{"pem": "' + _PEM.replace("\n", "\\n") + '"}'),
+    ],
+)
+async def test_a_file_holding_a_credential_is_withheld_and_named(
+    repo: Path, caplog: pytest.LogCaptureFixture, name: str, content: str
+) -> None:
+    (repo / name).parent.mkdir(exist_ok=True)
+    (repo / name).write_text(content, encoding="utf-8")
+    sandbox = LocalUnsafeSandbox(repo)
+
+    assert name not in await sandbox.list_files()
+    with pytest.raises(SandboxError, match="may hold secrets"):
+        await sandbox.read_text(name)
+    assert name in caplog.text
+    assert _BODY not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        # Code is never withheld: tests would fail to import it, and redaction covers it.
+        ("src/client.py", f'KEY = "{_KEY}"\n'),
+        # Obvious fakes, and text that only looks like a key.
+        ("fixtures/a.json", '{"key": "' + "sk-ant-" + "B" * 24 + '"}'),
+        ("fixtures/b.yml", "key: " + "nvapi-" + "x" * 20),
+        ("fixtures/c.txt", "AKIA" + "IOSFODNN7" + "EXAMPLE"),
+        ("spinner.css", ".sk-chase-dot-before-animation { }"),
+        ("docs.txt", f"the file starts with {_PEM_HEAD}\n"),
+    ],
+)
+async def test_code_and_obvious_fakes_are_still_copied(repo: Path, name: str, content: str) -> None:
+    (repo / name).parent.mkdir(exist_ok=True)
+    (repo / name).write_text(content, encoding="utf-8")
+
+    assert name in await LocalUnsafeSandbox(repo).list_files()
+
+
+async def test_only_the_start_of_a_large_file_is_checked(repo: Path) -> None:
+    (repo / "big.log").write_text("." * 1_000_000 + f" {_KEY}\n", encoding="utf-8")
+
+    assert "big.log" in await LocalUnsafeSandbox(repo).list_files()
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "copied"),
+    [
+        # A key of lower-case letters alone is still a key; a long CSS class is not.
+        ("a.yml", "token: " + "ghp_" + "qjzkvmwxptrhbnsdlfgc" + "yaeo", False),
+        ("spin.css", ".sk-folding-cube-before-animation { }", True),
+        # Sources a Python package may need to build.
+        ("ext.pyx", f'KEY = "{_KEY}"\n', True),
+        ("native.c", f'char *key = "{_KEY}";\n', True),
+    ],
+)
+async def test_which_files_are_withheld(repo: Path, name: str, content: str, copied: bool) -> None:
+    (repo / name).write_text(content, encoding="utf-8")
+
+    assert (name in await LocalUnsafeSandbox(repo).list_files()) is copied

@@ -7,6 +7,7 @@ import tarfile
 from collections.abc import Sequence
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -461,3 +462,77 @@ async def test_a_file_too_large_to_read_is_left_out_of_the_archive() -> None:
     assert await sandbox.list_files() == ["a.py", "big.bin"]  # still listed from what is kept
     with pytest.raises(SandboxError, match="larger than"):
         await sandbox.read_bytes("big.bin")
+
+
+async def test_a_file_holding_a_credential_is_not_packed(tmp_path: Path) -> None:
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    key = "ghp_" + "Ab3dE6gH9jK2mN5pQ8sT1vW4"  # built here, so no key is committed
+    (tmp_path / "hosts.yml").write_text(f"oauth: {key}\n", encoding="utf-8")
+
+    with tarfile.open(fileobj=io.BytesIO(await pack_repo(tmp_path))) as archive:
+        assert archive.getnames() == ["app.py"]
+
+
+async def test_the_sandbox_and_its_copies_name_the_files_left_out(tmp_path: Path) -> None:
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    key = "ghp_" + "Ab3dE6gH9jK2mN5pQ8sT1vW4"  # built here, so no key is committed
+    (tmp_path / "hosts.yml").write_text(f"oauth: {key}\n", encoding="utf-8")
+
+    sandbox = await DockerSandbox.create(tmp_path, runner=FakeDocker())
+
+    assert sandbox.withheld == {"hosts.yml"}
+    assert (await sandbox.snapshot()).withheld == {"hosts.yml"}
+
+
+_LEAK = "ghp_" + "Ab3dE6gH9jK2mN5pQ8sT1vW4"  # built here, so no key is committed
+
+
+async def test_the_whole_of_a_packed_file_is_checked(tmp_path: Path) -> None:
+    (tmp_path / "big.log").write_text("." * 1_000_000 + f" {_LEAK}\n", encoding="utf-8")
+    withheld: set[str] = set()
+
+    with tarfile.open(fileobj=io.BytesIO(await pack_repo(tmp_path, withheld=withheld))) as tar:
+        assert tar.getnames() == []
+
+    assert withheld == {"big.log"}
+
+
+async def test_a_credential_written_after_the_listing_is_not_packed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "hosts.yml").write_text("oauth:\n", encoding="utf-8")
+    listing = LocalUnsafeSandbox.list_files
+
+    async def then_changed(self: LocalUnsafeSandbox) -> Sequence[str]:
+        names = await listing(self)
+        (tmp_path / "hosts.yml").write_text(f"oauth: {_LEAK}\n", encoding="utf-8")
+        return names
+
+    monkeypatch.setattr(LocalUnsafeSandbox, "list_files", then_changed)
+
+    with tarfile.open(fileobj=io.BytesIO(await pack_repo(tmp_path))) as tar:
+        assert tar.getnames() == []
+
+
+async def test_a_file_that_cannot_be_read_stops_the_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "locked.txt").write_text("x\n", encoding="utf-8")
+    opened, read = Path.open, Path.read_bytes
+
+    def open_(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self.name == "locked.txt":
+            raise PermissionError(self.name)
+        return opened(self, *args, **kwargs)
+
+    def read_(self: Path) -> bytes:
+        if self.name == "locked.txt":
+            raise PermissionError(self.name)
+        return read(self)
+
+    monkeypatch.setattr(Path, "open", open_)
+    monkeypatch.setattr(Path, "read_bytes", read_)
+
+    with pytest.raises(SandboxError, match=r"locked\.txt"):
+        await pack_repo(tmp_path)
