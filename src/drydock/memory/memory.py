@@ -80,7 +80,8 @@ class Memory:
             )
         # A run still at FIXING was cut short: its attempts were never judged to the end.
         for attempt in () if report.stage == "FIXING" else report.attempts:
-            if not attempt.ok:
+            # A private rejection says how gaming is caught: no later agent may read it.
+            if not attempt.ok and not attempt.private:
                 records.append(
                     (
                         "pitfall",
