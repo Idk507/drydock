@@ -199,16 +199,22 @@ class StewardState:
     def seen(self, delivery: str) -> bool:
         return delivery in self._read().deliveries
 
-    def remember(self, delivery: str) -> None:
+    def accept(self, delivery: str, repo: str, events: Sequence[JsonValue]) -> list[str] | None:
+        """Remember the delivery and save its jobs in one step, so neither exists without the
+        other. None if it was seen before. A job is kept until `finish_job`; `events` must hold
+        no secrets."""
+        jobs = {uuid4().hex: _JobRecord(repo=repo.casefold(), event=event) for event in events}
         with self._changing() as record:
+            if delivery in record.deliveries:
+                return None
             record.deliveries = [*record.deliveries, delivery][-MAX_REMEMBERED:]
+            record.jobs.update(jobs)
+        return list(jobs)
 
-    def add_job(self, repo: str, event: JsonValue) -> str:
-        """Save an accepted job until `finish_job`. `event` must hold no secrets."""
-        job_id = uuid4().hex
+    def no_replay(self) -> None:
+        """The current job is about to publish: a restart must not run it a second time."""
         with self._changing() as record:
-            record.jobs[job_id] = _JobRecord(repo=repo.casefold(), event=event)
-        return job_id
+            record.jobs.pop(_current_job.get(), None)
 
     def jobs(self, repo: str) -> list[tuple[str, JsonValue]]:
         """The unfinished jobs, oldest first."""
@@ -404,8 +410,17 @@ async def steward_pr(
     if why := state.claim(key, what, mode):
         return StewardResult(outcome="SKIPPED", reason=why)
 
-    plan: MergePlan | None = None
+    publishing = False
+
+    async def veto() -> str:
+        nonlocal publishing
+        if not (why := await stopped()):
+            publishing = True  # the branch moves next
+            state.no_replay()
+        return why
+
     try:
+        plan: MergePlan | None = None
         if task == "conflicts":
             report, plan = await resolve_conflicts(
                 github, pull.head_sha, base_sha, checkout=checkout, spawner=spawner
@@ -422,106 +437,106 @@ async def steward_pr(
                     report = await address_reviews(sandbox, spawner, notes)
                 else:
                     report = await fix_ci(sandbox, spawner, log=redact(log, secrets))
+        # No model was called.
+        if report.outcome in ("MISSING_DEPENDENCIES", "CANNOT_JUDGE"):
+            state.release(key, what, mode)  # e.g. with a better image, the same commit can be run
+            outcome: Outcome = "NOT_FIXED"
+            if task == "reviews" or report.outcome == "MISSING_DEPENDENCIES":
+                outcome = "SKIPPED"
+            return StewardResult(outcome=outcome, reason=report.reason, report=report)
+        if report.outcome == "NOTHING_FAILS":
+            state.refund(key, mode)
+            return StewardResult(outcome="SKIPPED", reason=report.reason, report=report)
+        timed_out = isinstance(spawner, MeteredSpawner) and bool(spawner.timed_out)
+        # Not a verdict on the work.
+        if report.unfinished or (timed_out and report.outcome != "VERIFIED"):
+            counted = (
+                "this attempt was not counted, so it can be run again"
+                if state.run_failed(key, what, mode)
+                else f"this attempt was counted: {MAX_RUN_FAILURES} cut-off runs already were not"
+            )
+            why = f"{report.reason} ({counted})"
+            return StewardResult(outcome="NOT_FIXED", reason=why, report=report)
+        # A merge git could do alone has no fix to show.
+        if report.outcome != "VERIFIED" or (report.fix is None and plan is None):
+            return StewardResult(outcome="NOT_FIXED", reason=report.reason, report=report)
+
+        changes = report.fix.changes if report.fix else ()
+        files = [FileUpdate(path=c.path, before=c.before, after=c.after) for c in changes]
+        for update in files:
+            # Compared by value, so swapping one key for another is caught too.
+            known = update.before or ""
+            if plan:
+                known += plan.theirs.get(update.path, "")
+            if key_like(update.after, secrets) - key_like(known, secrets):
+                why = f"{update.path} would add something that looks like a key"
+                return StewardResult(outcome="NOT_FIXED", reason=why, report=report)
+        if not push:
+            return StewardResult(outcome="DRY_RUN", reason="nothing was pushed", report=report)
+        # Fixing takes minutes: ask again before writing.
+        if why := await stopped():
+            return StewardResult(outcome="SKIPPED", reason=why, report=report)
+
+        try:
+            if plan:
+                commit = await github.push_merge(
+                    number,
+                    expected_head=pull.head_sha,
+                    base_sha=base_sha,
+                    base_ref=pull.base_ref,
+                    message=f"Merge {pull.base_ref} into {pull.head_ref}\n\nBy Drydock Steward.",
+                    entries=plan.entries,
+                    files={**plan.merged, **{u.path: u.after for u in files}},
+                    modes=plan.modes,
+                    veto=veto,
+                )
+            else:
+                subject = (
+                    "fix: address review comments"
+                    if task == "reviews"
+                    else "fix: make failing tests pass"
+                )
+                commit = await github.push_to_pr(
+                    number,
+                    expected_head=pull.head_sha,
+                    message=f"{subject}\n\nPushed by Drydock Steward.",
+                    files=files,
+                    veto=veto,  # a stop may arrive while the commit is being built
+                )
+        except PushCancelled as error:
+            return StewardResult(outcome="SKIPPED", reason=str(error), report=report)
+        except GitHubError as error:
+            if error.status not in REFUSED:  # a timeout or 502 can hide a push that happened
+                why = f"{error} (the fix may or may not have been pushed: check the branch)"
+                raise PushFailed(why, error.status, report) from error
+            counted = (
+                "this attempt was not counted"
+                if state.push_failed(key, what)
+                else f"this attempt was counted: {MAX_PUSH_FAILURES} failed pushes already were not"
+            )
+            why = f"{error} (the verified fix was not pushed; {counted})"
+            raise PushFailed(why, error.status, report) from error
+
+        if task == "reviews":
+            assert report.fix is not None
+            state.handle(key, [n.id for n in notes])
+            body = addressed_comment(commit, report.fix, len(notes), secrets)
+        elif plan:
+            body = merged_comment(commit, pull.base_ref, [u.path for u in files], secrets)
+        else:
+            assert report.fix is not None
+            body = pushed_comment(commit, report.fix, report.failing, secrets)
+        try:
+            await github.comment(number, body)
+        except GitHubError as error:
+            why = f"pushed, but the comment failed (undo with git revert {commit}): {error}"
+            return StewardResult(outcome="PUSHED", reason=why, commit=commit, report=report)
+        return StewardResult(outcome="PUSHED", commit=commit, report=report)
     except asyncio.CancelledError:
         # The hard stop at the time limit cancels the whole run.
-        if isinstance(spawner, MeteredSpawner) and spawner.time_is_up:
+        if not publishing and isinstance(spawner, MeteredSpawner) and spawner.time_is_up:
             state.run_failed(key, what, mode)
         raise
-    # No model was called.
-    if report.outcome in ("MISSING_DEPENDENCIES", "CANNOT_JUDGE"):
-        state.release(key, what, mode)  # e.g. with a better image, the same commit can be run
-        outcome: Outcome = "NOT_FIXED"
-        if task == "reviews" or report.outcome == "MISSING_DEPENDENCIES":
-            outcome = "SKIPPED"
-        return StewardResult(outcome=outcome, reason=report.reason, report=report)
-    if report.outcome == "NOTHING_FAILS":
-        state.refund(key, mode)
-        return StewardResult(outcome="SKIPPED", reason=report.reason, report=report)
-    timed_out = isinstance(spawner, MeteredSpawner) and bool(spawner.timed_out)
-    # Not a verdict on the work.
-    if report.unfinished or (timed_out and report.outcome != "VERIFIED"):
-        counted = (
-            "this attempt was not counted, so it can be run again"
-            if state.run_failed(key, what, mode)
-            else f"this attempt was counted: {MAX_RUN_FAILURES} cut-off runs already were not"
-        )
-        why = f"{report.reason} ({counted})"
-        return StewardResult(outcome="NOT_FIXED", reason=why, report=report)
-    # A merge git could do alone has no fix to show.
-    if report.outcome != "VERIFIED" or (report.fix is None and plan is None):
-        return StewardResult(outcome="NOT_FIXED", reason=report.reason, report=report)
-
-    changes = report.fix.changes if report.fix else ()
-    files = [FileUpdate(path=c.path, before=c.before, after=c.after) for c in changes]
-    for update in files:
-        # Compared by value, so swapping one key for another is caught too.
-        known = update.before or ""
-        if plan:
-            known += plan.theirs.get(update.path, "")
-        if key_like(update.after, secrets) - key_like(known, secrets):
-            why = f"{update.path} would add something that looks like a key"
-            return StewardResult(outcome="NOT_FIXED", reason=why, report=report)
-    if not push:
-        return StewardResult(outcome="DRY_RUN", reason="nothing was pushed", report=report)
-    # Fixing takes minutes: ask again before writing.
-    if why := await stopped():
-        return StewardResult(outcome="SKIPPED", reason=why, report=report)
-
-    try:
-        if plan:
-            commit = await github.push_merge(
-                number,
-                expected_head=pull.head_sha,
-                base_sha=base_sha,
-                base_ref=pull.base_ref,
-                message=f"Merge {pull.base_ref} into {pull.head_ref}\n\nBy Drydock Steward.",
-                entries=plan.entries,
-                files={**plan.merged, **{u.path: u.after for u in files}},
-                modes=plan.modes,
-                veto=stopped,
-            )
-        else:
-            subject = (
-                "fix: address review comments"
-                if task == "reviews"
-                else "fix: make failing tests pass"
-            )
-            commit = await github.push_to_pr(
-                number,
-                expected_head=pull.head_sha,
-                message=f"{subject}\n\nPushed by Drydock Steward.",
-                files=files,
-                veto=stopped,  # a stop may arrive while the commit is being built
-            )
-    except PushCancelled as error:
-        return StewardResult(outcome="SKIPPED", reason=str(error), report=report)
-    except GitHubError as error:
-        if error.status not in REFUSED:  # a timeout or 502 can hide a push that happened
-            why = f"{error} (the fix may or may not have been pushed: check the branch)"
-            raise PushFailed(why, error.status, report) from error
-        counted = (
-            "this attempt was not counted"
-            if state.push_failed(key, what)
-            else f"this attempt was counted: {MAX_PUSH_FAILURES} failed pushes already were not"
-        )
-        why = f"{error} (the verified fix was not pushed; {counted})"
-        raise PushFailed(why, error.status, report) from error
-
-    if task == "reviews":
-        assert report.fix is not None
-        state.handle(key, [n.id for n in notes])
-        body = addressed_comment(commit, report.fix, len(notes), secrets)
-    elif plan:
-        body = merged_comment(commit, pull.base_ref, [u.path for u in files], secrets)
-    else:
-        assert report.fix is not None
-        body = pushed_comment(commit, report.fix, report.failing, secrets)
-    try:
-        await github.comment(number, body)
-    except GitHubError as error:
-        why = f"pushed, but the comment failed (undo with git revert {commit}): {error}"
-        return StewardResult(outcome="PUSHED", reason=why, commit=commit, report=report)
-    return StewardResult(outcome="PUSHED", commit=commit, report=report)
 
 
 def unpack_archive(data: bytes, destination: Path) -> None:

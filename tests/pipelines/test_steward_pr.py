@@ -26,6 +26,7 @@ from drydock.integrations.github_api import FileUpdate, GitHub, GitHubError
 from drydock.llm.client import LLMResponse
 from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines import steward_pr as steward_module
+from drydock.pipelines.fix_ci import CiReport
 from drydock.pipelines.steward_pr import (
     Overlay,
     PushFailed,
@@ -39,6 +40,7 @@ from drydock.pipelines.steward_pr import (
 from drydock.sandbox.base import ExecSandbox, SandboxError
 
 from ..eval.test_end_to_end import HostSandbox
+from ..fix_pr_fakes import verified
 
 HEAD = "a" * 40
 BROKEN = "def double(n):\n    return n + 1\n"
@@ -143,6 +145,7 @@ async def run(
     during_checkout: Any = None,
     task: Task = "ci",
     spawner: Spawner | None = None,
+    max_attempts: int = 3,
 ) -> StewardResult:
     async with fake.client() as github:
 
@@ -165,7 +168,7 @@ async def run(
             4,
             checkout=checkout,
             spawner=spawner or Spawner(client or fixer()),
-            state=StewardState(tmp_path / "state.json"),
+            state=StewardState(tmp_path / "state.json", max_attempts=max_attempts),
             push=push,
             head_sha=head_sha,
             task=task,
@@ -479,7 +482,7 @@ def timed(seconds: float) -> MeteredSpawner:
 async def test_a_run_the_time_limit_stopped_is_not_counted_but_only_so_often(
     tmp_path: Path,
 ) -> None:
-    results = [await run(Fake(), tmp_path, spawner=timed(0)) for _ in range(4)]
+    results = [await run(Fake(), tmp_path, spawner=timed(0), max_attempts=1) for _ in range(4)]
 
     assert [r.outcome for r in results] == ["NOT_FIXED"] * 3 + ["SKIPPED"]
     assert "not counted" in results[0].reason and "not counted" in results[1].reason
@@ -495,6 +498,41 @@ async def test_the_hard_time_limit_gives_the_attempt_back(
     monkeypatch.setattr(steward_module, "fix_ci", hang)
     with pytest.raises(TimeoutError):
         async with asyncio.timeout(1):
-            await run(Fake(), tmp_path, spawner=timed(0.1))
+            await run(Fake(), tmp_path, spawner=timed(0.1), max_attempts=1)
 
-    assert StewardState(tmp_path / "state.json").claim("o/r#4", HEAD, "push") == ""
+    state = StewardState(tmp_path / "state.json", max_attempts=1)
+    assert state.claim("o/r#4", HEAD, "push") == ""
+
+
+async def test_the_hard_limit_during_the_last_checks_gives_the_attempt_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[int] = []
+
+    async def reason(github: GitHub, number: int) -> str:
+        asked.append(number)
+        if len(asked) > 1:  # just before the push
+            await asyncio.sleep(60)
+        return ""
+
+    async def quick(*args: object, **kwargs: object) -> CiReport:
+        return CiReport(outcome="VERIFIED", fix=verified().fix)
+
+    monkeypatch.setattr(steward_module, "stop_reason", reason)
+    monkeypatch.setattr(steward_module, "fix_ci", quick)
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(2):
+            await run(Fake(), tmp_path, spawner=timed(0.1), max_attempts=1)
+
+    assert len(asked) == 2
+    assert StewardState(tmp_path / "state.json", max_attempts=1).claim("o/r#4", HEAD, "push") == ""
+
+
+async def test_a_job_that_reached_the_push_is_not_run_again(tmp_path: Path) -> None:
+    state = StewardState(tmp_path / "state.json")
+    job_id = (state.accept("d", "o/r", [{}]) or [""])[0]
+
+    with state.job(job_id):
+        result = await run(Fake(), tmp_path)
+
+    assert result.outcome == "PUSHED" and not state.start_job(job_id)

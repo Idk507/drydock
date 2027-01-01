@@ -35,6 +35,6 @@ none) and open the PR. It is always a draft and is never merged.
 
 - Python with pytest or `unittest` only. No `--web`, plugins, MCP or cross-run memory here.
 - An edit to the issue between the request and GitHub building the event is read.
-- The server keeps jobs in memory, and an interrupted fix still counts as an attempt.
+- The server saves an accepted job until it ends and runs it again after a restart, at most 3 starts. The requester's write access is checked again first. A job that has begun publishing its pull request is not run again: if none appeared, change the issue or add a comment, then ask again.
 - Tested with a fake model and a fake GitHub only.
 - In Actions, a PR opened with `GITHUB_TOKEN` does not start your CI workflows.

@@ -1,6 +1,7 @@
 """The webhook endpoint, called in process. No network, no server."""
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
@@ -14,9 +15,11 @@ from structlog.testing import capture_logs
 from typer.testing import CliRunner
 
 from drydock import cli_steward
-from drydock.agents.steward import CiFailed, Job, TaskRequested
+from drydock.agents.steward import CiFailed, Job, TaskRequested, Triggers
 from drydock.cli import app as cli
 from drydock.config import Settings
+from drydock.core.filelock import LockBusy
+from drydock.integrations.github_api import GitHubError
 from drydock.integrations.webhook_server import create_app, signature_matches
 from drydock.pipelines.steward_pr import MAX_JOB_STARTS, StewardState
 
@@ -363,3 +366,94 @@ async def test_saved_jobs_hold_no_secrets(tmp_path: Path) -> None:
 
     assert "ci_failed" in saved and "[redacted]" in saved
     assert not any(x in saved for x in (key, SECRET, "plain-api-key-value"))
+
+
+async def idle(event: Job) -> None:
+    await asyncio.Event().wait()
+
+
+async def test_a_second_server_for_a_repository_does_not_start(tmp_path: Path) -> None:
+    first, second = (build(StewardState(tmp_path / "state.json"), idle) for _ in range(2))
+
+    async with first.router.lifespan_context(first):
+        with pytest.raises(LockBusy):
+            async with second.router.lifespan_context(second):
+                pass
+
+
+async def test_similar_repository_names_do_not_share_a_lock(tmp_path: Path) -> None:
+    async def permission(user: str) -> str:
+        return "write"
+
+    one, two = (
+        create_app(
+            secret=SECRET,
+            repo=repo,
+            state=StewardState(tmp_path / "state.json"),
+            permission=permission,
+            run_job=idle,
+        )
+        for repo in ("a/b_c", "a_b/c")
+    )
+
+    async with one.router.lifespan_context(one), two.router.lifespan_context(two):
+        pass
+
+
+async def test_a_job_is_never_saved_without_its_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def crash(self: StewardState, delivery: str) -> None:
+        raise RuntimeError("died before remembering")
+
+    monkeypatch.setattr(StewardState, "remember", crash, raising=False)
+    state = StewardState(tmp_path / "state.json")
+    app = build(state, idle)
+    async with app.router.lifespan_context(app):
+        with contextlib.suppress(RuntimeError):
+            await post(app, "check_run", CHECK, "one")
+
+        assert not state.jobs("o/r") or state.seen("one")
+
+
+ISSUE = {
+    "repository": {"full_name": "o/r"},
+    "action": "labeled",
+    "label": {"name": "drydock"},
+    "sender": {"login": "amy", "type": "User"},
+    "issue": {"number": 7, "state": "open", "title": "Crash", "body": "on start"},
+}
+
+
+@pytest.mark.parametrize(("answer", "kept"), [("read", 0), ("error", 1), ("write", 0)])
+async def test_a_restored_issue_job_asks_for_write_access_again(
+    tmp_path: Path, answer: str, kept: int
+) -> None:
+    state = StewardState(tmp_path / "state.json")
+    ran: list[int] = []
+    first = build(state, idle, triggers=Triggers())
+    async with first.router.lifespan_context(first):
+        await post(first, "issues", ISSUE, "one")
+        await asyncio.sleep(0.05)
+
+    async def permission(user: str) -> str:
+        if answer == "error":
+            raise GitHubError("502", 502)
+        return answer
+
+    async def finish(event: Job) -> None:
+        ran.append(event.number)
+
+    again = create_app(
+        secret=SECRET,
+        repo="o/r",
+        state=state,
+        permission=permission,
+        run_job=finish,
+        triggers=Triggers(),
+    )
+    async with again.router.lifespan_context(again):
+        await asyncio.gather(*again.state.jobs)
+
+    assert ran == ([7] if answer == "write" else [])
+    assert len(state.jobs("o/r")) == kept

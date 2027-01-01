@@ -11,7 +11,7 @@ import hashlib
 import hmac
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
 from typing import Annotated
 
 import structlog
@@ -85,8 +85,8 @@ def create_app(
                 data[name] = redact(data[name], [secret, *secrets])
         return data
 
-    def start(job_id: str, event: Job) -> None:
-        job = asyncio.create_task(work(job_id, event))
+    def start(job_id: str, event: Job, *, restored: bool = False) -> None:
+        job = asyncio.create_task(work(job_id, event, restored))
         jobs.add(job)
         job.add_done_callback(jobs.discard)
         waiting.add(queued_as(event))
@@ -102,13 +102,30 @@ def create_app(
             if isinstance(event, IssueRequested) and triggers is None:
                 continue  # kept for a server that fixes issues
             _log.info("job_restored", pull=event.number)
-            start(job_id, event)
+            start(job_id, event, restored=True)
 
-    async def work(job_id: str, event: Job) -> None:
+    async def still_allowed(job_id: str, event: Job) -> bool:
+        """Access may have been taken away since a saved job was accepted."""
+        assert isinstance(event, IssueRequested)  # only those name a requester
+        try:
+            allowed = may_command(await permission(event.user))
+        except Exception as error:  # unknown is not yes: kept for the next start
+            _log.error("job_deferred", pull=event.number, error=type(error).__name__)
+            return False
+        if not allowed:
+            _log.warning("job_dropped", pull=event.number, reason="no write access")
+            state.finish_job(job_id)
+        return allowed
+
+    async def work(job_id: str, event: Job, restored: bool) -> None:
         async with turn:
             # A later review on the same commit must be able to queue while this one runs.
             if isinstance(event, TaskRequested):
                 waiting.discard(queued_as(event))
+            asks_again = restored and isinstance(event, IssueRequested)
+            if asks_again and not await still_allowed(job_id, event):
+                waiting.discard(queued_as(event))
+                return
             if not state.start_job(job_id):
                 _log.error("job_dropped", pull=event.number, reason="it never finished")
                 waiting.discard(queued_as(event))
@@ -131,20 +148,19 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        # Held while serving, so a second server does not run the same saved jobs.
-        name = f"{state.path.name}.{repo.casefold().replace('/', '_')}.server.lock"
-        with ExitStack() as held:
-            try:
-                held.enter_context(locked(state.path.with_name(name)))
-            except LockBusy:
-                why = "another server for this repository is running"
-                _log.warning("saved_jobs_left", reason=why)
-            else:
+        # Held while serving: two servers would run jobs at once, and each other's saved ones.
+        # "%" is in no owner or repository name, so two repositories never share a file.
+        name = f"{state.path.name}.{repo.casefold().replace('/', '%')}.server.lock"
+        try:
+            with locked(state.path.with_name(name)):
                 restore()
-            try:
-                yield
-            finally:
-                await cancel()
+                try:
+                    yield
+                finally:
+                    await cancel()
+        except LockBusy:
+            why = f"another server for {repo} is already using {state.path.parent}"
+            raise LockBusy(why) from None
 
     async def cancel() -> None:
         for job in jobs:
@@ -183,6 +199,7 @@ def create_app(
                 raise HTTPException(502, "can't check that user's access") from None
 
         results: list[str] = []
+        wanted: list[tuple[int, Job]] = []  # a job, and where its answer goes
         event = request.headers.get("x-github-event", "")
         for action in actions(event, payload, repo, triggers):
             if isinstance(action, IssueRequested) and not await may(action.user):
@@ -193,17 +210,25 @@ def create_app(
                     state.stop(pull_key(repo, action.number))
                 results.append("stopped" if allowed else "ignored: no write access")
             elif isinstance(action, (CiFailed, TaskRequested, IssueRequested)):
-                commit = queued_as(action)
-                if commit in waiting:
-                    results.append("already queued")
-                    continue
-                if len(jobs) >= MAX_QUEUED:
-                    raise HTTPException(503, "too many jobs waiting")
-                start(state.add_job(repo, saved(action)), action)
+                wanted.append((len(results), action))
                 results.append("queued")
             else:
                 results.append(f"ignored: {action.reason}")
-        state.remember(delivery)
+
+        # Nothing below awaits, so no other delivery can come between the checks and the save.
+        new: list[Job] = []
+        for place, action in wanted:
+            if queued_as(action) in {*waiting, *map(queued_as, new)}:
+                results[place] = "already queued"
+            elif len(jobs) + len(new) >= MAX_QUEUED:
+                raise HTTPException(503, "too many jobs waiting")
+            else:
+                new.append(action)
+        saved_as = state.accept(delivery, repo, [saved(job) for job in new])
+        if saved_as is None:
+            return JSONResponse({"result": ["duplicate"]})
+        for job_id, job in zip(saved_as, new, strict=True):
+            start(job_id, job)
         return JSONResponse({"result": results}, status_code=202 if "queued" in results else 200)
 
     return app

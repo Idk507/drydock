@@ -28,7 +28,7 @@ from drydock.integrations.safe_text import safe_markdown
 from drydock.pipelines.fix_issue import FixReport, fix_issue
 from drydock.pipelines.publish import describe_fix, issue_text, open_fix_pr
 from drydock.pipelines.review_fix import FixReview, pr_opened, review_fix
-from drydock.pipelines.steward_pr import STOPPED, StewardState, pull_key
+from drydock.pipelines.steward_pr import REFUSED, STOPPED, StewardState, pull_key
 from drydock.pipelines.verify import unified
 from drydock.sandbox.base import ExecSandbox
 
@@ -95,6 +95,7 @@ async def fix_from_issue(
         return IssueResult(outcome="SKIPPED", reason=refused)
 
     run_id = new_run_id()
+    publishing = False
     with run_lock(runs_dir, run_id):
         board = Blackboard.open(runs_dir, run_id)
         try:
@@ -138,6 +139,8 @@ async def fix_from_issue(
             if state.stopped(key) or await _stopped(github, await github.comments(number)):
                 state.stop(key)
                 return IssueResult(outcome="SKIPPED", reason=STOPPED, run_id=run_id, patch=patch)
+            publishing = True
+            state.no_replay()
             pr = await open_fix_pr(
                 github,
                 report,
@@ -149,12 +152,14 @@ async def fix_from_issue(
             )
         except asyncio.CancelledError:
             # The hard stop at the time limit cancels the whole run.
-            if isinstance(spawner, MeteredSpawner) and spawner.time_is_up:
+            if not publishing and isinstance(spawner, MeteredSpawner) and spawner.time_is_up:
                 state.run_failed(key, what, mode)
             raise
         except Exception as error:
             # Docker, the model or GitHub failed: adding the label again should work (capped).
-            state.run_failed(key, what, mode)
+            # Once publishing, only a clear refusal shows that no pull request was opened.
+            if not publishing or (isinstance(error, GitHubError) and error.status in REFUSED):
+                state.run_failed(key, what, mode)
             # Only the kind of error: its text may quote code or output.
             try:
                 await say(

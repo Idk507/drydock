@@ -622,8 +622,9 @@ are unsupported (django, sympy, pytest), and the grading script is not the offic
 | Secret files | Found by name and suffix only ([base.py](../src/drydock/sandbox/base.py)). A credential in any other file is copied into the sandbox, can be read by agents and so sent to the model provider |
 | Redaction | Covers Drydock's configured secrets and a fixed list of key shapes. Any other secret can reach agents and traces. Check a trace before sharing it |
 | Git hooks | `ship --push` runs `git push` on the host with your hooks and git settings. A hook can run code from the repository outside the sandbox |
-| Webhook jobs | Saved jobs have secrets redacted, so a rerun sees the redacted text. A job is dropped after 3 starts, and a clean server stop counts as one. A crash between opening a PR and removing the job can run it again. A job saved with `--fix-issues` waits until the server runs with it again |
-| Locks | Lock files are for one machine. They are not reliable on a network share |
+| Webhook jobs | Saved jobs have secrets redacted, so a rerun sees the redacted text. A job is dropped after 3 starts, and a clean server stop counts as one. A job is removed just before it pushes or opens a PR, so a crash there loses it rather than repeating it. A restored issue job asks for write access again; if GitHub can't say, it waits for the next start. A job saved with `--fix-issues` waits until the server runs with it again. One server per repository and runs folder: a second one exits |
+| Locks | Lock files are for one machine. They are not reliable on a network share. Waiting for the state lock blocks the server's event loop, for at most 30 s |
+| Mixed versions | A version from before saved jobs drops them when it writes the state file. Update every process that shares a runs folder together |
 | Time limit | Only a run that the limit stopped is given back, at most 2 per PR or issue. A run that ends in an error report from a model inside `fix` on an issue still counts |
 | Token shares | The 50k floor lets a child take more than half of what is left once less than 100k remains |
 | OpenShell | No disk cap. Only half the memory limit is RAM. Process limit is shared across uid 1000. No network allowlist. `/dev/shm` not writable. No background jobs. SWE-bench refuses it |
