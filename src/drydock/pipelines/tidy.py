@@ -63,11 +63,13 @@ async def tidy(
         await copy.close()
 
 
-async def lint_output(base: ExecSandbox, path: str, content: str) -> str:
-    """What `ruff check` prints for `content` saved at `path`, on a throwaway copy of `base`."""
+async def lint_output(base: ExecSandbox, changes: Mapping[str, str], path: str) -> str:
+    """What `ruff check` prints for `path` on a throwaway copy of `base` with all of `changes`,
+    as one of them may be ruff's own config."""
     copy = await base.snapshot()
     try:
-        await copy.write_text(path, content)
+        for name, content in changes.items():
+            await copy.write_text(name, content)
         result = await copy.exec((*_STEPS[0][0], *_FLAGS, path))
         return f"{result.stdout}{result.stderr}".strip()[-800:]
     except SandboxError:

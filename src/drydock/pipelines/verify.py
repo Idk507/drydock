@@ -13,12 +13,14 @@ from uuid import uuid4
 from drydock.core.caps import Caps
 from drydock.core.messages import FrozenModel
 from drydock.pipelines.forgery import make_controls, suspicious_lines
-from drydock.pipelines.proof import SuiteResult, new_tag_file, parse_results
+from drydock.pipelines.proof import SuiteResult, new_tag_file, parse_results, without_marks
 from drydock.pipelines.runners import PYTEST, TestRunner, get_runner
-from drydock.pipelines.tidy import tidy
+from drydock.pipelines.tidy import lint_output, tidy
 from drydock.sandbox.base import ExecSandbox, SandboxError
+from drydock.tools.shell import format_result
 
 BOM = chr(0xFEFF)  # the byte-order mark some Windows editors write
+NO_SOURCE_CHANGE = "no source file was changed"
 
 
 class FileChange(FrozenModel):
@@ -36,6 +38,10 @@ class Attempt(FrozenModel):
     changed_files: int = 0
     rationale: str = ""
     changes: tuple[FileChange, ...] = ()  # the patch as whole files, for publishing
+    # For telling a fixer what went wrong (`rejection_output`); they play no part in the verdict.
+    rerun: str = ""  # a test file whose output shows it
+    lint: tuple[str, ...] = ()  # the files ruff rejects
+    private: bool = False  # the reason tells how the check works: not for the fixer
 
 
 class Baseline(FrozenModel):
@@ -100,8 +106,17 @@ async def verify(
         changes, failing_lint = await tidy(base, changes, files_before)
     diff, lines, files = unified(files_before, changes)
 
-    def attempt(reason: str = "") -> Attempt:
+    def attempt(
+        reason: str = "",
+        *,
+        rerun: str = "",
+        lint: tuple[str, ...] = (),
+        private: bool = False,
+    ) -> Attempt:
         return Attempt(
+            rerun=rerun.split("::")[0],
+            lint=lint,
+            private=private,
             hint=hint,
             ok=not reason,
             reason=reason,
@@ -118,15 +133,15 @@ async def verify(
     if unreadable:
         return attempt(f"can't patch {unreadable}: it isn't readable UTF-8 text")
     if not files:
-        return attempt("no source file was changed")
+        return attempt(NO_SOURCE_CHANGE)
     if failing_lint:
-        return attempt(f"ruff check fails on {', '.join(failing_lint)}")
+        return attempt(f"ruff check fails on {', '.join(failing_lint)}", lint=failing_lint)
     if set(changes) & {path.split("::")[0] for path in paths}:
         return attempt("it changes the failing test itself")
     if files > caps.patch_max_files or lines > caps.patch_max_lines:
         return attempt(f"too large: {lines} lines in {files} files")
     if reaching := suspicious_lines(files_before, changes, runner):
-        return attempt(f"it reaches into the test runner ({reaching})")
+        return attempt(f"it reaches into the test runner ({reaching})", private=True)
 
     async def on_base(files: Mapping[str, str], *tests: str) -> SuiteResult | None:
         return await run_suite(base, files, *tests, runner=runner)
@@ -142,20 +157,38 @@ async def verify(
     wanted = baseline.repro_failed | controls.expected
     # A file that can't be collected stops the whole run, canary included: that's not forgery.
     if repro is not None and repro.broken:
-        return attempt(f"test files can't be collected, e.g. {min(repro.broken)}")
+        # The controls break along with the original; the fixer hears only of the latter.
+        own = [p for p in repro.broken if p.split("::")[0] not in controls.run_paths]
+        return attempt(
+            f"test files can't be collected, e.g. {min(own or repro.broken)}",
+            rerun=min(own, default=""),
+            private=not own,
+        )
     if repro is not None and controls.canary_id not in repro.failed:
-        return attempt("the test results look forged: a test that must fail did not report failing")
+        return attempt(
+            "the test results look forged: a test that must fail did not report failing",
+            private=True,
+        )
     if repro is None:
         return attempt("the reproduction test ran out of time or reported no results, twice")
     if set(repro.failed) - {controls.canary_id} or not wanted <= set(repro.passed):
-        return attempt("the reproduction test does not pass")
+        unmet = baseline.repro_failed - set(repro.passed)
+        # Only the copies disagree: saying more would tell the fixer they exist.
+        others = [t for t in repro.failed if t.split("::")[0] not in controls.run_paths]
+        return attempt(
+            "the reproduction test does not pass",
+            rerun=min(unmet, default=paths[0]),
+            private=not (unmet or others),
+        )
     after = await finished(changes)
     if after is None:
         return attempt("the test suite ran out of time or reported no results, twice")
-    if not baseline.repro_failed <= set(after.passed):
-        return attempt("the reproduction test does not pass when the whole suite runs")
+    if unmet := baseline.repro_failed - set(after.passed):
+        why = "the reproduction test does not pass when the whole suite runs"
+        return attempt(why, rerun=min(unmet))
     if unimportable := set(after.broken) - baseline.still_broken:
-        return attempt(f"test files can't be collected, e.g. {min(unimportable)}")
+        broken_file = min(unimportable)
+        return attempt(f"test files can't be collected, e.g. {broken_file}", rerun=broken_file)
     # A session-level failure (coverage gate, plugin error) leaves CI red with nothing to name.
     if after.code not in (0, 5) and not (after.failed or after.broken):
         return attempt(f"{runner.name} still fails (exit {after.code}) with no failing test")
@@ -164,8 +197,36 @@ async def verify(
         again = await on_base(changes)  # once more, in case one is flaky
         broken -= set(again.passed) if again else set()
     if broken:
-        return attempt(f"broke {len(broken)} passing test(s), e.g. {min(broken)}")
+        return attempt(
+            f"broke {len(broken)} passing test(s), e.g. {min(broken)}", rerun=min(broken)
+        )
     return attempt()
+
+
+async def rejection_output(base: ExecSandbox, attempt: Attempt, runner: TestRunner) -> str:
+    """What running a rejected patch shows, for its fixer: a plain run on a copy of `base`, with
+    none of the verifier's controls. "" if there is nothing to show."""
+    if attempt.private:
+        return ""
+    after = {change.path: change.after for change in attempt.changes}
+    try:
+        if attempt.lint:
+            found = [await lint_output(base, after, path) for path in attempt.lint]
+            return "\n".join(found)
+        if not attempt.rerun:
+            return ""
+        copy = await base.snapshot()
+        try:
+            for path, content in after.items():
+                await copy.write_text(path, content)
+            tag_file = new_tag_file()
+            await copy.write_text(tag_file, uuid4().hex)
+            result = await copy.exec(runner.proof_command(attempt.rerun, tag_file))
+            return without_marks(format_result(result))
+        finally:
+            await copy.close()
+    except SandboxError:
+        return ""  # the reason alone still helps
 
 
 async def still_passes(

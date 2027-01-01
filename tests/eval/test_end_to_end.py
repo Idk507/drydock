@@ -17,6 +17,7 @@ import pytest
 from pydantic import SecretStr
 
 from drydock.core.agent import SUBMIT_TOOL
+from drydock.core.messages import Message
 from drydock.core.subagent import Spawner
 from drydock.eval.run import evaluate, summary
 from drydock.eval.seeded_bugs import CASES, SeededBug
@@ -82,6 +83,22 @@ def script(case: SeededBug, fix: str) -> list[LLMResponse]:
     return replies
 
 
+class Stubborn(FakeLLMClient):
+    """Fixers that write the same `fix` in every conversation, however often they are asked.
+    The rest of the run follows the script."""
+
+    def __init__(self, case: SeededBug, fix: str) -> None:
+        super().__init__(script(case, fix)[:-6])
+        self.fix, self.path = fix, f"{case.module}.py"
+
+    async def complete(self, messages: Sequence[Message], **kwargs: Any) -> LLMResponse:
+        if not (messages[0].text or "").startswith("You fix one bug"):
+            return await super().complete(messages, **kwargs)
+        if messages[-1].role == "tool":
+            return submit(rationale="fixed")
+        return FakeLLMClient.tool_call("fs.write", path=self.path, content=self.fix)
+
+
 @pytest.mark.parametrize("name", ["pagination", "shared-default"])
 async def test_a_solved_case_is_resolved(tmp_path: Path, name: str) -> None:
     case = next(c for c in CASES if c.name == name)
@@ -128,7 +145,7 @@ async def test_an_unsolved_case_is_not(tmp_path: Path) -> None:
     async def create(source: Path) -> HostSandbox:
         return HostSandbox(source, scratch)
 
-    client = FakeLLMClient(script(case, case.buggy + "# no change in behaviour\n"))
+    client = Stubborn(case, case.buggy + "# no change in behaviour\n")
 
     [result] = await evaluate([case], create, Spawner(client), tmp_path / "runs", tmp_path / "w")
 

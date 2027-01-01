@@ -3,7 +3,7 @@ from typing import cast
 
 import pytest
 
-from drydock.pipelines.tidy import tidy
+from drydock.pipelines.tidy import lint_output, tidy
 from drydock.sandbox.base import ExecResult, ExecSandbox
 
 CONFIG = "[tool.ruff]\nline-length = 100\n"
@@ -126,3 +126,18 @@ async def test_stubs_are_tidied_too() -> None:
     tidied, _, _ = await run({"ruff.toml": ""}, {"app.pyi": "messy\n"})
 
     assert tidied == {"app.pyi": "tidy\n"}
+
+
+async def test_lint_output_applies_the_whole_patch_before_ruff_runs() -> None:
+    class ShowsConfig(FakeRuff):
+        async def exec(self, argv: Sequence[str]) -> ExecResult:
+            seen = f"{self.files['ruff.toml']} {self.files[argv[-1]]}"
+            return ExecResult(exit_code=1, stdout=seen, stderr="")
+
+        async def snapshot(self) -> "ShowsConfig":
+            return ShowsConfig(self.files)
+
+    base = ShowsConfig({"ruff.toml": "old-config", "app.py": "old"})
+    changes = {"app.py": "new", "ruff.toml": "new-config"}
+
+    assert await lint_output(cast(ExecSandbox, base), changes, "app.py") == "new-config new"

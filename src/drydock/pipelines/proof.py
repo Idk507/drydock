@@ -52,6 +52,11 @@ run()
 """
 
 
+def without_marks(output: str) -> str:
+    """`output` without the scripts' own marker lines, for showing to a fixer."""
+    return "\n".join(line for line in output.splitlines() if not line.startswith("DRYDOCK-"))
+
+
 def new_tag_file() -> str:
     """Where a run's tag is put for the script to pick up (and delete), at the repo root. A new
     name each time, so it can't be a file the repo already has."""
