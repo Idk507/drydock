@@ -211,7 +211,7 @@ async def rejection_output(base: ExecSandbox, attempt: Attempt, runner: TestRunn
     after = {change.path: change.after for change in attempt.changes}
     try:
         if attempt.lint:
-            found = [await lint_output(base, path, after[path]) for path in attempt.lint]
+            found = [await lint_output(base, after, path) for path in attempt.lint]
             return "\n".join(found)
         if not attempt.rerun:
             return ""

@@ -71,7 +71,14 @@ async def run_fixers(
     feature: bool = False,
     guidance: bool = True,
 ) -> tuple[Attempt, ...]:
-    """One attempt per hint, in order. `base` holds the unfixed code and the failing tests.
+    """One `Attempt` per hint, in order. `base` holds the unfixed code and the failing tests.
+
+    Without `check`, a rejected patch goes back to its fixer for up to `FEEDBACK_ROUNDS` more
+    rounds in the same workspace, then one fresh attempt: up to `2 + FEEDBACK_ROUNDS` agent runs
+    a hint (fewer after a model error or when the run's limits are reached). With `check`
+    (conflicts, review comments) there is no feedback: the fixer runs once, twice if it wrote
+    nothing.
+
     With `guidance`, fixers also see its CLAUDE.md / AGENTS.md: pass False unless `base` is a
     commit the user trusts enough to take advice from."""
     runner = get_runner(baseline.runner)

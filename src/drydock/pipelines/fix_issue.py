@@ -225,7 +225,7 @@ async def fix_issue(
                 tidied, failing_lint = await tidy(base, {tried.test_path: draft}, {})
                 content = tidied[tried.test_path]
                 if failing_lint:  # it is published with the fix, so it would turn CI red
-                    output = await lint_output(base, tried.test_path, content)
+                    output = await lint_output(base, {tried.test_path: content}, tried.test_path)
                     why = f"ruff check fails on {tried.test_path}, with no safe fix:\n"
                     why += spawner.tracer.redact(output)
                     advice = "Fix everything ruff reports."

@@ -17,7 +17,6 @@ from typer.testing import CliRunner, Result
 
 from drydock import cli_steward
 from drydock.cli_steward import _Run, register_steward
-from drydock.core.agent import SUBMIT_TOOL
 from drydock.integrations.github_api import GitHub, GitHubError
 from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines.steward_pr import Checkout, unpack_archive
@@ -182,19 +181,12 @@ async def test_a_later_patch_does_not_replace_an_earlier_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     other = "def double(n):\n    return 2 * n\n"
-    script = [
-        call
-        for content in (FIXED, other)
-        for _ in range(3)
-        for call in (
-            FakeLLMClient.tool_call("fs.write", path="app.py", content=content),
-            FakeLLMClient.tool_call(SUBMIT_TOOL, rationale="it added one"),
-        )
-    ]
-    wire_to_host(EchoingRefusal(), FakeLLMClient(script), tmp_path, monkeypatch)
+    client = fixer()
+    wire_to_host(EchoingRefusal(), client, tmp_path, monkeypatch)
     run = _Run("o/r", "image", push=True)  # one for the whole server, as `steward-serve` has
 
-    for _ in range(2):  # a refused push lets the same commit be tried again
+    for content in (FIXED, other):  # a refused push lets the same commit be tried again
+        client.content = content
         with pytest.raises(GitHubError, match="Patch saved to"):
             await run.steward(4)
 

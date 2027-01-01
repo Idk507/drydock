@@ -6,7 +6,7 @@ import json
 import os
 import sys
 import tarfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from tempfile import mkdtemp
@@ -18,8 +18,10 @@ from pydantic import SecretStr
 
 from drydock.agents.steward import MARKER
 from drydock.core.agent import SUBMIT_TOOL
+from drydock.core.messages import Message
 from drydock.core.subagent import Spawner
 from drydock.integrations.github_api import FileUpdate, GitHub, GitHubError
+from drydock.llm.client import LLMResponse
 from drydock.llm.fake import FakeLLMClient
 from drydock.pipelines.steward_pr import (
     Overlay,
@@ -107,14 +109,25 @@ class Fake:
         return GitHub("o/r", SecretStr("not-a-real-token"), transport=httpx.MockTransport(self))
 
 
-def fixer(content: str = FIXED) -> FakeLLMClient:
-    return FakeLLMClient(
-        [
-            FakeLLMClient.tool_call("fs.write", path="app.py", content=content),
-            FakeLLMClient.tool_call(SUBMIT_TOOL, rationale="it added one"),
+class Writer(FakeLLMClient):
+    """Each fixer writes `content`, then submits. Fixers run side by side, so one shared script
+    would hand a reply to whichever asked next; this answers by how far the conversation is."""
+
+    def __init__(self, content: str) -> None:
+        super().__init__([])
+        self.content = content
+
+    async def complete(self, messages: Sequence[Message], **options: Any) -> LLMResponse:
+        self._script = [
+            self.tool_call("fs.write", path="app.py", content=self.content)
+            if len(messages) == 2  # the system prompt and the task: nothing done yet
+            else self.tool_call(SUBMIT_TOOL, rationale="it added one")
         ]
-        * 3
-    )
+        return await super().complete(messages, **options)
+
+
+def fixer(content: str = FIXED) -> Writer:
+    return Writer(content)
 
 
 async def run(

@@ -324,7 +324,9 @@ class Suite(MemorySandbox):
         script = argv[3]
         if "DRYDOCK-RESULTS" not in script:
             mark = f"DRYDOCK-PROVEN {self.files[argv[4]]}"
-            return ExecResult(exit_code=PROVEN, stdout=f"1 failed\n{mark}\n", stderr="")
+            # Like a traceback, the output shows the code that ran.
+            ran = "".join(f"ran> {line}\n" for line in self.files["app.py"].splitlines())
+            return ExecResult(exit_code=PROVEN, stdout=f"{ran}1 failed\n{mark}\n", stderr="")
         nonce, paths = self.files[argv[4]], argv[5:]
         source = self.files["app.py"]
         passed = [] if "boom" in source else ["tests/test_app.py::test_zero"]
@@ -492,7 +494,7 @@ async def test_a_rejected_patch_is_fed_back_and_corrected(tmp_path: Path) -> Non
     again = task_of(client, 8)
     assert "was rejected" in again and "still in the files" in again
     assert "the reproduction test does not pass" in again and "+    return a * b" in again
-    assert "What running it shows" in again
+    assert "What running it shows" in again and "ran>     return a * b" in again
 
 
 async def test_the_fixer_is_told_which_passing_test_it_broke(tmp_path: Path) -> None:
@@ -505,7 +507,8 @@ async def test_the_fixer_is_told_which_passing_test_it_broke(tmp_path: Path) -> 
 
 
 async def test_after_two_corrections_a_fresh_fixer_gets_notes(tmp_path: Path) -> None:
-    client = FakeLLMClient([*script(), *patched(WRONG), *unchanged(2), *patched(GOOD)])
+    read = FakeLLMClient.tool_call("fs.read", path="app.py")
+    client = FakeLLMClient([*script(), *patched(WRONG), *unchanged(2), read, *patched(GOOD)])
 
     report = await fix_with_model(tmp_path, client)
 
@@ -513,6 +516,8 @@ async def test_after_two_corrections_a_fresh_fixer_gets_notes(tmp_path: Path) ->
     fresh = task_of(client, 10)
     assert "start over" in fresh and "the reproduction test does not pass" in fresh
     assert "still in the files" not in fresh
+    seen = client.requests[11].messages[-1].tool_result  # what the fresh fixer's read returned
+    assert seen is not None and "a - b" in seen.content and "a * b" not in seen.content
 
 
 async def test_retries_stop_when_the_run_budget_is_gone(tmp_path: Path) -> None:
@@ -641,7 +646,7 @@ async def test_a_patch_that_breaks_an_import_is_explained(tmp_path: Path) -> Non
     assert report.stage == "VERIFIED"
     again = task_of(client, 8)
     assert f"collected, e.g. {PATH}" in again and "still in the files" in again
-    assert "What running it shows" in again
+    assert "What running it shows" in again and "ran> # oops" in again
     assert "drydock_copy" not in again and "canary" not in again
 
 
@@ -684,6 +689,25 @@ async def test_the_reproducer_gets_three_tries_and_keeps_what_it_learned(tmp_pat
     assert "# first" in second and "it also checks the logging" in second
     assert "behaviour the report did not ask for, remove" in second
     assert "# second" in third and "wrong sum" in third and "it also checks the logging" in third
+
+
+async def test_three_rejected_reproductions_stop_without_a_fourth(tmp_path: Path) -> None:
+    replies = script()
+    attempt = replies[3:]  # write, submit, the judge's verdict
+    attempt[-1] = submit(matches_issue=False, reason="wrong sum")
+    llm = FakeLLMClient([*replies[:3], *attempt * 4])
+
+    report = await fix_issue(
+        "add(1, 1) returns 0",
+        MemorySandbox(),
+        Spawner(llm),
+        Blackboard.open(tmp_path, "r"),
+        strategies=("symbols",),
+        hints=(),
+    )
+
+    assert report.stage == "NEEDS_INFO" and report.repro is None
+    assert llm.remaining == len(attempt)  # the fourth was never asked for
 
 
 async def test_a_fixer_that_failed_with_a_model_error_is_not_asked_again(tmp_path: Path) -> None:
