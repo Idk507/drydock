@@ -75,7 +75,7 @@ def shell_tools(sandbox: ExecSandbox, runner: TestRunner = PYTEST) -> list[Tool]
     background = (
         sandbox if isinstance(sandbox, BackgroundSandbox) and sandbox.supports_background else None
     )
-    limits = f"timeout_s: default {policy.exec_timeout_s:g}, at most {ceiling:g}."
+    limits = f"timeout_s: default {policy.command_timeout(None):g}, at most {ceiling:g}."
 
     async def execute(argv: tuple[str, ...], asked: float | None) -> str:
         command = (*IMPORTABLE, *argv)

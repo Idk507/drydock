@@ -131,7 +131,11 @@ def ask(
     try:
         settings = Settings()
         client = create_client(settings)
-        policy = SandboxPolicy(image=image)
+        policy = SandboxPolicy(
+            image=image,
+            exec_timeout_s=settings.exec_timeout_s,
+            max_exec_timeout_s=settings.exec_max_timeout_s,
+        )
     except (ConfigError, ValidationError) as error:
         _fail(str(error))
 

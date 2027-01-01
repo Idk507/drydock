@@ -210,7 +210,7 @@ patch_max_lines = 500       # 200
 review_max_checks = 30      # 20
 review_max_nits = 10        # 5
 exec_timeout_s = 1200       # 600, at most 3600
-exec_max_timeout_s = 3600   # 1800: the longest an agent may ask for one command
+exec_max_timeout_s = 3600   # caps every command; unset, agents may ask for 1800
 steward_max_attempts = 5    # 3
 run_max_usd = 20            # 10; also run_max_minutes (90), run_max_tokens (5000000)
 

@@ -101,6 +101,7 @@ class TimedSandbox(FakeSandbox):
     def __init__(self, result: ExecResult) -> None:
         super().__init__(result)
         self.asked: list[float | None] = []
+        self.jobs: list[tuple[str, str]] = []
 
     async def exec(self, argv: Sequence[str], *, timeout_s: float | None = None) -> ExecResult:
         self.asked.append(timeout_s)
@@ -111,9 +112,11 @@ class TimedSandbox(FakeSandbox):
         return "bg1"
 
     async def poll(self, job_id: str) -> JobStatus:
+        self.jobs.append(("poll", job_id))
         return JobStatus(id=job_id, running=True, output="ready\n")
 
     async def stop(self, job_id: str) -> JobStatus:
+        self.jobs.append(("stop", job_id))
         return JobStatus(id=job_id, running=False, output="bye")
 
 
@@ -141,13 +144,14 @@ async def test_background_tools_start_poll_and_stop() -> None:
     tools = registry(box)
 
     started = await tools.run(call("shell.start", argv=["serve"]))
-    polled = await tools.run(call("shell.poll", id="bg1"))
-    stopped = await tools.run(call("shell.stop", id="bg1"))
+    polled = await tools.run(call("shell.poll", id="bg7"))
+    stopped = await tools.run(call("shell.stop", id="bg3"))
 
     assert box.ran == [[*IMPORTABLE, "serve"]]
     assert "bg1" in started.content
-    assert polled.content == "job bg1: running\n--- output ---\nready"
-    assert stopped.content == "job bg1: stopped\n--- output ---\nbye"
+    assert box.jobs == [("poll", "bg7"), ("stop", "bg3")]
+    assert polled.content == "job bg7: running\n--- output ---\nready"
+    assert stopped.content == "job bg3: stopped\n--- output ---\nbye"
 
 
 async def test_a_destructive_background_command_is_blocked() -> None:

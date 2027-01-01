@@ -470,20 +470,31 @@ class DockerSandbox:
         )
 
     async def _kill_leftovers(self) -> None:
+        await self._sweep()
+
+    async def _sweep(self, ending: _Job | None = None) -> bool:
         """A second sweep, for a command that killed the shell meant to clean up after it.
         `kill -1` reaches every other process of the sandbox user; the kernel shields the
-        container's first process."""
-        if spare := self._spared():
+        container's first process. `ending` is a job to stop sparing. True if the sweep ran."""
+        if spare := self._spared(ending):
             args = ["exec", self.name, "sh", "-c", "spare=$1" + _SWEEP, "sh", spare]
             result = await self._run(args, None, _CONTROL_TIMEOUT_S, 4_096)
             if result.exit_code == 0 and not result.timed_out:
-                return
+                return True
         # Also if the careful sweep failed: losing the jobs beats leaving anything else.
         args = ["exec", self.name, "sh", "-c", "kill -9 -1 2>/dev/null; true"]
-        await self._run(args, None, _CONTROL_TIMEOUT_S, 4_096)
+        result = await self._run(args, None, _CONTROL_TIMEOUT_S, 4_096)
+        return result.exit_code == 0 and not result.timed_out
 
-    def _spared(self) -> str:
-        return " ".join(job.sid for job in self._jobs.values() if job.running)
+    def _spared(self, ending: _Job | None = None) -> str:
+        jobs = self._jobs.values()
+        return " ".join(job.sid for job in jobs if job.running and job is not ending)
+
+    async def _end(self, job_id: str, job: _Job) -> None:
+        """Sweep away all of a job. It counts as running until that is known to have worked."""
+        if not await self._sweep(ending=job):
+            raise SandboxError(f"couldn't clean up {job_id!r}; it may still be running")
+        job.running = False
 
     async def start(self, argv: Sequence[str]) -> str:
         """Start a program that keeps running after this returns, until `stop` or `close`."""
@@ -502,7 +513,7 @@ class DockerSandbox:
             self._started += 1
             key = f"bg{self._started}"
             log = f"{_JOBS}/{key}"
-            limit = str(min(_JOB_OUTPUT_BYTES, self.policy.max_output_bytes))
+            limit = str(self._job_limit() + 1)  # one more shows that output was dropped
             command = ["env", "PYTHONUNBUFFERED=1", *argv]
             args = ["exec", self.name, "sh", "-c", _START, _JOB, _JOBS, log, limit, *command]
             self._cache = None
@@ -510,6 +521,9 @@ class DockerSandbox:
                 result = await self._run(args, None, _CONTROL_TIMEOUT_S, 4_096)
             except BaseException:
                 self._unsettled = True
+                # It may have been launched, and with no id it can't be stopped later.
+                with suppress(SandboxError, OSError):
+                    await asyncio.shield(self._sweep())
                 raise
             sid = result.stdout.decode("utf-8", errors="replace").strip()
             if result.timed_out or result.exit_code != 0 or not (sid.isascii() and sid.isdigit()):
@@ -526,8 +540,7 @@ class DockerSandbox:
         async with in_turn(self._exec_lock):
             job = self._job(job_id)
             if job.running:
-                job.running = False  # so the sweep no longer spares it
-                await self._kill_leftovers()
+                await self._end(job_id, job)
             return await self._status(job_id)
 
     def _job(self, job_id: str) -> _Job:
@@ -539,7 +552,7 @@ class DockerSandbox:
     async def _status(self, job_id: str) -> JobStatus:
         """The caller holds the exec lock."""
         job = self._job(job_id)
-        limit = min(_JOB_OUTPUT_BYTES, self.policy.max_output_bytes)
+        limit = self._job_limit()
         args = ["exec", self.name, "sh", "-c", _POLL, "sh", job.sid, job.log]
         result = await self._run(args, None, _CONTROL_TIMEOUT_S, limit + 32)
         if result.timed_out or result.exit_code != 0:
@@ -547,27 +560,40 @@ class DockerSandbox:
         state, _, output = result.stdout.partition(b"\n")
         running = job.running and state == b"running"
         if job.running and not running:
-            job.running = False
             # It ended by itself: what left its session may still be writing.
-            await self._kill_leftovers()
+            await self._end(job_id, job)
         return JobStatus(
             id=job_id,
             running=running,
             exit_code=int(state) if state.isdigit() else None,
-            output=output.decode("utf-8", errors="replace"),
-            truncated=len(output) >= limit,
+            output=output[:limit].decode("utf-8", errors="replace"),
+            truncated=len(output) > limit,
         )
+
+    def _job_limit(self) -> int:
+        return min(_JOB_OUTPUT_BYTES, self.policy.max_output_bytes)
 
     async def _forget_old_jobs(self) -> None:
         ended = [key for key, job in self._jobs.items() if not job.running]
         for key in ended[: max(0, len(ended) - _KEPT_JOBS + 1)]:
-            log = self._jobs.pop(key).log
+            log = self._jobs[key].log
             args = ["exec", self.name, "rm", "-f", "--", log, f"{log}.exit"]
-            await self._run(args, None, _CONTROL_TIMEOUT_S, 4_096)
+            result = await self._run(args, None, _CONTROL_TIMEOUT_S, 4_096)
+            if result.exit_code == 0 and not result.timed_out:
+                del self._jobs[key]  # else it is kept, and removed another time
 
     async def snapshot(self) -> "DockerSandbox":
         args = ["exec", self.name, "tar", "-cf", "-", "-C", WORKSPACE, "."]
-        saved = await self._control(args, "snapshot the workspace", limit=MAX_COPY_BYTES)
+        async with in_turn(self._exec_lock):  # no job can start during the copy
+            for key in [key for key, job in self._jobs.items() if job.running]:
+                await self._status(key)  # it may have ended on its own
+            if self._spared():
+                raise SandboxError(
+                    "a background command may be changing the workspace; stop it first"
+                )
+            saved = await self._control(
+                args, "snapshot the workspace", limit=MAX_COPY_BYTES, locked=True
+            )
         if saved.truncated:
             raise SandboxError("the workspace is too large to snapshot")
         copy = await self._start(self.policy, self._run)

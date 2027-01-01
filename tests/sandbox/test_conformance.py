@@ -496,6 +496,8 @@ async def test_a_background_command_outlives_others_and_can_be_stopped(tmp_path:
         assert status.running and "ready" in status.output
         assert "sleep 60" not in others.stdout
         assert not (await box.stop(job)).running
+        after = await box.exec(["sh", "-c", "cat /proc/[0-9]*/cmdline | tr '\\0' ' '"])
+        assert "print('ready')" in others.stdout and "print('ready')" not in after.stdout
         finished = await box.start(["sh", "-c", "echo done; exit 4"])
         await box.exec(["sleep", "1"])
         status = await box.poll(finished)
