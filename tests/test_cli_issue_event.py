@@ -1,6 +1,7 @@
 """`drydock issue-event`: one event file, as a GitHub Actions job gives it. No network."""
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -16,7 +17,12 @@ from .test_cli_steward import settings_env
 
 
 def invoke(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, user: str, reason: str = ""
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    user: str,
+    reason: str = "",
+    flags: Sequence[str] = (),
+    real: bool = False,  # run `_Run.fix_issue` itself
 ) -> tuple[Result, AsyncMock]:
     settings_env(tmp_path, monkeypatch)
     monkeypatch.setenv("GITHUB_TOKEN", "not-a-real-token")  # secret-scan: allow
@@ -25,7 +31,8 @@ def invoke(
     hub.permission.side_effect = lambda name: "write" if name == "amy" else "read"
     monkeypatch.setattr(cli_steward, "GitHub", lambda *args: hub)
     fix = AsyncMock(return_value=(IssueResult(outcome="DRY_RUN", reason=reason), "$0"))
-    monkeypatch.setattr(cli_steward._Run, "fix_issue", fix)
+    if not real:
+        monkeypatch.setattr(cli_steward._Run, "fix_issue", fix)
     person = {"login": user, "type": "User"}
     event = tmp_path / "event.json"
     event.write_text(
@@ -39,7 +46,16 @@ def invoke(
         ),
         encoding="utf-8",
     )
-    args = ["issue-event", "--github", "o/r", "--event", "issue_comment", "--payload", str(event)]
+    args = [
+        "issue-event",
+        "--github",
+        "o/r",
+        "--event",
+        "issue_comment",
+        "--payload",
+        str(event),
+        *flags,
+    ]
     return CliRunner().invoke(app, args), fix
 
 
@@ -63,6 +79,24 @@ def test_test_output_cannot_give_actions_workflow_commands(
     result, _ = invoke(tmp_path, monkeypatch, "amy", "failed\n::add-mask::x\r::error::y")
 
     assert "failed" in result.output and "::" not in result.output, result.output
+
+
+@pytest.mark.parametrize("flags", [[], ["--mode", "solo", "--no-memory"]])
+def test_a_triggered_fix_gets_the_repos_memory_and_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: list[str]
+) -> None:
+    pipeline = AsyncMock(return_value=IssueResult(outcome="PR_OPENED", url="u", run_id="r1"))
+    monkeypatch.setattr(cli_steward, "fix_from_issue", pipeline)
+
+    result, _ = invoke(tmp_path, monkeypatch, "amy", flags=flags, real=True)
+
+    assert result.exit_code == 0 and pipeline.await_args is not None, result.output
+    given = pipeline.await_args.kwargs
+    if flags:
+        assert given["mode"] == "solo" and given["memory"] is None
+    else:
+        # Keyed as a checkout of the repository is by `repo_key`, so `fix` shares it.
+        assert given["mode"] == "pipeline" and given["memory"].repo == "o/r"
 
 
 def test_a_triggered_fix_honours_the_configured_caps(

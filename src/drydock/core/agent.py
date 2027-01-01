@@ -66,7 +66,7 @@ from drydock.llm.client import (
     ToolDefinition,
     context_window,
 )
-from drydock.llm.pricing import CostLedger
+from drydock.llm.pricing import CostLedger, prices_of
 
 SUBMIT_TOOL = "submit_result"
 MIN_EXTRA_TOKENS = 1000  # below this, a second try isn't worth a request
@@ -133,7 +133,7 @@ class Agent[T: FrozenModel]:
 
     async def run(self, task: str, *, ledger: CostLedger | None = None) -> AgentResult[T]:
         """A caller that may cancel the run passes its own `ledger`, to know what was spent."""
-        run = _Run[T](self, task, ledger or CostLedger())
+        run = _Run[T](self, task, ledger or CostLedger(prices_of(self._client)))
         self._tracer.event("agent_start", agent=self.spec.name, task=task)
         result = await run.loop()
         self._tracer.event(

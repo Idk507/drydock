@@ -1,10 +1,24 @@
 """Tests for drydock.llm.pricing. Expected figures are worked out by hand from the price table."""
 
 import pytest
+from pydantic import ValidationError
 
+from drydock.config import Settings
+from drydock.core.agent import AgentSpec, Answer
 from drydock.core.messages import Message, Usage
+from drydock.core.subagent import MeteredSpawner
+from drydock.core.tools import ToolRegistry
 from drydock.llm.client import AttemptUsage, LLMResponse
-from drydock.llm.pricing import PRICES, CostLedger, ModelPrice, cost_usd, find_price
+from drydock.llm.factory import create_client
+from drydock.llm.fake import FAKE_MODEL, FakeLLMClient
+from drydock.llm.pricing import (
+    PRICES,
+    CostLedger,
+    ModelPrice,
+    cost_usd,
+    find_price,
+    prices_of,
+)
 
 MILLION = 1_000_000
 
@@ -119,3 +133,63 @@ def test_record_response_counts_every_attempt() -> None:
     )
     assert ledger.usage.input_tokens == 1500
     assert set(ledger.by_model) == {"claude-opus-5-5", "claude-sonnet-5-5"}
+
+
+def test_prices_from_settings_reach_the_ledger_of_a_client() -> None:
+    settings = Settings(
+        _env_file=None,
+        llm_provider="openai_compatible",
+        llm_base_url="http://localhost:1/v1",
+        model_fast="a",
+        model_standard="a",
+        model_strong="a",
+        model_prices={"mine": {"input": 1, "output": 2, "cache_read": 0.5}},
+    )
+    prices = prices_of(create_client(settings))
+    usage = Usage(input_tokens=MILLION, output_tokens=MILLION, cache_write_tokens=MILLION)
+
+    # A cache write costs as input unless a price for it is given.
+    assert CostLedger(prices).record("mine", usage) == pytest.approx(1 + 2 + 1)
+    assert prices["claude-opus-5-5"] is PRICES["claude-opus-5-5"]
+    assert cost_usd("other", usage, prices) is None
+
+
+def test_the_users_price_replaces_a_built_in_one() -> None:
+    client = FakeLLMClient([])
+    client.prices = {"claude-opus-5-5": ModelPrice(input=1, output=1, cache_read=0, cache_write=0)}
+
+    assert cost_usd("claude-opus-5-5", Usage(input_tokens=MILLION), prices_of(client)) == 1
+    assert prices_of(FakeLLMClient([])) == PRICES
+
+
+async def test_a_spawned_agent_is_priced_by_the_clients_prices() -> None:
+    reply = FakeLLMClient.reply("done").model_copy(update={"usage": Usage(input_tokens=MILLION)})
+    client = FakeLLMClient([reply])
+    client.prices = {FAKE_MODEL: ModelPrice(input=3, output=0, cache_read=0, cache_write=0)}
+    spawner = MeteredSpawner(client)
+    spec = AgentSpec(name="a", system_prompt="s", max_total_tokens=2 * MILLION, max_usd=10)
+
+    result = await spawner.spawn(spec, "t", tools=ToolRegistry(), output_type=Answer)
+
+    assert (result.cost_usd, result.unpriced, spawner.cost_usd) == (3, False, 3)
+
+
+@pytest.mark.parametrize(
+    "price",
+    [
+        {"input": 1, "output": 2},
+        {"input": -1, "output": 2, "cache_read": 0},
+        {"input": float("inf"), "output": 2, "cache_read": 0},
+        {"input": 1, "output": 2, "cache_read": 0, "cache_reed": 1},
+    ],
+)
+def test_a_bad_price_is_refused(price: dict[str, float]) -> None:
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, model_prices={"m": price})
+
+
+def test_prices_are_read_as_json_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    text = '{"m": {"input": 1, "output": 2, "cache_read": 3}}'
+    monkeypatch.setenv("DRYDOCK_MODEL_PRICES", text)
+
+    assert Settings(_env_file=None).model_prices["m"].cache_read == 3

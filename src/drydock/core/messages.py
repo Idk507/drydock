@@ -187,6 +187,18 @@ class Message(FrozenModel):
 CACHE_READS_PER_TOKEN = 10
 
 
+class ModelPrice(FrozenModel):
+    """USD per million tokens."""
+
+    # Never negative: a bad price must not make recorded spend go down.
+    input: NonNegativeFloat
+    output: NonNegativeFloat
+    cache_read: NonNegativeFloat
+    cache_write: NonNegativeFloat  # the 5-minute cache write, which the Anthropic client uses
+    # Claude Haiku 5.5 costs more for a prompt over 100K tokens; the whole request is repriced.
+    long_prompt: "ModelPrice | None" = None
+
+
 class Usage(FrozenModel):
     """Token counts from one or more model calls. Cost is worked out in llm/pricing.py."""
 

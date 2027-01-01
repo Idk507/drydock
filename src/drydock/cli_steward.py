@@ -15,7 +15,7 @@ from contextlib import asynccontextmanager, suppress
 from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Annotated, Never, cast, get_args
+from typing import Annotated, Literal, Never, cast, get_args
 
 import structlog
 import typer
@@ -31,6 +31,7 @@ from drydock.agents.steward import (
     actions,
     may_command,
 )
+from drydock.cli_memory import open_memory
 from drydock.config import ConfigError, Settings
 from drydock.core.hooks import default_hooks
 from drydock.core.subagent import MeteredSpawner
@@ -86,7 +87,17 @@ def _configure_logging(level: str, secrets: tuple[str, ...]) -> None:
 class _Run:
     """What both commands set up: settings, secrets, state and a metered spawner."""
 
-    def __init__(self, repo: str, image: str, *, push: bool) -> None:
+    def __init__(
+        self,
+        repo: str,
+        image: str,
+        *,
+        push: bool,
+        mode: Literal["pipeline", "solo"] = "pipeline",  # for fixes from issues
+        memory: bool = True,
+    ) -> None:
+        self.mode: Literal["pipeline", "solo"] = mode
+        self.memory = memory
         try:
             self.settings = Settings()
             client = create_client(self.settings)
@@ -192,6 +203,7 @@ class _Run:
     async def fix_issue(self, request: IssueRequested) -> tuple[IssueResult, str]:
         """One issue's fix, with its own budget, and what it cost."""
         spawner = self.spawner.fresh()
+        memory = open_memory(self.settings, self.repo, self.secrets) if self.memory else None
         async with (
             asyncio.timeout(self.settings.run_max_minutes * 60 + GRACE_S),
             GitHub(self.repo, self.settings.github_token) as github,
@@ -217,8 +229,19 @@ class _Run:
                 runs_dir=self.settings.runs_dir,
                 push=self.push,
                 secrets=self.secrets,
+                memory=memory,
+                mode=self.mode,
             )
         return result, cost_text(spawner.cost_usd, spawner.unpriced)
+
+
+ModeOption = Annotated[
+    Literal["pipeline", "solo"],
+    typer.Option(help="For a fix from an issue. solo: one agent, judged by the same checks"),
+]
+NoMemoryOption = Annotated[
+    bool, typer.Option("--no-memory", help="Neither use nor save what earlier runs learned")
+]
 
 
 def steward(
@@ -288,6 +311,8 @@ def steward_serve(
     assignee: Annotated[
         str, typer.Option(help="The bot account whose assignment starts a fix")
     ] = "",
+    mode: ModeOption = "pipeline",
+    no_memory: NoMemoryOption = False,
 ) -> None:
     """Receive GitHub webhooks and look after pull requests. See docs/GITHUB_APP.md."""
     try:
@@ -296,7 +321,7 @@ def steward_serve(
         from drydock.integrations.webhook_server import create_app
     except ImportError:
         _fail("the server needs the steward extra: uv sync --extra steward")
-    run = _Run(github, image, push=push)
+    run = _Run(github, image, push=push, mode=mode, memory=not no_memory)
     secret = run.settings.github_webhook_secret
     if secret is None:
         _fail("set GITHUB_WEBHOOK_SECRET: unsigned webhooks are never accepted")
@@ -371,6 +396,8 @@ def issue_event(
         str, typer.Option(help="The bot account whose assignment starts a fix")
     ] = "",
     image: Annotated[str, typer.Option(help=_IMAGE_HELP)] = "",
+    mode: ModeOption = "pipeline",
+    no_memory: NoMemoryOption = False,
 ) -> None:
     """Handle one `issues` or `issue_comment` event from a file, as in a GitHub Actions job.
     The file is believed as it is: only give one that GitHub wrote."""
@@ -386,7 +413,7 @@ def issue_event(
     if not isinstance(action, (IssueRequested, StopRequested)):
         typer.echo("Nothing to do.")
         return
-    run = _Run(github, image, push=push)
+    run = _Run(github, image, push=push, mode=mode, memory=not no_memory)
     if run.settings.github_token is None:
         _fail("set GITHUB_TOKEN: it is needed to check who asked")
 

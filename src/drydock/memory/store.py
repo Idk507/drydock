@@ -44,6 +44,7 @@ class MemoryStore:
                     "weight": old.weight,
                     "pr_url": record.pr_url or old.pr_url,
                     "outcome": record.outcome or old.outcome,
+                    "earlier_prs": tuple(dict.fromkeys((*old.earlier_prs, *record.earlier_prs))),
                 }
             )
         with self._open() as db:
@@ -97,13 +98,18 @@ class MemoryStore:
         weight_factor: float = 1.0,
         pr_url: str = "",
         outcome: Literal["", "merged", "closed"] = "",
+        read_pr: str = "",  # an earlier PR whose outcome this applies
     ) -> None:
+        earlier, known = record.earlier_prs, record.outcome
+        if pr_url and pr_url != record.pr_url:  # a new PR: its outcome is not known yet
+            earlier, known = record.unread_prs, ""
         weight = min(MAX_WEIGHT, max(MIN_WEIGHT, record.weight * weight_factor))
         changed = record.model_copy(
             update={
                 "weight": weight,
                 "pr_url": pr_url or record.pr_url,
-                "outcome": outcome or record.outcome,
+                "outcome": outcome or known,
+                "earlier_prs": tuple(url for url in earlier if url not in (pr_url, read_pr)),
             }
         )
         with self._open() as db:

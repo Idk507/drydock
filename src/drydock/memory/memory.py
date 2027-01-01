@@ -6,7 +6,7 @@ fenced data marked as a hint. A record whose files are all gone is left out.
 
 from collections.abc import Callable, Collection
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from drydock.core.untrusted import fenced
 from drydock.integrations.local_git import Checkout, GitError
@@ -117,14 +117,16 @@ class Memory:
     def outcome(self, url: str, *, merged: bool, comments: tuple[str, ...] = ()) -> None:
         """A person merged or closed the PR: trust its records more, or less, and keep what
         they wrote about it. Each PR counts once, so reading it again changes nothing."""
-        ours = [r for r in self.store.all(self.repo) if r.pr_url == url and not r.outcome]
+        ours = [r for r in self.store.all(self.repo) if url in r.unread_prs]
         if not ours:
             return
         for record in ours:
             factor = (MERGED if merged else CLOSED) if record.kind == "episode" else 1.0
-            self.store.update(
-                record, weight_factor=factor, outcome="merged" if merged else "closed"
-            )
+            if url == record.pr_url:
+                state: Literal["merged", "closed"] = "merged" if merged else "closed"
+                self.store.update(record, weight_factor=factor, outcome=state)
+            else:
+                self.store.update(record, weight_factor=factor, read_pr=url)
         paths = tuple(dict.fromkeys(path for r in ours for path in r.paths))
         for comment in comments:
             if comment.strip():

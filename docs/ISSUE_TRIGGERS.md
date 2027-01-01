@@ -33,7 +33,10 @@ none) and open the PR. It is always a draft and is never merged.
 
 ## Limits
 
-- Python with pytest or `unittest` only. No `--web`, plugins, MCP or cross-run memory here.
+- Python with pytest or `unittest` only. No `--web`, plugins or MCP here.
+- Memory across runs is used as in `drydock fix`, keyed to `owner/name` (`--no-memory` turns it off).
+  The Actions example does not keep `runs/memory.db` between jobs, so there it starts empty.
+- `--mode solo` on `steward-serve` or `issue-event` uses one agent instead of the pipeline.
 - An edit to the issue between the request and GitHub building the event is read.
 - The server keeps jobs in memory, and an interrupted fix still counts as an attempt.
 - Tested with a fake model and a fake GitHub only.
