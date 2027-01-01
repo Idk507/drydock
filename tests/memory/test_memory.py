@@ -188,3 +188,4 @@ def test_a_rejection_kept_from_the_fixer_is_not_remembered(tmp_path: Path) -> No
         hint="broad", ok=False, reason="it reaches into the test runner", diff="+x\n", private=True
     )
     assert store.remember("r1", "add is wrong", report(fix=None, attempts=(gamed,))) == 0
+    assert not store.fix_hints("add is wrong", ())
