@@ -247,11 +247,13 @@ class OpenShellSandbox(DockerSandbox):
                 "OpenShell can't cap the disk space of a sandbox (workspace_mb). Use the Docker "
                 "provider, or pass accept_disk_gap=True to check the size after each command only"
             )
-        archive = await pack_repo(repo, exclude)
+        withheld: set[str] = set()
+        archive = await pack_repo(repo, exclude, withheld)
         contents = await asyncio.to_thread(_contents, archive)
         sandbox = await cls._start(policy, runner)
         await sandbox._unpack(archive)
         sandbox._cache = dict(contents)
+        sandbox.withheld = frozenset(withheld)
         return sandbox
 
     @classmethod
@@ -494,4 +496,5 @@ class OpenShellSandbox(DockerSandbox):
             raise SandboxError("the workspace is too large to snapshot")
         copy = await self._start(self.policy, self._run)
         await copy._unpack(saved.stdout)
+        copy.withheld = self.withheld
         return copy

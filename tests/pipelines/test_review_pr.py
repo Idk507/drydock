@@ -497,3 +497,22 @@ async def test_only_a_shown_defect_stays_important(
 
     assert [f.severity for f in report.findings] == severities
     assert (report.rejected, report.complete) == (rejected, True)
+
+
+async def test_a_file_withheld_for_a_credential_does_not_resolve_its_finding() -> None:
+    first = await review_pr(
+        DIFF,
+        Repo({"calc.py": SOURCE}),
+        Scripted(
+            findings={"correctness": [finding("boom")]},
+            verdicts={"boom": "confirmed important"},
+        ),
+        depth="quick",
+    )
+    withheld = Repo({})
+    withheld.withheld = frozenset({"calc.py"})  # type: ignore[attr-defined]
+
+    second = await review_pr(DIFF, withheld, Scripted(), depth="quick", previous=first)
+
+    assert [f.path for f in second.carried] == ["calc.py"] and second.resolved == ()
+    assert second.problems == ("reviewers could not read calc.py (binary or too large?)",)

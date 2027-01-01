@@ -470,3 +470,14 @@ async def test_a_file_holding_a_credential_is_not_packed(tmp_path: Path) -> None
 
     with tarfile.open(fileobj=io.BytesIO(await pack_repo(tmp_path))) as archive:
         assert archive.getnames() == ["app.py"]
+
+
+async def test_the_sandbox_and_its_copies_name_the_files_left_out(tmp_path: Path) -> None:
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    key = "ghp_" + "Ab3dE6gH9jK2mN5pQ8sT1vW4"  # built here, so no key is committed
+    (tmp_path / "hosts.yml").write_text(f"oauth: {key}\n", encoding="utf-8")
+
+    sandbox = await DockerSandbox.create(tmp_path, runner=FakeDocker())
+
+    assert sandbox.withheld == {"hosts.yml"}
+    assert (await sandbox.snapshot()).withheld == {"hosts.yml"}

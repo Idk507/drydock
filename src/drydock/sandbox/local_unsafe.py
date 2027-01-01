@@ -45,6 +45,7 @@ class LocalUnsafeSandbox:
         self._max_file_bytes = max_file_bytes
         self._max_files = max_files
         self.truncated = False  # the last listing hit a cap, so files are missing from it
+        self.withheld: set[str] = set()  # listed files left out for their contents
 
     async def read_text(self, path: str) -> str:
         return await asyncio.to_thread(self._read, path)
@@ -100,6 +101,7 @@ class LocalUnsafeSandbox:
         found: list[str] = []
         visited = 0
         self.truncated = False
+        self.withheld = set()
         for folder, directories, files in self._root.walk():
             # Never enter linked folders: walk() skips symlinks but follows Windows junctions,
             # which can lead out of the repo or back into it.
@@ -127,6 +129,7 @@ class LocalUnsafeSandbox:
                     continue
                 if holds_credential(target.name, start):
                     _log.warning("left out, it seems to hold a credential: %s", redact(path))
+                    self.withheld.add(path)
                     continue
                 found.append(path)
                 if len(found) >= self._max_files:

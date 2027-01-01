@@ -130,7 +130,13 @@ async def review_pr(
 
     carried: list[ReviewFinding] = []
     resolved: list[ReviewFinding] = []
-    present = set(await sandbox.list_files()) if previous else set()
+    # Files left out of the sandbox for holding a credential are there, just not readable.
+    withheld: frozenset[str] = getattr(sandbox, "withheld", frozenset())
+
+    async def held() -> set[str]:
+        return {*await sandbox.list_files(), *withheld}
+
+    present = await held() if previous else set()
     renames = {f.old_path: f.path for f in files if f.old_path}
     for old in (*previous.findings, *previous.carried) if previous else ():
         path = renames.get(old.path, old.path)
@@ -164,7 +170,7 @@ async def review_pr(
         unchanged = diffed.status == "renamed" and not diffed.commentable
         # The sandbox never lists credential files, so their absence says nothing.
         renamed = diffed.status == "renamed" and not _holds_secrets(diffed)
-        if renamed and diffed.path not in await sandbox.list_files():
+        if renamed and diffed.path not in await held():
             problems.append(f"the repository doesn't hold this change: no {diffed.path}")
         hidden = diffed.status == "deleted" or _holds_secrets(diffed)
         if source is None and not (unchanged or hidden):
@@ -176,7 +182,7 @@ async def review_pr(
             for number, text in (*diffed.added, *diffed.context)
         ):
             problems.append(f"the repository doesn't hold this change: {diffed.path} differs")
-        if diffed.status == "deleted" and diffed.path in await sandbox.list_files():
+        if diffed.status == "deleted" and diffed.path in await held():
             problems.append(f"the repository doesn't hold this change: {diffed.path} exists")
 
     found = await _secret_findings(files, fingerprint, secrets)

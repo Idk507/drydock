@@ -213,10 +213,15 @@ class _Job:
     running: bool = True
 
 
-async def pack_repo(repo: Path, exclude: Sequence[Path] = ()) -> bytes:
-    """The repo as a tar, with the same files the read tools can see."""
+async def pack_repo(
+    repo: Path, exclude: Sequence[Path] = (), withheld: set[str] | None = None
+) -> bytes:
+    """The repo as a tar, with the same files the read tools can see. The names of files left out
+    for holding a credential are added to `withheld`."""
     source = LocalUnsafeSandbox(repo, exclude=exclude)
     names = await source.list_files()
+    if withheld is not None:
+        withheld.update(source.withheld)
     if source.truncated:
         # A partial copy would make tests fail for reasons that have nothing to do with the bug.
         raise SandboxError("the repo has too many files to copy into the sandbox")
@@ -257,6 +262,7 @@ class DockerSandbox:
         self.policy = policy
         self._run = runner
         self._closed = False
+        self.withheld: frozenset[str] = frozenset()  # in the repo, but never copied in
         self._exec_lock = asyncio.Lock()  # one command at a time: see `exec`
         # The workspace's files, so searching doesn't start a `docker exec` per file: as copied
         # in, then read again in one archive by the first listing after a change. Dropped as soon
@@ -276,12 +282,14 @@ class DockerSandbox:
         runner: Runner = run_docker,
         exclude: Sequence[Path] = (),
     ) -> "DockerSandbox":
-        archive = await pack_repo(repo, exclude)
+        withheld: set[str] = set()
+        archive = await pack_repo(repo, exclude, withheld)
         # Read before a container exists, so nothing can fail or be cancelled after the copy.
         contents = await asyncio.to_thread(_contents, archive)
         sandbox = await cls._start(policy or SandboxPolicy(), runner)
         await sandbox._unpack(archive)
         sandbox._cache = dict(contents)
+        sandbox.withheld = frozenset(withheld)
         return sandbox
 
     @classmethod
@@ -598,6 +606,7 @@ class DockerSandbox:
             raise SandboxError("the workspace is too large to snapshot")
         copy = await self._start(self.policy, self._run)
         await copy._unpack(saved.stdout)
+        copy.withheld = self.withheld
         return copy
 
     async def close(self) -> None:
