@@ -183,3 +183,35 @@ def test_a_standard_library_import_is_not_a_file_of_the_repo(tmp_path: Path) -> 
     with CodeGraph(":memory:") as graph:
         graph.build(tmp_path / "r")
         assert [x for x in graph.links() if x.kind in ("imports", "calls")] == []
+
+
+@pytest.mark.parametrize(
+    ("init", "target", "imported"),
+    [
+        ("def config():\n    pass\n", "p/__init__.py::config", "p/__init__.py"),
+        ("from .other import config\n", "p/other.py::config", "p/__init__.py"),
+        ("", "p/config.py::load", "p/config.py"),
+        ("from . import config\n", "p/config.py::load", "p/config.py"),
+    ],
+)
+def test_a_name_in_a_package_wins_over_a_submodule_of_the_same_name(
+    tmp_path: Path, init: str, target: str, imported: str
+) -> None:
+    """As Python does: `from p import config` takes `p.config` if `p` already has it."""
+    call = "config.load()" if target.endswith("load") else "config()"
+    write(
+        tmp_path / "r",
+        {
+            "p/__init__.py": init,
+            "p/config.py": "def load():\n    pass\n",
+            "p/other.py": "def config():\n    pass\n",
+            "a.py": f"from p import config\ndef use():\n    {call}\n",
+        },
+    )
+    with CodeGraph(":memory:") as graph:
+        graph.build(tmp_path / "r")
+        links = graph.links()
+
+    calls = edges([x for x in links if x.kind == "calls" and x.src.label == "a.py::use"])
+    assert calls == {("a.py::use", target, "exact")}
+    assert {x.dst.path for x in links if x.kind == "imports" and x.src.path == "a.py"} == {imported}

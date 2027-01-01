@@ -289,6 +289,7 @@ class AnthropicClient:
         self._models = dict(endpoint.models)  # our own copy: later changes can't reroute calls
         self._fallbacks = fallbacks
         self._windows = dict(endpoint.context_windows)
+        self.prices = dict(endpoint.prices)
         self._key = endpoint.api_key.get_secret_value() if endpoint.api_key else None
         if sdk is None:
             sdk = AsyncAnthropic(api_key=self._key, base_url=endpoint.base_url)

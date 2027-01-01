@@ -19,7 +19,7 @@ from drydock.core.skills import Skill, builtin_skills, catalog, select, skill_to
 from drydock.core.tools import Tool, ToolRegistry
 from drydock.core.trace import Tracer
 from drydock.llm.client import LLMClient
-from drydock.llm.pricing import CostLedger
+from drydock.llm.pricing import CostLedger, prices_of
 
 
 @dataclass(frozen=True)
@@ -48,7 +48,7 @@ class Spawner:
         """Run one child to completion with a new conversation."""
         assert self.hooks is not None  # set in __post_init__
         spec = self.caps.apply(spec)
-        ledger = ledger or CostLedger()
+        ledger = ledger or CostLedger(prices_of(self.client))
         if extra := self.extra_tools(spec.name):
             tools = tools.with_tools(*extra)
         if spec.skills:  # names and descriptions now, a body only if the child asks
@@ -129,7 +129,7 @@ class MeteredSpawner(Spawner):
             share = max(left_tokens // 2, min(left_tokens, MIN_SHARE_TOKENS))
             capped = min(spec.max_total_tokens, share)
             spec = spec.model_copy(update={"max_total_tokens": capped})
-        ledger = ledger or CostLedger()
+        ledger = ledger or CostLedger(prices_of(self.client))
         if capped is not None:
             self.reserved.append(capped)  # before the first await, so siblings see it
         try:

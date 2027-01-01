@@ -112,9 +112,6 @@ class _Resolver:
         """What the name an import binds stands for: files or definitions."""
         if item.name is None:
             return self.module(path, item.module, item.level)
-        submodule = f"{item.module}.{item.name}" if item.module else item.name
-        if found := self.module(path, submodule, item.level):
-            return found
         results: list[_Target] = []
         for source in self.module(path, item.module, item.level):
             for target in self.member(source.node[0], item.name, depth + 1, seen):
@@ -122,7 +119,13 @@ class _Resolver:
                 results.append(
                     _Target(target.node, confidence if target.confidence == "exact" else "guess")
                 )
-        return results
+        # As in Python: a name the package already has wins over its submodule of that name.
+        return results or self.submodule(path, item)
+
+    def submodule(self, path: str, item: Import) -> list[_Target]:
+        """The files `from module import name` means if `name` is a module."""
+        name = f"{item.module}.{item.name}" if item.module else str(item.name)
+        return self.module(path, name, item.level)
 
     def member(
         self, path: str, name: str, depth: int = 0, seen: set[Node] | None = None
@@ -269,14 +272,11 @@ class _Resolver:
                     for base in self.bases(node):
                         yield ("inherits", node, base.node), base.confidence
             for item in facts.imports:
+                # A definition of that name means the package was imported, not a submodule.
                 targets = (
                     []
-                    if item.name in (None, "*")
-                    else self.module(
-                        path,
-                        f"{item.module}.{item.name}" if item.module else str(item.name),
-                        item.level,
-                    )
+                    if item.name in (None, "*") or any(t.node[1] for t in self.bound(path, item))
+                    else self.submodule(path, item)
                 )
                 targets = targets or self.module(path, item.module, item.level)
                 for target in targets:

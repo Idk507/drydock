@@ -25,7 +25,7 @@ from drydock.integrations.github_api import (
     ReviewComment,
 )
 from drydock.integrations.safe_text import safe_markdown
-from drydock.llm.pricing import CostLedger
+from drydock.llm.pricing import CostLedger, prices_of
 from drydock.pipelines.fix_issue import FixReport
 from drydock.pipelines.review_pr import ReviewReport, render, scrubbed
 
@@ -60,7 +60,7 @@ async def describe_fix(
     means the template is used: a verified fix is never lost over its description."""
     if report.fix is None or report.repro is None:
         return None, 0.0
-    ledger = CostLedger()
+    ledger = CostLedger(prices_of(spawner.client))
     try:
 
         def clean(text: str) -> str:

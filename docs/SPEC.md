@@ -376,7 +376,8 @@ Steward rules ([steward_pr.py](../src/drydock/pipelines/steward_pr.py)):
 - Conflicts: git merges what it can. A model sees only conflicted files, at most 5.
 - A stop is checked again just before writing.
 
-Issue triggers ([issue_fix.py](../src/drydock/pipelines/issue_fix.py)) use the same pipeline as `fix`.
+Issue triggers ([issue_fix.py](../src/drydock/pipelines/issue_fix.py)) use the same pipeline as `fix`,
+with the repository's memory (keyed to `owner/name`) and, with `--mode solo`, the solo agent.
 The sender must have write access. Without `--push` nothing is written to GitHub. The same logic runs from a GitHub Actions job through `issue-event`
 ([example](examples/drydock-issue.yml)).
 
@@ -421,8 +422,9 @@ cap. So below 100k remaining, one child can take more than half. A hard stop fir
 
 **Token counting:** cache reads count as one tenth. Fresh input, output and cache writes count in full.
 
-**Money caveat:** prices exist only for Anthropic models ([pricing.py](../src/drydock/llm/pricing.py)).
-On other providers cost shows as "unknown", and the USD limits do nothing. Token and time limits still work.
+**Money caveat:** built-in prices exist only for Anthropic models ([pricing.py](../src/drydock/llm/pricing.py)).
+For others, set `DRYDOCK_MODEL_PRICES`. A model without a price shows as "unknown", and the USD limits
+do nothing for it. Token and time limits still work.
 
 Users can change limits through flags, `DRYDOCK_*` variables or `drydock.toml`. Nothing there can loosen the sandbox.
 
@@ -632,9 +634,10 @@ are unsupported (django, sympy, pytest), and the grading script is not the offic
 | Background jobs | Docker only, 4 at once. A snapshot is refused while one runs |
 | Network | Allowlist is not built in either backend |
 | MXC | Dropped. OpenShell replaced it |
-| Cost | Unpriced providers show "unknown", and USD limits do not apply |
+| Cost | A model without a built-in or user-given price shows "unknown", and USD limits do not apply. User prices are flat (no long-prompt tier) and matched on the model id the provider reports |
+| Memory in Actions | The issue workflow example does not keep `memory.db` between jobs |
 | Approvals | Observe mode only. The check run needs a GitHub App token |
-| Code graph | Built, not used by agents |
+| Code graph | Built, not used by agents. Module-level variables are not seen, so `from package import name` can link a submodule when `name` is a variable of the package |
 | Git tools | Built and tested, given to no agent. The sandbox does not copy `.git` |
 | Memory | The on/off effect has not been measured |
 

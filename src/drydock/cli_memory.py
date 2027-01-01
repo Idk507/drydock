@@ -32,8 +32,9 @@ memory_app = typer.Typer(
 )
 
 
-def open_memory(settings: Settings, repo: Path, secrets: Sequence[str]) -> Memory | None:
-    """The repository's memory, or None when `DRYDOCK_MEMORY` is off."""
+def open_memory(settings: Settings, repo: Path | str, secrets: Sequence[str]) -> Memory | None:
+    """The repository's memory, or None when `DRYDOCK_MEMORY` is off. `repo` is a checkout, or
+    `owner/name` where there is none."""
     if not settings.memory:
         return None
     return _memory(settings, repo, secrets)
@@ -51,11 +52,11 @@ def register_memory(app: typer.Typer) -> None:
     app.add_typer(memory_app, name="memory")
 
 
-def _memory(settings: Settings, repo: Path, secrets: Sequence[str]) -> Memory:
+def _memory(settings: Settings, repo: Path | str, secrets: Sequence[str]) -> Memory:
     known = tuple(secrets)
     return Memory(
         MemoryStore(settings.runs_dir / "memory.db"),
-        repo_key(repo),
+        repo if isinstance(repo, str) else repo_key(repo),
         lambda text: redact(text, known),
     )
 

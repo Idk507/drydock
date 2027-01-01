@@ -4,7 +4,7 @@ Prices are USD per million tokens, copied from Anthropic's pricing page
 (https://platform.claude.com/docs/en/about-claude/pricing) on 2026-12-09. They change, so
 check that page before trusting a number. Models not in the table (OpenAI, Hugging Face,
 local servers...) have no price here: they are reported as unpriced, never guessed at.
-Pass your own `prices` for them.
+Give your own in `DRYDOCK_MODEL_PRICES`; they reach the ledger through the client (`prices_of`).
 
 Known gap: a cost is counted from the reply we received. If an SDK retry followed a lost
 connection and the provider had already billed the first attempt, that usage is invisible to
@@ -14,24 +14,10 @@ us, so the real bill can be slightly higher than the ledger. Plan budgets with s
 import re
 from collections.abc import Mapping
 
-from pydantic import NonNegativeFloat
-
-from drydock.core.messages import FrozenModel, Usage
+from drydock.core.messages import ModelPrice, Usage
 from drydock.llm.client import LLMResponse
 
 PRICES_AS_OF = "2026-12-09"
-
-
-class ModelPrice(FrozenModel):
-    """USD per million tokens."""
-
-    # Never negative: a bad price must not make recorded spend go down.
-    input: NonNegativeFloat
-    output: NonNegativeFloat
-    cache_read: NonNegativeFloat
-    cache_write: NonNegativeFloat  # the 5-minute cache write, which the Anthropic client uses
-    # Claude Haiku 5.5 costs more for a prompt over 100K tokens; the whole request is repriced.
-    long_prompt: "ModelPrice | None" = None
 
 
 _LONG_PROMPT_TOKENS = 100_000
@@ -55,6 +41,11 @@ PRICES: Mapping[str, ModelPrice] = {
 }
 
 _DATE_SUFFIX = re.compile(r"-\d{8}$")  # "claude-opus-5-5-20260401" is the same model
+
+
+def prices_of(client: object) -> Mapping[str, ModelPrice]:
+    """The built-in prices, overridden by the ones the client was given by the user."""
+    return {**PRICES, **getattr(client, "prices", {})}
 
 
 def find_price(model: str, prices: Mapping[str, ModelPrice] = PRICES) -> ModelPrice | None:

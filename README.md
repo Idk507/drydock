@@ -222,6 +222,17 @@ max_usd = 5.0               # also max_total_tokens, max_output_tokens, max_outp
 
 Sandbox isolation (network, memory, processes, disk) cannot be changed here.
 
+### Prices for other models
+
+Only Anthropic models have built-in prices. For others, cost shows as "unknown" and the USD limits
+do nothing until you give prices, in USD per million tokens, keyed by the model id:
+
+```powershell
+$env:DRYDOCK_MODEL_PRICES='{"some-model": {"input": 1.0, "output": 2.0, "cache_read": 0.1}}'
+```
+
+Replace the example numbers with your provider's. `cache_write` is optional (default: the input price).
+
 ### Fix red tests
 
 ```powershell
@@ -313,7 +324,7 @@ minutes, so raise your host's MCP tool timeout (`MCP_TOOL_TIMEOUT` in Claude Cod
 
 ### Memory across runs
 
-`fix` and the MCP server remember, per repository, fixes that passed and approaches that did not,
+`fix`, fixes from issue triggers and the MCP server remember, per repository, fixes that passed and approaches that did not,
 in `memory.db` under `DRYDOCK_RUNS_DIR`. Later runs get them as fenced hints. `eval` never does.
 
 ```powershell
@@ -322,7 +333,7 @@ uv run drydock memory add "tests need the dev extra" --repo C:\path\to\repo
 uv run drydock memory sync --repo C:\path\to\repo     # learn from merged or closed PRs
 ```
 
-Turn it off with `fix --no-memory` or `DRYDOCK_MEMORY=false`.
+Turn it off with `--no-memory` (`fix`, `steward-serve`, `issue-event`) or `DRYDOCK_MEMORY=false`.
 
 ### Measure
 
