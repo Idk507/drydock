@@ -87,7 +87,10 @@ def ship(
     try:
         client = create_client(settings)
         policy = SandboxPolicy(
-            image=image, exec_timeout_s=settings.exec_timeout_s, lifetime_s=4 * 3600
+            image=image,
+            exec_timeout_s=settings.exec_timeout_s,
+            max_exec_timeout_s=settings.exec_max_timeout_s,
+            lifetime_s=4 * 3600,
         )
         run_id = new_run_id()
         tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)

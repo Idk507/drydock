@@ -167,6 +167,7 @@ async def fix_js_bug(tmp_path: Path, patch: str) -> tuple[FixReport, FakeLLMClie
             submit(matches_issue=True, reason="yes"),
             FakeLLMClient.tool_call("fs.write", path="src/math.js", content=patch),
             submit(rationale="fixed"),
+            *[submit(rationale="fixed")] * 3,  # the rounds after a rejected patch
         ]
     )
     sandbox = HostSandbox(source, scratch)

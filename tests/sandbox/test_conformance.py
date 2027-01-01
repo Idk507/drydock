@@ -20,6 +20,7 @@ from drydock.config import SandboxBackend
 from drydock.core.messages import ToolCall
 from drydock.core.tools import ToolRegistry
 from drydock.sandbox.base import ExecSandbox, SandboxError
+from drydock.sandbox.docker_provider import DockerSandbox
 from drydock.sandbox.openshell_provider import DISTRO
 from drydock.sandbox.policy import SandboxPolicy
 from drydock.sandbox.select import create_sandbox
@@ -469,3 +470,37 @@ async def test_agent_commands_import_a_src_layout(sandbox: ExecSandbox) -> None:
 
     assert tests.content.startswith("exit code 0"), tests.content
     assert script.content == "exit code 0"
+
+
+async def test_a_command_may_outlive_the_default_limit(tmp_path: Path) -> None:
+    box = await _create("docker", _project(tmp_path), SandboxPolicy(exec_timeout_s=2))
+    try:
+        result = await box.exec(["sleep", "4"], timeout_s=30)
+
+        assert (result.exit_code, result.timed_out) == (0, False)
+    finally:
+        await box.close()
+
+
+async def test_a_background_command_outlives_others_and_can_be_stopped(tmp_path: Path) -> None:
+    box = await _create("docker", _project(tmp_path), SandboxPolicy(exec_timeout_s=20))
+    assert isinstance(box, DockerSandbox)
+    try:
+        script = "import time\nprint('ready')\nwhile True: time.sleep(1)"
+        job = await box.start(["python", "-c", script])
+        # A foreground command's own leftovers still die, even one that left its session.
+        await box.exec(["sh", "-c", "setsid sleep 60 >/dev/null 2>&1 & sleep 60 >/dev/null &"])
+        status = await box.poll(job)
+        others = await box.exec(["sh", "-c", "cat /proc/[0-9]*/cmdline | tr '\\0' ' '"])
+
+        assert status.running and "ready" in status.output
+        assert "sleep 60" not in others.stdout
+        assert not (await box.stop(job)).running
+        after = await box.exec(["sh", "-c", "cat /proc/[0-9]*/cmdline | tr '\\0' ' '"])
+        assert "print('ready')" in others.stdout and "print('ready')" not in after.stdout
+        finished = await box.start(["sh", "-c", "echo done; exit 4"])
+        await box.exec(["sleep", "1"])
+        status = await box.poll(finished)
+        assert (status.running, status.exit_code, status.output) == (False, 4, "done\n")
+    finally:
+        await box.close()

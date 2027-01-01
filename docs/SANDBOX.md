@@ -76,6 +76,10 @@ Written and run against `openshell` 0.1.7, Docker compute driver, Windows 11 wit
 A hard disk cap would need a gateway change (`allow_driver_config`), which the provider does not
 make. A snapshot is a `tar` of `/workspace` into a second sandbox; `/tmp` is not carried over.
 
+Background commands (`shell.start`, `shell.poll`, `shell.stop`) are Docker-only: here every
+command ends by killing all other processes. Under Docker, while one runs, the cleanup after other
+commands spares only the sessions the background commands lead.
+
 ### 3.2 Choosing a backend
 
 Set `DRYDOCK_SANDBOX=openshell` (environment or Drydock's `.env`; the default is `docker`). Every

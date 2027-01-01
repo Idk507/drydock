@@ -137,6 +137,7 @@ def script(fix: str) -> list[LLMResponse]:
         submit(matches_issue=True, reason="yes"),
         FakeLLMClient.tool_call("fs.write", path="calc.py", content=fix),
         submit(rationale="fixed"),
+        *[submit(rationale="fixed")] * 3,  # the rounds after a rejected patch
     ]
 
 
