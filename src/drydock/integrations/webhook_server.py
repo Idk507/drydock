@@ -2,7 +2,8 @@
 
 A delivery is believed only if its HMAC-SHA256 signature matches, and is not even parsed before
 that. Jobs run one at a time in the background; `@drydock stop` is handled at once, so it takes
-effect while a job is running.
+effect while a job is running. An accepted job is saved until it ends, and run again after a
+restart.
 """
 
 import asyncio
@@ -10,11 +11,13 @@ import hashlib
 import hmac
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
+from typing import Annotated
 
 import structlog
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from pydantic import Field, JsonValue, TypeAdapter, ValidationError
 
 from drydock.agents.steward import (
     CiFailed,
@@ -26,6 +29,7 @@ from drydock.agents.steward import (
     actions,
     may_command,
 )
+from drydock.core.filelock import LockBusy, locked
 from drydock.core.trace import redact
 from drydock.integrations.github_api import GitHubError
 from drydock.pipelines.steward_pr import StewardState, pull_key
@@ -34,6 +38,10 @@ MAX_BODY_BYTES = 5_000_000
 MAX_QUEUED = 20
 
 _log = structlog.get_logger("drydock.webhook")
+_JOB: TypeAdapter[Job] = TypeAdapter(
+    Annotated[CiFailed | TaskRequested | IssueRequested, Field(discriminator="kind")]
+)
+_FREE_TEXT = ("log", "title", "body", "user")  # what someone could have pasted a key into
 
 
 def signature_matches(secret: str, body: bytes, header: str) -> bool:
@@ -69,13 +77,46 @@ def create_app(
         what = event.task if isinstance(event, TaskRequested) else "ci"
         return event.number, event.head_sha, what
 
-    async def work(event: Job) -> None:
+    def saved(event: Job) -> JsonValue:
+        """The job as written to disk, without secrets."""
+        data = event.model_dump(mode="json")
+        for name in _FREE_TEXT:
+            if name in data:
+                data[name] = redact(data[name], [secret, *secrets])
+        return data
+
+    def start(job_id: str, event: Job) -> None:
+        job = asyncio.create_task(work(job_id, event))
+        jobs.add(job)
+        job.add_done_callback(jobs.discard)
+        waiting.add(queued_as(event))
+
+    def restore() -> None:
+        for job_id, data in state.jobs(repo):
+            try:
+                event = _JOB.validate_python(data)
+            except ValidationError:
+                _log.error("saved_job_unreadable")
+                state.finish_job(job_id)
+                continue
+            if isinstance(event, IssueRequested) and triggers is None:
+                continue  # kept for a server that fixes issues
+            _log.info("job_restored", pull=event.number)
+            start(job_id, event)
+
+    async def work(job_id: str, event: Job) -> None:
         async with turn:
             # A later review on the same commit must be able to queue while this one runs.
             if isinstance(event, TaskRequested):
                 waiting.discard(queued_as(event))
+            if not state.start_job(job_id):
+                _log.error("job_dropped", pull=event.number, reason="it never finished")
+                waiting.discard(queued_as(event))
+                return
             try:
-                await run_job(event)
+                with state.job(job_id):
+                    await run_job(event)
+                state.finish_job(job_id)
             except Exception as error:  # one failed job must not stop the server
                 _log.error(
                     "job_failed",
@@ -83,13 +124,29 @@ def create_app(
                     error=type(error).__name__,
                     detail=redact(str(error), [secret, *secrets])[:500],
                 )
+                state.finish_job(job_id)  # it ran and failed: only a cut-off job runs again
             finally:
                 if isinstance(event, (CiFailed, IssueRequested)):
                     waiting.discard(queued_as(event))
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        yield
+        # Held while serving, so a second server does not run the same saved jobs.
+        name = f"{state.path.name}.{repo.casefold().replace('/', '_')}.server.lock"
+        with ExitStack() as held:
+            try:
+                held.enter_context(locked(state.path.with_name(name)))
+            except LockBusy:
+                why = "another server for this repository is running"
+                _log.warning("saved_jobs_left", reason=why)
+            else:
+                restore()
+            try:
+                yield
+            finally:
+                await cancel()
+
+    async def cancel() -> None:
         for job in jobs:
             job.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)
@@ -142,10 +199,7 @@ def create_app(
                     continue
                 if len(jobs) >= MAX_QUEUED:
                     raise HTTPException(503, "too many jobs waiting")
-                job = asyncio.create_task(work(action))
-                jobs.add(job)
-                job.add_done_callback(jobs.discard)
-                waiting.add(commit)
+                start(state.add_job(repo, saved(action)), action)
                 results.append("queued")
             else:
                 results.append(f"ignored: {action.reason}")

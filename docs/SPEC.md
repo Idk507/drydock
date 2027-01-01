@@ -276,7 +276,7 @@ stateDiagram-v2
     PR_OPENED --> [*]
 ```
 
-- `--resume` works from `REPRODUCED` or `FIXING`. It proves and judges the test again first. Run only one resume of a run at a time.
+- `--resume` works from `REPRODUCED` or `FIXING`. It proves and judges the test again first. A second process on the same run exits.
 - A run cut off by run limits or model errors while fixing stays at `FIXING`, so it can resume.
 - An incomplete review with nothing important leaves the run at `VERIFIED` and opens no PR.
 
@@ -348,7 +348,7 @@ flowchart TB
     SIG -->|"no"| R401["401"]
     SIG -->|"yes"| ACT["Code reads the event"]
     ACT -->|"stop comment from a writer"| STOP["Save stop at once"]
-    ACT -->|"failed check"| Q["Job queue in memory<br/>one at a time, max 20"]
+    ACT -->|"failed check"| Q["Job queue, saved to disk<br/>one at a time, max 20"]
     ACT -->|"review or review comment"| Q
     ACT -->|"PR opened or updated"| Q
     ACT -->|"label, assign or fix comment<br/>with --fix-issues"| Q
@@ -368,8 +368,8 @@ Steward rules ([steward_pr.py](../src/drydock/pipelines/steward_pr.py)):
 
 - No model decides what an event means. [steward.py](../src/drydock/agents/steward.py) is code only.
 - It refuses closed PRs, fork PRs, and any push to a default or base branch.
-- 3 attempts per PR and one per thing to do. Counted before work starts, so events cannot loop. The count is safe within one process only.
-- Queued jobs are not saved. A server restart loses them ([known limits](#72-known-limits)).
+- 3 attempts per PR and one per thing to do. Counted before work starts, so events cannot loop. A lock file keeps the count right across processes. A run stopped by the time limit is not counted, up to 2 per PR.
+- Accepted jobs are saved until they end and run again after a restart, at most 3 starts each ([known limits](#72-known-limits)).
 - `--task auto` takes conflicts first, then review comments, then CI.
 - CI fixing: the suite runs twice. Tests that fail both times are fixed. One-off failures are called flaky.
 - Review comments: only from people with write access. The check is "nothing that passed now fails".
@@ -622,9 +622,9 @@ are unsupported (django, sympy, pytest), and the grading script is not the offic
 | Secret files | Found by name and suffix only ([base.py](../src/drydock/sandbox/base.py)). A credential in any other file is copied into the sandbox, can be read by agents and so sent to the model provider |
 | Redaction | Covers Drydock's configured secrets and a fixed list of key shapes. Any other secret can reach agents and traces. Check a trace before sharing it |
 | Git hooks | `ship --push` runs `git push` on the host with your hooks and git settings. A hook can run code from the repository outside the sandbox |
-| Webhook jobs | Held in memory, but the delivery id is saved on receipt. A restart drops queued and running jobs, and a redelivery is ignored as a duplicate. A job cut off while running has already used its attempt |
-| Concurrent steward runs | Attempt claims are not locked across processes. Two processes on one PR can both start work and miss the attempt limit, and one can overwrite the other's saved state. Run one at a time |
-| Concurrent `--resume` | Runs are not locked. Two resumes of one run can overwrite each other's `state.json` or fail on the shared temporary file |
+| Webhook jobs | Saved jobs have secrets redacted, so a rerun sees the redacted text. A job is dropped after 3 starts, and a clean server stop counts as one. A crash between opening a PR and removing the job can run it again. A job saved with `--fix-issues` waits until the server runs with it again |
+| Locks | Lock files are for one machine. They are not reliable on a network share |
+| Time limit | Only a run that the limit stopped is given back, at most 2 per PR or issue. A run that ends in an error report from a model inside `fix` on an issue still counts |
 | Token shares | The 50k floor lets a child take more than half of what is left once less than 100k remains |
 | OpenShell | No disk cap. Only half the memory limit is RAM. Process limit is shared across uid 1000. No network allowlist. `/dev/shm` not writable. No background jobs. SWE-bench refuses it |
 | OpenShell timeouts | One timeout test failed (exit 137 not reported as timed out) and was not rerun |

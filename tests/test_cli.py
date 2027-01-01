@@ -10,7 +10,7 @@ from typer.testing import CliRunner
 
 from drydock import cli
 from drydock.agents.labeller import TriageSuggestion
-from drydock.core.blackboard import Stage
+from drydock.core.blackboard import Blackboard, Stage, run_lock
 from drydock.core.subagent import MeteredSpawner
 from drydock.core.trace import read_trace
 from drydock.eval.run import CaseResult
@@ -542,3 +542,36 @@ def test_fix_solo_mode_cannot_resume(repo: Path, monkeypatch: pytest.MonkeyPatch
     result = runner.invoke(cli.app, args)
 
     assert result.exit_code == 2 and "--resume" in result.output
+
+
+@pytest.mark.parametrize("busy", [True, False])
+def test_only_one_process_resumes_a_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, busy: bool
+) -> None:
+    use(monkeypatch, FakeLLMClient([]))
+    runs = tmp_path / "runs"
+    monkeypatch.setenv("DRYDOCK_RUNS_DIR", str(runs))
+    board = Blackboard.open(runs, "abc")
+    for stage in ("TRIAGED", "REPRODUCED"):
+        board.advance(stage)  # type: ignore[arg-type]
+    before = (runs / "abc" / "state.json").read_bytes()
+
+    async def pipeline(*args: object, **kwargs: object) -> FixReport:
+        return FixReport(stage="NEEDS_INFO", reason="it ran")
+
+    async def create(*args: object, **kwargs: object) -> _NoContainer:
+        return _NoContainer()
+
+    monkeypatch.setattr(cli.DockerSandbox, "create", create)
+    monkeypatch.setattr(cli, "fix_issue", pipeline)
+    args = [*_fix_args(tmp_path, "it breaks"), "--resume", "abc"]
+    if busy:
+        with run_lock(runs, "abc"):
+            result = runner.invoke(cli.app, args)
+        assert result.exit_code == 2 and "already working on run abc" in result.output
+        assert (runs / "abc" / "state.json").read_bytes() == before
+    else:
+        result = runner.invoke(cli.app, args)
+        assert "it ran" in result.output, result.output
+        with run_lock(runs, "abc"):  # released when the command ended
+            pass

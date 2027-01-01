@@ -1,5 +1,6 @@
 """From a triggered issue to a draft PR: fake GitHub, scripted model, no Docker."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -68,13 +69,18 @@ class World:
         yield Repo()
 
     async def run(
-        self, *, push: bool = True, replies: object = None, trigger: str = "comment"
+        self,
+        *,
+        push: bool = True,
+        replies: object = None,
+        trigger: str = "comment",
+        seconds: float = 60,
     ) -> IssueResult:
         spawner = MeteredSpawner(
             FakeLLMClient(CLEAN if replies is None else replies),  # type: ignore[arg-type]
             Tracer.for_run(self.tmp_path / "runs", "t"),
             max_usd=1,
-            max_seconds=60,
+            max_seconds=seconds,
             max_tokens=1_000_000,
         )
         return await fix_from_issue(
@@ -263,3 +269,32 @@ async def test_a_failed_first_comment_does_not_use_up_the_issue(world: World) ->
 
     world.hub.comment.side_effect = None
     assert (await world.run()).outcome == "PR_OPENED"
+
+
+@pytest.mark.parametrize("how", ["agents", "hard stop"])
+async def test_a_run_the_time_limit_stopped_is_not_counted_but_only_so_often(
+    world: World, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    async def slow(issue: str, sandbox: object, spawner: object, board: Blackboard) -> FixReport:
+        assert isinstance(spawner, MeteredSpawner)
+        if how == "hard stop":
+            await asyncio.sleep(60)
+        spawner.timed_out.append("reproducer")  # what a refused agent leaves behind
+        board.advance("NEEDS_INFO")
+        return FixReport(stage="NEEDS_INFO", reason="out of time")
+
+    monkeypatch.setattr(issue_fix, "fix_issue", slow)
+
+    async def once() -> str:
+        if how == "agents":
+            return (await world.run(trigger="label")).outcome
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(1):
+                await world.run(trigger="label", seconds=0.1)
+        return "NOT_FIXED"
+
+    for _ in range(3):  # the first, then the two that are given back
+        assert await once() == "NOT_FIXED"
+
+    again = await world.run(trigger="label", replies=[])
+    assert again.outcome == "SKIPPED" and "already tried" in again.reason
