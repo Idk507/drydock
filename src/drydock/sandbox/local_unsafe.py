@@ -2,17 +2,28 @@
 
 No command gives it to an agent: the Docker provider uses it to choose which files to copy into
 a container, and tests use it in place of one. It only reads, confines every path to the repo
-root and refuses secret files, but it is ordinary host code: nothing contains a bug in it.
+root and refuses secret files (by name, and by
+content: `holds_credential`), but it is ordinary host code: nothing contains a bug in it.
 """
 
 import asyncio
+import logging
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from drydock.sandbox.base import SKIPPED_DIRS, SandboxError, is_secret_path
+from drydock.core.trace import redact
+from drydock.sandbox.base import (
+    CHECKED_BYTES,
+    SKIPPED_DIRS,
+    SandboxError,
+    holds_credential,
+    is_secret_path,
+)
 
 MAX_FILE_BYTES = 1_000_000
 MAX_FILES = 20_000
+
+_log = logging.getLogger(__name__)
 
 
 class LocalUnsafeSandbox:
@@ -79,6 +90,8 @@ class LocalUnsafeSandbox:
             raise SandboxError(f"can't read {path!r}: {type(error).__name__}") from None
         if len(data) > self._max_file_bytes:
             raise SandboxError(f"{path!r} is larger than {self._max_file_bytes} bytes")
+        if holds_credential(target.name, data):
+            raise SandboxError(f"refused: {path!r} may hold secrets")
         if b"\0" in data:
             raise SandboxError(f"{path!r} looks binary")
         return data.decode("utf-8-sig", errors="replace")
@@ -107,8 +120,13 @@ class LocalUnsafeSandbox:
                     continue  # walk() lists a link to a folder among the files
                 path = (folder / name).relative_to(self._root).as_posix()
                 try:
-                    self._resolve(path)  # drops secrets and links that leave the repo
+                    target = self._resolve(path)  # drops secrets and links that leave the repo
+                    with target.open("rb") as handle:
+                        start = handle.read(CHECKED_BYTES)
                 except (SandboxError, OSError):
+                    continue
+                if holds_credential(target.name, start):
+                    _log.warning("left out, it seems to hold a credential: %s", redact(path))
                     continue
                 found.append(path)
                 if len(found) >= self._max_files:

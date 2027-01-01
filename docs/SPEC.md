@@ -97,7 +97,7 @@ The reproducer gets 3 tries. After that the run ends at `NEEDS_INFO`.
 
 **Gate 2: the fix** ([verify.py](../src/drydock/pipelines/verify.py))
 
-1. The diff is not empty. It is not checked that a source file is among the changed files.
+1. The diff is not empty, and changes at least one file that is not a test or a document.
 2. `ruff check` is clean on files that were clean before.
 3. The reproduction test itself is unchanged.
 4. Size is within budget: 5 files and 200 lines by default.
@@ -118,7 +118,7 @@ The review must be complete and have no important finding. The PR is always a dr
 |---|---|
 | Agents run repo code only in a sandbox. Exception: `ship --push` runs your git hooks on the host. `LocalUnsafe` is not isolation: no command gives it to an agent, and it only picks the files to copy | [sandbox/](../src/drydock/sandbox/), [local_git.py](../src/drydock/integrations/local_git.py) |
 | Sandbox has no network. A policy that cannot be enforced refuses to start | [policy.py](../src/drydock/sandbox/policy.py) |
-| Files with known credential names are never copied, read or listed. Other names are not detected. `.git` is not copied | [base.py](../src/drydock/sandbox/base.py) |
+| Files with known credential names are never copied, read or listed. Other files, except code, are left out and logged when their start holds a known key shape. `.git` is not copied | [base.py](../src/drydock/sandbox/base.py) |
 | Drydock's own keys and common key shapes are removed from tool results and traces. Other secrets are not detected | [trace.py](../src/drydock/core/trace.py), [hooks.py](../src/drydock/core/hooks.py) |
 | Outside text is fenced with a random tag | [untrusted.py](../src/drydock/core/untrusted.py) |
 | Only the Docs Researcher sees web results | [research.py](../src/drydock/tools/research.py) |
@@ -618,8 +618,8 @@ are unsupported (django, sympy, pytest), and the grading script is not the offic
 | Languages | Python only for proof and verification. The JS plugin reproduces through a pytest file that runs node |
 | Reproduction test | Must be a new file under a top-level `tests/` folder |
 | Forgery checks | Tests and code share a process. A determined patch could still lie. Read the diff |
-| Source change | `verify` requires a non-empty diff, not a source file. A patch that changes only other unprotected files can pass |
-| Secret files | Found by name and suffix only ([base.py](../src/drydock/sandbox/base.py)). A credential in any other file is copied into the sandbox, can be read by agents and so sent to the model provider |
+| Source change | `verify` rejects a patch of only tests and documents, so a documentation-only feature request is never `VERIFIED`. Any other file counts, whether or not the program uses it. Documents are: README, CHANGELOG, LICENSE and the like; non-Python files under `docs/`; Markdown and reStructuredText outside `src/` and `templates/` |
+| Secret files | Found by name, or by a known key shape or private key in the first 1 MB ([base.py](../src/drydock/sandbox/base.py)). Code (`.py`, `.js`, `.ts` and the like) is never left out, only redacted. Passwords and unknown key formats are not detected, and matches containing `example`, `fake` or `dummy` count as fakes. A file left out is missing from the sandbox, so tests that need it fail |
 | Redaction | Covers Drydock's configured secrets and a fixed list of key shapes. Any other secret can reach agents and traces. Check a trace before sharing it |
 | Git hooks | `ship --push` runs `git push` on the host with your hooks and git settings. A hook can run code from the repository outside the sandbox |
 | Webhook jobs | Held in memory, but the delivery id is saved on receipt. A restart drops queued and running jobs, and a redelivery is ignored as a duplicate. A job cut off while running has already used its attempt |

@@ -461,3 +461,12 @@ async def test_a_file_too_large_to_read_is_left_out_of_the_archive() -> None:
     assert await sandbox.list_files() == ["a.py", "big.bin"]  # still listed from what is kept
     with pytest.raises(SandboxError, match="larger than"):
         await sandbox.read_bytes("big.bin")
+
+
+async def test_a_file_holding_a_credential_is_not_packed(tmp_path: Path) -> None:
+    (tmp_path / "app.py").write_text("x = 1\n", encoding="utf-8")
+    key = "ghp_" + "Ab3dE6gH9jK2mN5pQ8sT1vW4"  # built here, so no key is committed
+    (tmp_path / "hosts.yml").write_text(f"oauth: {key}\n", encoding="utf-8")
+
+    with tarfile.open(fileobj=io.BytesIO(await pack_repo(tmp_path))) as archive:
+        assert archive.getnames() == ["app.py"]

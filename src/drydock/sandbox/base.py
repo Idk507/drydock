@@ -7,12 +7,14 @@ write, snapshot). Tools depend on this protocol, never on a provider, so swappin
 Every path crossing this boundary is relative to the repo root and uses `/`.
 """
 
+import re
 from collections.abc import Sequence
 from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 from typing import Protocol, runtime_checkable
 
 from drydock.core.messages import FrozenModel
+from drydock.core.trace import key_like
 
 # Never read or listed, by any provider: their contents would be sent to the LLM provider.
 _SECRET_NAMES = frozenset(
@@ -85,6 +87,35 @@ def is_secret_path(path: str) -> bool:
         or name in _SECRET_NAMES
         or name.endswith(_SECRET_SUFFIXES)
     )
+
+
+# A file's contents are checked too, for the key shapes redaction knows. Code is exempt: a module
+# that is missing breaks the target's tests, and redaction still covers what agents read of it.
+_CODE_SUFFIXES = (".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx")
+CHECKED_BYTES = 1_000_000  # only the start of a larger file is checked
+_FAKE_MARKS = ("example", "fake", "dummy")
+_MIN_PRIVATE_KEY = 64  # base64 characters: a header quoted on its own is not a key
+
+
+def _looks_real(match: str) -> bool:
+    """False for a key-shaped string that is plainly a placeholder or an ordinary name."""
+    if match.startswith("-----"):
+        body = re.sub(r"-----[^-]*-----|\\[rn]|[^A-Za-z0-9+/]", "", match)
+        return len(body) >= _MIN_PRIVATE_KEY
+    if any(mark in match.lower() for mark in _FAKE_MARKS):
+        return False
+    if len(set(match[-16:])) <= 3:  # xxxx..., 0000...
+        return False
+    # Lower-case words and dashes, such as a CSS class, are not a random key.
+    return any(c.isdigit() or c.isupper() for c in match)
+
+
+def holds_credential(path: str, data: bytes) -> bool:
+    """True for a file, other than code, whose start holds what looks like a real key."""
+    if path.lower().endswith(_CODE_SUFFIXES):
+        return False
+    text = data[:CHECKED_BYTES].decode("latin-1")  # any bytes; keys are ASCII
+    return any(_looks_real(match) for match in key_like(text))
 
 
 def relative_parts(path: str) -> tuple[str, ...]:

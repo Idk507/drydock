@@ -23,9 +23,17 @@ _KEY_SHAPES = re.compile(
     r"|github_pat_[A-Za-z0-9_]{20,}"
     r"|tvly-[A-Za-z0-9]{10,}"
     r"|\bhf_[A-Za-z0-9]{20,}"
-    r"|\bAKIA[0-9A-Z]{16}\b"  # AWS access key id
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"  # AWS access key id
     r"|\bAIza[0-9A-Za-z_-]{30,}"  # Google API key
-    r"|\bxox[baprs]-[0-9A-Za-z-]{10,}"  # Slack token
+    r"|\bxox[abeoprs]-[0-9A-Za-z-]{10,}"  # Slack token
+    r"|hooks\.slack\.com/services/T\w+/B\w+/\w{20,}"  # Slack webhook
+    r"|\bgsk_[A-Za-z0-9]{20,}"  # Groq
+    r"|\blsv2_(?:pt|sk)_[A-Za-z0-9_]{20,}"  # LangSmith
+    r"|\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}"  # Stripe
+    r"|\bglpat-[A-Za-z0-9_-]{20,}"  # GitLab
+    r"|\bnpm_[A-Za-z0-9]{36}"
+    r"|\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{20,}"
+    r"|\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{40,}"  # SendGrid
     # A private key is its header plus the base64 lines under it (plain, escaped in a string, or
     # in a diff). Stopping at the first line of anything else matters: a header quoted in code
     # must not hide the code after it.
