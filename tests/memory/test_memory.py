@@ -180,3 +180,12 @@ def test_attempts_of_a_run_cut_short_are_not_pitfalls(tmp_path: Path) -> None:
     memory(tmp_path).remember("run1", "bug", report(stage="FIXING", fix=None))
 
     assert memory(tmp_path).store.all("o/r") == []
+
+
+def test_a_rejection_kept_from_the_fixer_is_not_remembered(tmp_path: Path) -> None:
+    store = memory(tmp_path)
+    gamed = Attempt(
+        hint="broad", ok=False, reason="it reaches into the test runner", diff="+x\n", private=True
+    )
+    assert store.remember("r1", "add is wrong", report(fix=None, attempts=(gamed,))) == 0
+    assert not store.fix_hints("add is wrong", ())
