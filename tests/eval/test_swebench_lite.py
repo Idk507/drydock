@@ -257,3 +257,42 @@ def test_main_refuses_a_bad_dataset_before_reading_settings(
     args = [str(dataset), "--repos", str(tmp_path), "--report", str(tmp_path / "r.html")]
     assert swe.main(args) == 2
     assert "line 1" in capsys.readouterr().err
+
+
+async def test_solo_mode_is_graded_the_same_way_and_sees_no_hidden_information(
+    toy: tuple[Path, swe.Instance], tmp_path: Path
+) -> None:
+    repos, instance = toy
+
+    def call(name: str, **arguments: str) -> LLMResponse:
+        return FakeLLMClient.tool_call(name, **arguments)  # type: ignore[arg-type]
+
+    def submit(**fields: object) -> LLMResponse:
+        return FakeLLMClient.tool_call(SUBMIT_TOOL, **fields)  # type: ignore[arg-type]
+
+    client = FakeLLMClient(
+        [
+            submit(type="bug", severity="low", summary="s", is_actionable=True),
+            call("tests.write", path="tests/test_issue.py", content=REPRO),
+            call("submit.test", path="tests/test_issue.py", explanation="e"),
+            submit(matches_issue=True, reason="yes"),
+            call("fs.edit", path="calc.py", old="x + 2", new="x * 2"),
+            call("submit.patch", rationale="multiply"),
+            submit(rationale="done"),
+        ]
+    )
+
+    [result] = await swe.evaluate(
+        [instance],
+        repos,
+        images(tmp_path / "scratch"),
+        Spawner(client),
+        tmp_path / "runs",
+        mode="solo",
+    )
+
+    assert result.resolved, result.reason
+    assert result.stage == "VERIFIED" and client.remaining == 0
+    sent = "".join(r.model_dump_json() for r in client.requests)
+    for hidden in ("test_five", "not for the agents", instance.base_commit):
+        assert hidden not in sent
