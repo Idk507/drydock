@@ -93,6 +93,7 @@ class _Run:
             self.policy = SandboxPolicy(
                 image=image or BASE_IMAGE,
                 exec_timeout_s=self.settings.exec_timeout_s,
+                max_exec_timeout_s=self.settings.exec_max_timeout_s,
                 lifetime_s=4 * 3600,
             )
             GitHub(repo)  # refuses a bad name before anything starts

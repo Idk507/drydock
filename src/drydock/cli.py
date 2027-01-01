@@ -265,7 +265,10 @@ def fix(
         client = create_client(settings)
         # Whole test suites run in here, and several fixers take a while.
         policy = SandboxPolicy(
-            image=image, exec_timeout_s=settings.exec_timeout_s, lifetime_s=4 * 3600
+            image=image,
+            exec_timeout_s=settings.exec_timeout_s,
+            max_exec_timeout_s=settings.exec_max_timeout_s,
+            lifetime_s=4 * 3600,
         )
     except (ConfigError, ValidationError) as error:
         _fail(str(error))
@@ -520,7 +523,10 @@ def fix_ci_command(
         settings = Settings()
         client = create_client(settings)
         policy = SandboxPolicy(
-            image=image, exec_timeout_s=settings.exec_timeout_s, lifetime_s=4 * 3600
+            image=image,
+            exec_timeout_s=settings.exec_timeout_s,
+            max_exec_timeout_s=settings.exec_max_timeout_s,
+            lifetime_s=4 * 3600,
         )
     except (ConfigError, ValidationError) as error:
         _fail(str(error))
@@ -632,7 +638,10 @@ def review(
         settings = Settings()
         client = create_client(settings)
         policy = SandboxPolicy(
-            image=image, exec_timeout_s=settings.exec_timeout_s, lifetime_s=4 * 3600
+            image=image,
+            exec_timeout_s=settings.exec_timeout_s,
+            max_exec_timeout_s=settings.exec_max_timeout_s,
+            lifetime_s=4 * 3600,
         )
     except (ConfigError, ValidationError) as error:
         _fail(str(error))
@@ -891,7 +900,10 @@ def eval_command(
         settings = Settings()
         client = create_client(settings)
         policy = SandboxPolicy(
-            image=image, exec_timeout_s=settings.exec_timeout_s, lifetime_s=4 * 3600
+            image=image,
+            exec_timeout_s=settings.exec_timeout_s,
+            max_exec_timeout_s=settings.exec_max_timeout_s,
+            lifetime_s=4 * 3600,
         )
     except (ConfigError, ValidationError) as error:
         _fail(str(error))
@@ -964,7 +976,10 @@ def eval_review_command(
         settings = Settings()
         client = create_client(settings)
         policy = SandboxPolicy(
-            image=image, exec_timeout_s=settings.exec_timeout_s, lifetime_s=4 * 3600
+            image=image,
+            exec_timeout_s=settings.exec_timeout_s,
+            max_exec_timeout_s=settings.exec_max_timeout_s,
+            lifetime_s=4 * 3600,
         )
     except (ConfigError, ValidationError) as error:
         _fail(str(error))

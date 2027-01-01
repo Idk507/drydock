@@ -72,6 +72,7 @@ FILE_LIMITS = (
     "review_max_checks",
     "review_max_nits",
     "exec_timeout_s",
+    "exec_max_timeout_s",
     "steward_max_attempts",
     "run_max_usd",
     "run_max_minutes",
@@ -296,6 +297,10 @@ class Settings(BaseSettings):
     # One command in the sandbox; the ceiling is the sandbox policy's own.
     exec_timeout_s: float = Field(
         default=600, gt=0, le=3600, validation_alias="DRYDOCK_EXEC_TIMEOUT_S"
+    )
+    # The longest time limit an agent may give one of its own commands.
+    exec_max_timeout_s: float = Field(
+        default=1800, gt=0, le=3600, validation_alias="DRYDOCK_EXEC_MAX_TIMEOUT_S"
     )
     steward_max_attempts: PositiveInt = Field(
         default=3, validation_alias="DRYDOCK_STEWARD_MAX_ATTEMPTS"

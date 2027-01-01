@@ -19,11 +19,21 @@ class SandboxPolicy(FrozenModel):
     memory_mb: int = Field(default=1024, ge=64, le=16_384)
     cpus: float = Field(default=1.0, gt=0, le=16)
     max_processes: int = Field(default=256, ge=16, le=4096)
-    exec_timeout_s: float = Field(default=120.0, gt=0, le=3600)
+    exec_timeout_s: float = Field(default=120.0, gt=0, le=3600)  # unless a call asks otherwise
+    max_exec_timeout_s: float = Field(default=1800.0, gt=0, le=3600)  # the most it may ask for
     lifetime_s: int = Field(default=3600, ge=60, le=86_400)  # then the sandbox ends itself
     max_output_bytes: int = Field(default=5_000_000, ge=1_000, le=10_000_000)
     workspace_mb: int = Field(default=512, ge=16, le=8192)
     image: str = "drydock-sandbox"  # built from docker/sandbox.Dockerfile: Python, git, pytest
+
+    @property
+    def timeout_ceiling_s(self) -> float:
+        """Never below the default, so raising that alone is enough."""
+        return max(self.max_exec_timeout_s, self.exec_timeout_s)
+
+    def command_timeout(self, asked_s: float | None) -> float:
+        """The time limit for one command that asked for `asked_s`."""
+        return self.exec_timeout_s if asked_s is None else min(asked_s, self.timeout_ceiling_s)
 
     @model_validator(mode="after")
     def _hosts_match_network(self) -> Self:

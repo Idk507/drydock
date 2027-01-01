@@ -6,7 +6,8 @@ import pytest
 
 from drydock.core.messages import ToolCall
 from drydock.core.tools import ToolRegistry
-from drydock.sandbox.base import ExecResult
+from drydock.sandbox.base import ExecResult, JobStatus
+from drydock.sandbox.policy import SandboxPolicy
 from drydock.tools.shell import IMPORTABLE, shell_tools
 
 
@@ -91,3 +92,67 @@ async def test_one_test_path_may_be_given_as_a_string(paths: str) -> None:
 
     assert not result.is_error
     assert box.ran[0][-1] == "tests/test_a.py"
+
+
+class TimedSandbox(FakeSandbox):
+    supports_background = True
+    policy = SandboxPolicy(exec_timeout_s=60)
+
+    def __init__(self, result: ExecResult) -> None:
+        super().__init__(result)
+        self.asked: list[float | None] = []
+
+    async def exec(self, argv: Sequence[str], *, timeout_s: float | None = None) -> ExecResult:
+        self.asked.append(timeout_s)
+        return await super().exec(argv)
+
+    async def start(self, argv: Sequence[str]) -> str:
+        self.ran.append(list(argv))
+        return "bg1"
+
+    async def poll(self, job_id: str) -> JobStatus:
+        return JobStatus(id=job_id, running=True, output="ready\n")
+
+    async def stop(self, job_id: str) -> JobStatus:
+        return JobStatus(id=job_id, running=False, output="bye")
+
+
+@pytest.mark.parametrize("name", ["shell.run", "tests.run"])
+async def test_the_model_sets_the_timeout(name: str) -> None:
+    box = TimedSandbox(ExecResult(exit_code=0, stdout="", stderr=""))
+    arguments: dict[str, object] = {"argv": ["x"]} if name == "shell.run" else {}
+
+    await registry(box).run(call(name, timeout_s=900, **arguments))
+
+    assert box.asked == [900]
+
+
+async def test_a_timeout_suggests_longer_or_background() -> None:
+    box = TimedSandbox(ExecResult(exit_code=137, stdout="", stderr="", timed_out=True))
+
+    result = await registry(box).run(call("shell.run", argv=["x"]))
+
+    assert "after 60s" in result.content and "timeout_s (at most 1800)" in result.content
+    assert "shell.start" in result.content
+
+
+async def test_background_tools_start_poll_and_stop() -> None:
+    box = TimedSandbox(ExecResult(exit_code=0, stdout="", stderr=""))
+    tools = registry(box)
+
+    started = await tools.run(call("shell.start", argv=["serve"]))
+    polled = await tools.run(call("shell.poll", id="bg1"))
+    stopped = await tools.run(call("shell.stop", id="bg1"))
+
+    assert box.ran == [[*IMPORTABLE, "serve"]]
+    assert "bg1" in started.content
+    assert polled.content == "job bg1: running\n--- output ---\nready"
+    assert stopped.content == "job bg1: stopped\n--- output ---\nbye"
+
+
+async def test_a_destructive_background_command_is_blocked() -> None:
+    box = TimedSandbox(ExecResult(exit_code=0, stdout="", stderr=""))
+
+    result = await registry(box).run(call("shell.start", argv=["rm", "-rf", "/"]))
+
+    assert result.is_error and box.ran == []

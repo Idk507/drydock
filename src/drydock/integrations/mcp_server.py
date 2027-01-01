@@ -165,6 +165,7 @@ async def _run(
         policy = SandboxPolicy(
             image=image,
             exec_timeout_s=settings.exec_timeout_s,
+            max_exec_timeout_s=settings.exec_max_timeout_s,
             lifetime_s=int(min(seconds + GRACE_S + 300, 86_400)),
         )
 
