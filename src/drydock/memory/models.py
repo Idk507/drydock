@@ -26,7 +26,15 @@ class MemoryRecord(FrozenModel):
     run_id: str = ""
     pr_url: str = ""
     outcome: Literal["", "merged", "closed"] = ""  # of its PR, once read
+    # PRs of earlier runs with this same lesson, not read yet.
+    earlier_prs: tuple[str, ...] = ()
     created: str = ""
+
+    @property
+    def unread_prs(self) -> tuple[str, ...]:
+        """The PRs whose merge or closure has still to be applied to this record."""
+        latest = (self.pr_url,) if self.pr_url and not self.outcome else ()
+        return (*self.earlier_prs, *latest)
 
     @classmethod
     def create(

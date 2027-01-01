@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from drydock.core.messages import ToolCall
 from drydock.core.trace import REDACTED, Tracer, new_run_id, read_trace, redact
 
@@ -67,3 +69,31 @@ def test_a_private_key_is_removed_in_any_layout_without_eating_what_follows() ->
         assert cleaned.count("\n") == text.count("\n")
 
     assert "os.system(x)" in redact(f"m = '{begin}'\nos.system(x)\n")
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "ASIA",
+        "gsk_",
+        "lsv2_pt_",
+        "xoxe-",
+        "sk_live_",
+        "rk_live_",
+        "glpat-",
+        "npm_",
+        "pypi-AgEIcHlwaS5vcmc",
+        "hooks.slack.com/services/T0AB/B0CD/",
+    ],
+)
+def test_more_common_key_shapes_are_redacted(prefix: str) -> None:
+    # Built here, so the repository's own secret check sees no key.
+    key = prefix + ("Q7" * 30)[: 16 if prefix == "ASIA" else 36]
+
+    assert redact(f"a {key} b") == f"a {REDACTED} b"
+
+
+def test_a_send_grid_key_is_redacted() -> None:
+    key = ".".join(("SG", "Q7" * 11, "Q7" * 21))
+
+    assert redact(f"a {key} b") == f"a {REDACTED} b"

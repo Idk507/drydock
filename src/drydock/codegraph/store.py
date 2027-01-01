@@ -18,7 +18,7 @@ from drydock.codegraph.resolve import is_test_path, resolve
 from drydock.codegraph.scan import scan_repo
 
 # Change it when parsing or resolving changes, so old stores are rebuilt.
-VERSION = "2"
+VERSION = "3"
 # How many calls away a test may be from what it reaches.
 MAX_TEST_DEPTH = 4
 

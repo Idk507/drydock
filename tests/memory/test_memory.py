@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from drydock.agents.explorer import Candidate
 from drydock.agents.localizer import Localization
 from drydock.agents.triage import TriageReport
@@ -189,3 +191,24 @@ def test_a_rejection_kept_from_the_fixer_is_not_remembered(tmp_path: Path) -> No
     )
     assert store.remember("r1", "add is wrong", report(fix=None, attempts=(gamed,))) == 0
     assert not store.fix_hints("add is wrong", ())
+
+
+@pytest.mark.parametrize("first_read", [False, True])
+def test_a_lesson_learned_by_two_runs_hears_of_both_their_prs(
+    tmp_path: Path, first_read: bool
+) -> None:
+    known = memory(tmp_path)
+    known.store.add(record(kind="episode", run_id="one"))
+    known.attach_pr("one", "u/1")
+    if first_read:
+        known.outcome("u/1", merged=True)
+
+    known.store.add(record(kind="episode", run_id="two"))
+    known.attach_pr("two", "u/2")
+    if not first_read:
+        known.outcome("u/1", merged=True)
+    known.outcome("u/2", merged=True)
+    known.outcome("u/1", merged=True)  # read again: counts once
+
+    [found] = known.store.all(known.repo)
+    assert (found.weight, found.unread_prs) == (4.0, ())

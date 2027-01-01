@@ -27,10 +27,11 @@ from drydock.sandbox.base import (
     ExecResult,
     JobStatus,
     SandboxError,
+    holds_credential,
     is_secret_path,
     relative_parts,
 )
-from drydock.sandbox.local_unsafe import LocalUnsafeSandbox
+from drydock.sandbox.local_unsafe import LocalUnsafeSandbox, warn_withheld
 from drydock.sandbox.policy import SandboxPolicy
 
 WORKSPACE = "/workspace"
@@ -213,10 +214,15 @@ class _Job:
     running: bool = True
 
 
-async def pack_repo(repo: Path, exclude: Sequence[Path] = ()) -> bytes:
-    """The repo as a tar, with the same files the read tools can see."""
+async def pack_repo(
+    repo: Path, exclude: Sequence[Path] = (), withheld: set[str] | None = None
+) -> bytes:
+    """The repo as a tar, with the same files the read tools can see. The names of files left out
+    for holding a credential are added to `withheld`."""
     source = LocalUnsafeSandbox(repo, exclude=exclude)
     names = await source.list_files()
+    if withheld is not None:
+        withheld.update(source.withheld)
     if source.truncated:
         # A partial copy would make tests fail for reasons that have nothing to do with the bug.
         raise SandboxError("the repo has too many files to copy into the sandbox")
@@ -226,10 +232,20 @@ async def pack_repo(repo: Path, exclude: Sequence[Path] = ()) -> bytes:
         total = 0
         with tarfile.open(fileobj=buffer, mode="w") as archive:
             for name in names:
-                # Checked before reading, so a huge file is never pulled into memory.
-                if total + (repo / name).stat().st_size > MAX_COPY_BYTES:
-                    raise SandboxError(f"the repo is larger than {MAX_COPY_BYTES} bytes")
-                data = (repo / name).read_bytes()
+                try:
+                    # Checked before reading, so a huge file is never pulled into memory.
+                    if total + (repo / name).stat().st_size > MAX_COPY_BYTES:
+                        raise SandboxError(f"the repo is larger than {MAX_COPY_BYTES} bytes")
+                    data = (repo / name).read_bytes()
+                except OSError as error:
+                    why = type(error).__name__
+                    raise SandboxError(f"can't copy {name!r}: {why}") from None
+                # The very bytes that go in: the listing saw only a start, and an earlier one.
+                if holds_credential(name, data):
+                    warn_withheld(name)
+                    if withheld is not None:
+                        withheld.add(name)
+                    continue
                 total += len(data)
                 entry = tarfile.TarInfo(name)
                 entry.size = len(data)
@@ -257,6 +273,7 @@ class DockerSandbox:
         self.policy = policy
         self._run = runner
         self._closed = False
+        self.withheld: frozenset[str] = frozenset()  # in the repo, but never copied in
         self._exec_lock = asyncio.Lock()  # one command at a time: see `exec`
         # The workspace's files, so searching doesn't start a `docker exec` per file: as copied
         # in, then read again in one archive by the first listing after a change. Dropped as soon
@@ -276,12 +293,14 @@ class DockerSandbox:
         runner: Runner = run_docker,
         exclude: Sequence[Path] = (),
     ) -> "DockerSandbox":
-        archive = await pack_repo(repo, exclude)
+        withheld: set[str] = set()
+        archive = await pack_repo(repo, exclude, withheld)
         # Read before a container exists, so nothing can fail or be cancelled after the copy.
         contents = await asyncio.to_thread(_contents, archive)
         sandbox = await cls._start(policy or SandboxPolicy(), runner)
         await sandbox._unpack(archive)
         sandbox._cache = dict(contents)
+        sandbox.withheld = frozenset(withheld)
         return sandbox
 
     @classmethod
@@ -598,6 +617,7 @@ class DockerSandbox:
             raise SandboxError("the workspace is too large to snapshot")
         copy = await self._start(self.policy, self._run)
         await copy._unpack(saved.stdout)
+        copy.withheld = self.withheld
         return copy
 
     async def close(self) -> None:

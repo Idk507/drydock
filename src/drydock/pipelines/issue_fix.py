@@ -6,6 +6,7 @@ code. Without `push`, nothing is written to GitHub and the patch is only saved.
 """
 
 import asyncio
+import sqlite3
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from hashlib import sha256
@@ -25,9 +26,11 @@ from drydock.integrations.github_api import (
     Issue,
 )
 from drydock.integrations.safe_text import safe_markdown
+from drydock.memory.memory import Memory
 from drydock.pipelines.fix_issue import FixReport, fix_issue
 from drydock.pipelines.publish import describe_fix, issue_text, open_fix_pr
 from drydock.pipelines.review_fix import FixReview, pr_opened, review_fix
+from drydock.pipelines.solo import solve_issue
 from drydock.pipelines.steward_pr import REFUSED, STOPPED, StewardState, pull_key
 from drydock.pipelines.verify import unified
 from drydock.sandbox.base import ExecSandbox
@@ -55,10 +58,13 @@ async def fix_from_issue(
     runs_dir: Path,
     push: bool,
     secrets: tuple[str, ...] = (),
+    memory: Memory | None = None,
+    mode: Literal["pipeline", "solo"] = "pipeline",
 ) -> IssueResult:
+    """`memory` must be the one of `github.repo`."""
     number = request.number
     key = pull_key(github.repo, number)
-    mode = "issue-push" if push else "issue-dry"
+    claim = "issue-push" if push else "issue-dry"
 
     async def say(text: str) -> None:
         if push:
@@ -68,7 +74,7 @@ async def fix_from_issue(
     def give_back_if_timed_out() -> None:
         # The time limit is no verdict on the issue: adding the label again should work (capped).
         if isinstance(spawner, MeteredSpawner) and spawner.timed_out:
-            state.run_failed(key, what, mode)
+            state.run_failed(key, what, claim)
 
     if state.stopped(key):
         return IssueResult(outcome="SKIPPED", reason=STOPPED)
@@ -87,7 +93,7 @@ async def fix_from_issue(
     issue = Issue(number=number, title=request.title, body=request.body)
     text = issue_text(issue, [c for c in comments if not c.body.startswith(MARKER)])
     what = sha256(text.encode()).hexdigest()
-    refused = _about_issue(state.claim(key, what, mode))
+    refused = _about_issue(state.claim(key, what, claim))
     if refused:
         # A label and an assignment often arrive together: only a typed command gets a reply.
         if request.trigger == "comment":
@@ -108,7 +114,8 @@ async def fix_from_issue(
                 # For the review: taken before any agent can change the code.
                 kept = await sandbox.snapshot() if push else None
                 try:
-                    report = await fix_issue(text, sandbox, spawner, board)
+                    solve = solve_issue if mode == "solo" else fix_issue
+                    report = await solve(text, sandbox, spawner, board, memory=memory)
                     patch = _save(runs_dir / run_id, report, run_id)
                     if report.stage != "VERIFIED" or report.fix is None:
                         give_back_if_timed_out()
@@ -150,16 +157,22 @@ async def fix_from_issue(
                 secrets=secrets,
                 description=description,
             )
+            # At once: the reply below can fail, and `memory sync` needs to know the PR.
+            if memory is not None:
+                try:
+                    memory.attach_pr(run_id, pr.url)
+                except (sqlite3.Error, OSError, ValueError) as error:
+                    spawner.tracer.event("memory_failed", error=redact(str(error), secrets))
         except asyncio.CancelledError:
             # The hard stop at the time limit cancels the whole run.
             if not publishing and isinstance(spawner, MeteredSpawner) and spawner.time_is_up:
-                state.run_failed(key, what, mode)
+                state.run_failed(key, what, claim)
             raise
         except Exception as error:
             # Docker, the model or GitHub failed: adding the label again should work (capped).
             # Once publishing, only a clear refusal shows that no pull request was opened.
             if not publishing or (isinstance(error, GitHubError) and error.status in REFUSED):
-                state.run_failed(key, what, mode)
+                state.run_failed(key, what, claim)
             # Only the kind of error: its text may quote code or output.
             try:
                 await say(

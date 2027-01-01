@@ -33,7 +33,10 @@ none) and open the PR. It is always a draft and is never merged.
 
 ## Limits
 
-- Python with pytest or `unittest` only. No `--web`, plugins, MCP or cross-run memory here.
+- Python with pytest or `unittest` only. No `--web`, plugins or MCP here.
+- Memory across runs is used as in `drydock fix`, keyed to `owner/name` (`--no-memory` turns it off).
+  The Actions example does not keep `runs/memory.db` between jobs, so there it starts empty.
+- `--mode solo` on `steward-serve` or `issue-event` uses one agent instead of the pipeline.
 - An edit to the issue between the request and GitHub building the event is read.
 - The server saves an accepted job until it ends and runs it again after a restart, at most 3 starts. The requester's write access is checked again first. A job that has begun publishing its pull request is not run again: if none appeared, change the issue or add a comment, then ask again.
 - Tested with a fake model and a fake GitHub only.

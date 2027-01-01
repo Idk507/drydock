@@ -4,7 +4,8 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from unittest.mock import AsyncMock
+from typing import Any
+from unittest.mock import ANY, AsyncMock, Mock
 
 import pytest
 
@@ -42,6 +43,8 @@ class World:
         self.stage: Stage = "VERIFIED"
         self.during: str = ""  # a comment that arrives while the fix runs
         self.checkouts: list[str] = []
+        self.memories: list[object] = []
+        self.solo: list[str] = []  # the text of each solo run
         self.hub = AsyncMock()
         self.hub.repo = "o/r"
         self.hub.issue.return_value = Issue(number=7, title="edited", body="edited later")
@@ -51,11 +54,31 @@ class World:
         self.hub.branch_tip.return_value = "a" * 40
         self.hub.open_draft_pr.return_value = PullRequest(number=9, url=URL)
         monkeypatch.setattr(issue_fix, "fix_issue", self.pipeline)
+        monkeypatch.setattr(issue_fix, "solve_issue", self.solve)
+
+    async def solve(
+        self,
+        issue: str,
+        sandbox: object,
+        spawner: object,
+        board: Blackboard,
+        *,
+        memory: object = None,
+    ) -> FixReport:
+        self.solo.append(issue)
+        return await self.pipeline(issue, sandbox, spawner, board, memory=memory)
 
     async def pipeline(
-        self, issue: str, sandbox: object, spawner: object, board: Blackboard
+        self,
+        issue: str,
+        sandbox: object,
+        spawner: object,
+        board: Blackboard,
+        *,
+        memory: object = None,
     ) -> FixReport:
         self.issues.append(issue)
+        self.memories.append(memory)
         if self.during:
             self.hub.comments.return_value = [Comment(body=self.during, user="amy")]
         stages: tuple[Stage, ...] = ("TRIAGED", "EXPLORED", "LOCALIZED", "REPRODUCED", "FIXING")
@@ -77,6 +100,7 @@ class World:
         replies: object = None,
         trigger: str = "comment",
         seconds: float = 60,
+        **options: Any,
     ) -> IssueResult:
         spawner = MeteredSpawner(
             FakeLLMClient(CLEAN if replies is None else replies),  # type: ignore[arg-type]
@@ -93,6 +117,7 @@ class World:
             state=self.state,
             runs_dir=self.tmp_path / "runs",
             push=push,
+            **options,
         )
 
     def posted(self) -> list[str]:
@@ -173,7 +198,7 @@ async def test_a_key_cut_by_the_length_limit_is_not_posted(
     key = "ghp_" + "a" * 36  # secret-scan: allow
     reason = "x" * (issue_fix.MAX_REASON - 10) + " " + key
 
-    async def leaky(*args: object) -> FixReport:
+    async def leaky(*args: object, **kwargs: object) -> FixReport:
         board = args[3]
         assert isinstance(board, Blackboard)
         board.advance("TRIAGED")
@@ -238,7 +263,7 @@ async def test_a_closed_issue_is_left_alone(world: World) -> None:
 async def test_a_crash_is_reported_on_the_issue(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def boom(*args: object) -> FixReport:
+    async def boom(*args: object, **kwargs: object) -> FixReport:
         raise SandboxError("secret detail")
 
     monkeypatch.setattr(issue_fix, "fix_issue", boom)
@@ -277,7 +302,9 @@ async def test_a_failed_first_comment_does_not_use_up_the_issue(world: World) ->
 async def test_a_run_the_time_limit_stopped_is_not_counted_but_only_so_often(
     world: World, monkeypatch: pytest.MonkeyPatch, how: str
 ) -> None:
-    async def slow(issue: str, sandbox: object, spawner: object, board: Blackboard) -> FixReport:
+    async def slow(
+        issue: str, sandbox: object, spawner: object, board: Blackboard, **kwargs: object
+    ) -> FixReport:
         assert isinstance(spawner, MeteredSpawner)
         if how == "hard stop":
             await asyncio.sleep(60)
@@ -349,3 +376,23 @@ async def test_a_refused_pull_request_is_given_back(world: World) -> None:
 
     world.hub.open_draft_pr.side_effect = None
     assert (await world.run(trigger="label")).outcome == "PR_OPENED"
+
+
+@pytest.mark.parametrize("mode", ["pipeline", "solo"])
+async def test_the_memory_and_mode_asked_for_reach_the_fix(world: World, mode: str) -> None:
+    memory = object()
+
+    await world.run(push=False, replies=[], memory=memory, mode=mode)
+
+    assert world.memories == [memory]
+    assert len(world.solo) == (mode == "solo")
+
+
+async def test_the_pr_is_remembered_even_if_the_last_reply_fails(world: World) -> None:
+    memory = Mock()
+    world.hub.comment.side_effect = [None, GitHubError("down")]
+
+    with pytest.raises(GitHubError):
+        await world.run(memory=memory)
+
+    memory.attach_pr.assert_called_once_with(ANY, URL)

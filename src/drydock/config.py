@@ -17,7 +17,7 @@ import os
 import tomllib
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal, NamedTuple
+from typing import Annotated, Any, Literal, NamedTuple
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -33,6 +33,7 @@ from pydantic import (
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 from drydock.core.caps import AgentCaps, Caps, check_agent_names
+from drydock.core.messages import FrozenModel, ModelPrice
 
 # src/drydock/config.py -> the checkout root, where `.env.example` lives.
 DRYDOCK_ROOT = Path(__file__).resolve().parents[2]
@@ -214,6 +215,24 @@ PRESETS: dict[LLMProvider, _Preset] = {
 }
 
 
+Price = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+
+
+class CustomPrice(FrozenModel):
+    """A price the user gives for one model: USD per million tokens."""
+
+    input: Price
+    output: Price
+    cache_read: Price
+    cache_write: Price | None = None  # not given: a cache write costs as input
+
+    def model_price(self) -> ModelPrice:
+        write = self.input if self.cache_write is None else self.cache_write
+        return ModelPrice(
+            input=self.input, output=self.output, cache_read=self.cache_read, cache_write=write
+        )
+
+
 class LLMEndpoint(BaseModel):
     """Everything an LLM client needs to connect. Built by `Settings.llm_endpoint()`."""
 
@@ -225,6 +244,7 @@ class LLMEndpoint(BaseModel):
     api_key: SecretStr | None
     models: dict[ModelTier, str]  # every tier is present (checked below); clients copy it
     context_windows: dict[ModelTier, PositiveInt] = Field(default_factory=dict)  # tokens
+    prices: dict[str, ModelPrice] = Field(default_factory=dict)  # the user's, by model id
 
     @field_validator("models")
     @classmethod
@@ -272,6 +292,10 @@ class Settings(BaseSettings):
     context_window: PositiveInt = Field(default=128_000, validation_alias="DRYDOCK_CONTEXT_WINDOW")
     context_windows: dict[str, PositiveInt] = Field(
         default_factory=dict, validation_alias="DRYDOCK_CONTEXT_WINDOWS"
+    )
+    # USD prices by model id (JSON), for models without a built-in one, or to replace one.
+    model_prices: dict[str, CustomPrice] = Field(
+        default_factory=dict, validation_alias="DRYDOCK_MODEL_PRICES"
     )
     # Claude's safety classifiers can decline a request; with this on, the API re-runs a declined
     # request on another model server-side (only for models that support it).
@@ -422,6 +446,7 @@ class Settings(BaseSettings):
                 tier: self.context_windows.get(model, self.context_window)
                 for tier, model in models.items()
             },
+            prices={model: price.model_price() for model, price in self.model_prices.items()},
         )
 
 

@@ -254,6 +254,7 @@ class OpenAICompatClient:
             )
         self._provider = endpoint.provider
         self._windows = dict(endpoint.context_windows)
+        self.prices = dict(endpoint.prices)
         self._models = dict(endpoint.models)  # our own copy: later changes can't reroute calls
         self._key = endpoint.api_key.get_secret_value() if endpoint.api_key else None
         if sdk is None:

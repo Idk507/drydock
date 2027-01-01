@@ -97,7 +97,7 @@ The reproducer gets 3 tries. After that the run ends at `NEEDS_INFO`.
 
 **Gate 2: the fix** ([verify.py](../src/drydock/pipelines/verify.py))
 
-1. The diff is not empty. It is not checked that a source file is among the changed files.
+1. The diff is not empty, and changes at least one file that is not a test or a document.
 2. `ruff check` is clean on files that were clean before.
 3. The reproduction test itself is unchanged.
 4. Size is within budget: 5 files and 200 lines by default.
@@ -118,7 +118,7 @@ The review must be complete and have no important finding. The PR is always a dr
 |---|---|
 | Agents run repo code only in a sandbox. Exception: `ship --push` runs your git hooks on the host. `LocalUnsafe` is not isolation: no command gives it to an agent, and it only picks the files to copy | [sandbox/](../src/drydock/sandbox/), [local_git.py](../src/drydock/integrations/local_git.py) |
 | Sandbox has no network. A policy that cannot be enforced refuses to start | [policy.py](../src/drydock/sandbox/policy.py) |
-| Files with known credential names are never copied, read or listed. Other names are not detected. `.git` is not copied | [base.py](../src/drydock/sandbox/base.py) |
+| Files with known credential names are never copied, read or listed. Other files, except code, are left out and logged when their start holds a known key shape. `.git` is not copied | [base.py](../src/drydock/sandbox/base.py) |
 | Drydock's own keys and common key shapes are removed from tool results and traces. Other secrets are not detected | [trace.py](../src/drydock/core/trace.py), [hooks.py](../src/drydock/core/hooks.py) |
 | Outside text is fenced with a random tag | [untrusted.py](../src/drydock/core/untrusted.py) |
 | Only the Docs Researcher sees web results | [research.py](../src/drydock/tools/research.py) |
@@ -376,7 +376,8 @@ Steward rules ([steward_pr.py](../src/drydock/pipelines/steward_pr.py)):
 - Conflicts: git merges what it can. A model sees only conflicted files, at most 5.
 - A stop is checked again just before writing.
 
-Issue triggers ([issue_fix.py](../src/drydock/pipelines/issue_fix.py)) use the same pipeline as `fix`.
+Issue triggers ([issue_fix.py](../src/drydock/pipelines/issue_fix.py)) use the same pipeline as `fix`,
+with the repository's memory (keyed to `owner/name`) and, with `--mode solo`, the solo agent.
 The sender must have write access. Without `--push` nothing is written to GitHub. The same logic runs from a GitHub Actions job through `issue-event`
 ([example](examples/drydock-issue.yml)).
 
@@ -421,8 +422,9 @@ cap. So below 100k remaining, one child can take more than half. A hard stop fir
 
 **Token counting:** cache reads count as one tenth. Fresh input, output and cache writes count in full.
 
-**Money caveat:** prices exist only for Anthropic models ([pricing.py](../src/drydock/llm/pricing.py)).
-On other providers cost shows as "unknown", and the USD limits do nothing. Token and time limits still work.
+**Money caveat:** built-in prices exist only for Anthropic models ([pricing.py](../src/drydock/llm/pricing.py)).
+For others, set `DRYDOCK_MODEL_PRICES`. A model without a price shows as "unknown", and the USD limits
+do nothing for it. Token and time limits still work.
 
 Users can change limits through flags, `DRYDOCK_*` variables or `drydock.toml`. Nothing there can loosen the sandbox.
 
@@ -618,8 +620,8 @@ are unsupported (django, sympy, pytest), and the grading script is not the offic
 | Languages | Python only for proof and verification. The JS plugin reproduces through a pytest file that runs node |
 | Reproduction test | Must be a new file under a top-level `tests/` folder |
 | Forgery checks | Tests and code share a process. A determined patch could still lie. Read the diff |
-| Source change | `verify` requires a non-empty diff, not a source file. A patch that changes only other unprotected files can pass |
-| Secret files | Found by name and suffix only ([base.py](../src/drydock/sandbox/base.py)). A credential in any other file is copied into the sandbox, can be read by agents and so sent to the model provider |
+| Source change | `verify` rejects a patch of only tests and documents, so a documentation-only feature request is never `VERIFIED`. Any other file counts, whether or not the program uses it. Documents are: README, CHANGELOG, LICENSE and the like; non-Python files under `docs/`; Markdown and reStructuredText outside `src/`, `templates/`, `prompts/` and `skills/` |
+| Secret files | Found by name, or by a known key shape or private key in any copied file ([base.py](../src/drydock/sandbox/base.py)). Code (`.py`, `.js`, `.ts`, C and Rust extension sources) is never left out, only redacted. Passwords and unknown key formats are not detected, and matches containing `example`, `fake` or `dummy` count as fakes. A file left out is missing from the sandbox, so tests that need it fail |
 | Redaction | Covers Drydock's configured secrets and a fixed list of key shapes. Any other secret can reach agents and traces. Check a trace before sharing it |
 | Git hooks | `ship --push` runs `git push` on the host with your hooks and git settings. A hook can run code from the repository outside the sandbox |
 | Webhook jobs | Saved jobs have secrets redacted, so a rerun sees the redacted text. A job is dropped after 3 starts, and a clean server stop counts as one. A job is removed just before it pushes or opens a PR, so a crash there loses it rather than repeating it. A restored issue job asks for write access again; if GitHub can't say, it waits for the next start. A job saved with `--fix-issues` waits until the server runs with it again. One server per repository and runs folder: a second one exits |
@@ -633,9 +635,10 @@ are unsupported (django, sympy, pytest), and the grading script is not the offic
 | Background jobs | Docker only, 4 at once. A snapshot is refused while one runs |
 | Network | Allowlist is not built in either backend |
 | MXC | Dropped. OpenShell replaced it |
-| Cost | Unpriced providers show "unknown", and USD limits do not apply |
+| Cost | A model without a built-in or user-given price shows "unknown", and USD limits do not apply. User prices are flat (no long-prompt tier) and matched on the model id the provider reports |
+| Memory in Actions | The issue workflow example does not keep `memory.db` between jobs |
 | Approvals | Observe mode only. The check run needs a GitHub App token |
-| Code graph | Built, not used by agents |
+| Code graph | Built, not used by agents. Module-level variables are not seen, so `from package import name` can link a submodule when `name` is a variable of the package |
 | Git tools | Built and tested, given to no agent. The sandbox does not copy `.git` |
 | Memory | The on/off effect has not been measured |
 

@@ -1,15 +1,18 @@
 """The verifier: decides by running code, not by asking a model.
 
 Each patch is applied to a fresh copy of the unfixed code that only holds the new test. It is
-accepted if the reproduction test passes, every test that passed before still passes, and the
-change is within the size budget. Among accepted patches the smallest wins.
+accepted if it changes something other than tests and documents, the reproduction test passes,
+every test that passed before still passes, and the change is within the size budget. Among
+accepted patches the smallest wins.
 """
 
 import re
 from collections.abc import Mapping, Sequence
 from difflib import unified_diff
+from pathlib import PurePosixPath
 from uuid import uuid4
 
+from drydock.codegraph.resolve import is_test_path
 from drydock.core.caps import Caps
 from drydock.core.messages import FrozenModel
 from drydock.pipelines.forgery import make_controls, suspicious_lines
@@ -21,6 +24,27 @@ from drydock.tools.shell import format_result
 
 BOM = chr(0xFEFF)  # the byte-order mark some Windows editors write
 NO_SOURCE_CHANGE = "no source file was changed"
+NOT_A_FIX = (
+    "only tests or documentation were changed: a fix must change the code, data or settings "
+    "that the program uses"
+)
+_DOC_SUFFIXES = (".md", ".markdown", ".rst", ".adoc")
+_DOC_NAMES = frozenset({"readme", "changelog", "license", "authors", "contributing", "notice"})
+# Markdown in these folders is usually read by the program: a prompt or a page template.
+_PROGRAM_DIRS = frozenset({"src", "templates", "prompts", "skills"})
+_JS_TEST = re.compile(r"\.(test|spec)\.[cm]?[jt]sx?$")
+
+
+def is_test_or_document(path: str) -> bool:
+    parts = PurePosixPath(path.lower()).parts
+    name = PurePosixPath(parts[-1])
+    named = name.stem in _DOC_NAMES and name.suffix in ("", ".txt", *_DOC_SUFFIXES)
+    tests = is_test_path(path.lower()) or "__tests__" in parts or _JS_TEST.search(parts[-1])
+    if named or tests:
+        return True
+    if parts[0] in ("doc", "docs") and len(parts) > 1:
+        return name.suffix not in (".py", ".pyi")
+    return name.suffix in _DOC_SUFFIXES and _PROGRAM_DIRS.isdisjoint(parts[:-1])
 
 
 class FileChange(FrozenModel):
@@ -130,10 +154,16 @@ async def verify(
             ),
         )
 
+    if withheld := set(changes) & set(getattr(base, "withheld", ())):
+        why = "it was left out of the sandbox because it seems to hold a credential"
+        return attempt(f"can't patch {min(withheld)}: {why}")
     if unreadable:
         return attempt(f"can't patch {unreadable}: it isn't readable UTF-8 text")
     if not files:
         return attempt(NO_SOURCE_CHANGE)
+    changed = [path for path, text in changes.items() if files_before.get(path) != text]
+    if all(map(is_test_or_document, changed)):
+        return attempt(NOT_A_FIX)
     if failing_lint:
         return attempt(f"ruff check fails on {', '.join(failing_lint)}", lint=failing_lint)
     if set(changes) & {path.split("::")[0] for path in paths}:
