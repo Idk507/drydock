@@ -31,7 +31,7 @@ from drydock.agents.steward import (
     actions,
     may_command,
 )
-from drydock.cli_memory import attach_pr, open_memory
+from drydock.cli_memory import open_memory
 from drydock.config import ConfigError, Settings
 from drydock.core.hooks import default_hooks
 from drydock.core.subagent import MeteredSpawner
@@ -232,8 +232,6 @@ class _Run:
                 memory=memory,
                 mode=self.mode,
             )
-        if memory is not None and result.url:
-            attach_pr(memory, result.run_id, result.url)
         return result, cost_text(spawner.cost_usd, spawner.unpriced)
 
 

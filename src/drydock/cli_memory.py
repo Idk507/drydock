@@ -180,9 +180,7 @@ def sync(repo: RepoOption = Path()) -> None:
     ones less, and review comments by owners, members and collaborators are kept."""
     memory, settings, secrets = _open(repo)
     try:
-        urls = dict.fromkeys(
-            r.pr_url for r in memory.store.all(memory.repo) if r.pr_url and not r.outcome
-        )
+        urls = dict.fromkeys(url for r in memory.store.all(memory.repo) for url in r.unread_prs)
     except _BROKEN as error:
         _fail(f"can't read the memory: {error}")
     if not urls:

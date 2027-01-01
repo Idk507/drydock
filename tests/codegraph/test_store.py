@@ -1,4 +1,6 @@
+import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -215,3 +217,16 @@ def test_a_name_in_a_package_wins_over_a_submodule_of_the_same_name(
     calls = edges([x for x in links if x.kind == "calls" and x.src.label == "a.py::use"])
     assert calls == {("a.py::use", target, "exact")}
     assert {x.dst.path for x in links if x.kind == "imports" and x.src.path == "a.py"} == {imported}
+
+
+def test_a_store_built_by_the_old_resolver_is_linked_again(tmp_path: Path, repo: Path) -> None:
+    db = tmp_path / "graph.db"
+    with CodeGraph(db) as graph:
+        graph.build(repo)
+    with closing(sqlite3.connect(db)) as old, old:
+        old.execute("DELETE FROM links")
+        old.execute("UPDATE meta SET value = '2' WHERE key = 'version'")
+
+    with CodeGraph(db) as graph:
+        graph.build(repo)
+        assert graph.links()

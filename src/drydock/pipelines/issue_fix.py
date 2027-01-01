@@ -5,6 +5,7 @@ still untrusted: it only reaches models, which work in a sandbox. Every comment 
 code. Without `push`, nothing is written to GitHub and the patch is only saved.
 """
 
+import sqlite3
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from hashlib import sha256
@@ -144,6 +145,12 @@ async def fix_from_issue(
             secrets=secrets,
             description=description,
         )
+        # At once: the reply below can fail, and `memory sync` needs to know the PR.
+        if memory is not None:
+            try:
+                memory.attach_pr(run_id, pr.url)
+            except (sqlite3.Error, OSError, ValueError) as error:
+                spawner.tracer.event("memory_failed", error=redact(str(error), secrets))
     except Exception as error:
         # Docker, the model or GitHub failed: adding the label again should work (capped).
         state.run_failed(key, what, claim)

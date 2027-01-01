@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock, Mock
 
 import pytest
 
@@ -302,3 +302,13 @@ async def test_the_memory_and_mode_asked_for_reach_the_fix(world: World, mode: s
 
     assert world.memories == [memory]
     assert len(world.solo) == (mode == "solo")
+
+
+async def test_the_pr_is_remembered_even_if_the_last_reply_fails(world: World) -> None:
+    memory = Mock()
+    world.hub.comment.side_effect = [None, GitHubError("down")]
+
+    with pytest.raises(GitHubError):
+        await world.run(memory=memory)
+
+    memory.attach_pr.assert_called_once_with(ANY, URL)
