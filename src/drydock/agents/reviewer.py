@@ -41,7 +41,7 @@ def reviewer_spec(angle: str) -> AgentSpec:
     return AgentSpec(
         name=f"reviewer-{angle}",
         model_tier="standard",
-        max_turns=20,
+        max_turns=40,
         max_usd=0.30,
         system_prompt=f"""You review one code change, from one angle: {angle}.
 {ANGLES[angle]}

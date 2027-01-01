@@ -37,7 +37,8 @@ def solver_spec(
         # Ceilings against a runaway; the run's own budget is the real limit.
         max_turns=200,
         max_total_tokens=5_000_000,
-        max_output_tokens=16_000,
+        max_output_tokens=32_000,
+        max_output_ceiling=64_000,
         max_usd=10.0,
         skills=tuple(
             dict.fromkeys((f"python-{runner}-repro", "read-stack-trace", "minimal-diff", *skills))

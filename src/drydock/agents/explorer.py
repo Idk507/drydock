@@ -33,7 +33,7 @@ def explorer_spec(strategy: str) -> AgentSpec:
     return AgentSpec(
         name=f"explorer-{strategy}",
         model_tier="fast",
-        max_turns=24,
+        max_turns=40,
         max_usd=0.20,
         system_prompt=f"""You look for the code that causes a reported bug. You can only read.
 

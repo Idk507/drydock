@@ -120,9 +120,9 @@ async def run_fixers(
             changes: dict[str, str] = {}
             spec, registry = spec_of(hint), toolbox(workspace, changes)
             result = await ask(spec, task, registry)
-            # "Done" with nothing written: one more try. A fixer stopped by a limit or a model
-            # error has no output, so it is not asked again.
-            if result.output is not None and not changes:
+            # "Done" with nothing written, or a reply too long to use: one more try. A fixer
+            # stopped by another limit or a model error is not asked again.
+            if (result.output is not None or result.stop_reason == "output_limit") and not changes:
                 spawner.tracer.event("fixer_retry", agent=spec.name, reason="no file was changed")
                 result = await ask(spec, f"{task}\n\n{_NO_CHANGE_NOTE}", registry)
             if stopped is not None:

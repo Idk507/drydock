@@ -177,6 +177,9 @@ def writing_tools(
 FIXER_TURNS = 80
 FIXER_TOKENS = 1_500_000
 FIXER_USD = 3.0
+# A model that reasons before it acts can spend 16k tokens on that alone.
+FIXER_OUTPUT = 32_000
+FIXER_OUTPUT_CEILING = 64_000
 
 
 def fixer_spec(
@@ -200,7 +203,8 @@ def fixer_spec(
         model_tier="strong",
         max_turns=FIXER_TURNS,
         max_total_tokens=FIXER_TOKENS,
-        max_output_tokens=16_000,
+        max_output_tokens=FIXER_OUTPUT,
+        max_output_ceiling=FIXER_OUTPUT_CEILING,
         max_usd=FIXER_USD,
         skills=tuple(dict.fromkeys(("minimal-diff", "read-stack-trace", *skills))),
         system_prompt=f"""{goal}
@@ -230,7 +234,8 @@ def _editor(name: str, job: str) -> AgentSpec:
         model_tier="strong",
         max_turns=FIXER_TURNS,
         max_total_tokens=FIXER_TOKENS,
-        max_output_tokens=16_000,
+        max_output_tokens=FIXER_OUTPUT,
+        max_output_ceiling=FIXER_OUTPUT_CEILING,
         max_usd=FIXER_USD,
         skills=("minimal-diff",),
         system_prompt=f"{job}\n\n{_EDITING}\n\n{UNTRUSTED}",

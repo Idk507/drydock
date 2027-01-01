@@ -417,11 +417,12 @@ async def _fix_stage(
         feature=feature,
     )
     winner = best(list(attempts))
-    # Fixers stopped by the run's limits, or all by a failing model, have not had their say.
+    # Fixers stopped by the run's limits, or all by a failing or cut-off model, have not had
+    # their say.
     cut = isinstance(spawner, MeteredSpawner) and any(
         name.startswith("fixer") for name in spawner.cut_short[cut_before:]
     )
-    if winner is None and (cut or (stopped and set(stopped) == {"error"})):
+    if winner is None and (cut or (stopped and set(stopped) <= {"error", "output_limit"})):
         pass  # not a verdict: stay at FIXING, so the run can be resumed
     elif winner is None:
         board.advance("NO_VALID_FIX")

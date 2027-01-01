@@ -41,6 +41,7 @@ class AgentCaps(FrozenModel):
 
     max_turns: PositiveInt | None = None
     max_output_tokens: PositiveInt | None = None
+    max_output_ceiling: PositiveInt | None = None
     max_total_tokens: PositiveInt | None = None
     max_context_tokens: PositiveInt | None = None
     max_usd: NonNegativeFloat | None = None

@@ -97,7 +97,7 @@ async def address_reviews(
         attempts.append(await fix(again))
     winner = best(attempts)
     reason = ""
-    unfinished = winner is None and cut_off()
+    unfinished = winner is None and (cut_off() or stopped[-1:] == ["output_limit"])
     if unfinished:
         # With no output, the rationale is the agent's own account of why it stopped.
         summary = spawner.tracer.redact(attempts[-1].rationale)
