@@ -546,7 +546,10 @@ class DockerSandbox:
             raise SandboxError(f"couldn't read the background job {job_id!r}")
         state, _, output = result.stdout.partition(b"\n")
         running = job.running and state == b"running"
-        job.running = running
+        if job.running and not running:
+            job.running = False
+            # It ended by itself: what left its session may still be writing.
+            await self._kill_leftovers()
         return JobStatus(
             id=job_id,
             running=running,

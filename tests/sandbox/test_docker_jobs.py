@@ -139,3 +139,16 @@ async def test_openshell_says_it_has_no_background_commands(tmp_path: Path) -> N
     assert not sandbox.supports_background
     with pytest.raises(SandboxError, match="Docker provider"):
         await sandbox.start(["x"])
+
+
+async def test_a_job_seen_to_have_ended_takes_what_left_its_session_with_it() -> None:
+    docker = Docker()
+    sandbox = box(docker)
+    job = await sandbox.start(["x"])
+    docker.state = b"0\n"
+    docker.calls.clear()
+
+    await sandbox.poll(job)
+
+    # A process that started its own session could still be writing to the workspace.
+    assert "kill -9 -1" in docker.calls[-1][4]
