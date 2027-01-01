@@ -5,6 +5,7 @@ still untrusted: it only reaches models, which work in a sandbox. Every comment 
 code. Without `push`, nothing is written to GitHub and the patch is only saved.
 """
 
+import asyncio
 import sqlite3
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
@@ -13,9 +14,9 @@ from pathlib import Path
 from typing import Literal
 
 from drydock.agents.steward import MARKER, IssueRequested, is_stop_command, may_command
-from drydock.core.blackboard import Blackboard
+from drydock.core.blackboard import Blackboard, run_lock
 from drydock.core.messages import FrozenModel
-from drydock.core.subagent import Spawner
+from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.trace import new_run_id, redact
 from drydock.integrations.github_api import (
     MAX_LISTED_ITEMS,
@@ -30,7 +31,7 @@ from drydock.pipelines.fix_issue import FixReport, fix_issue
 from drydock.pipelines.publish import describe_fix, issue_text, open_fix_pr
 from drydock.pipelines.review_fix import FixReview, pr_opened, review_fix
 from drydock.pipelines.solo import solve_issue
-from drydock.pipelines.steward_pr import STOPPED, StewardState, pull_key
+from drydock.pipelines.steward_pr import REFUSED, STOPPED, StewardState, pull_key
 from drydock.pipelines.verify import unified
 from drydock.sandbox.base import ExecSandbox
 
@@ -70,6 +71,11 @@ async def fix_from_issue(
             footer = "To stop Drydock here, comment `@drydock stop` on a line of its own."
             await github.comment(number, f"{MARKER}\n{text}\n\n_{footer}_")
 
+    def give_back_if_timed_out() -> None:
+        # The time limit is no verdict on the issue: adding the label again should work (capped).
+        if isinstance(spawner, MeteredSpawner) and spawner.timed_out:
+            state.run_failed(key, what, claim)
+
     if state.stopped(key):
         return IssueResult(outcome="SKIPPED", reason=STOPPED)
     if (await github.issue(number)).state != "open":
@@ -95,74 +101,89 @@ async def fix_from_issue(
         return IssueResult(outcome="SKIPPED", reason=refused)
 
     run_id = new_run_id()
-    board = Blackboard.open(runs_dir, run_id)
-    try:
-        await say(f"**Drydock is working on this issue** (run `{run_id}`).")
-        base = await github.default_branch()
-        tip = await github.branch_tip(base)
-        if tip is None:
-            raise GitHubError(f"no branch {base!r}")
-        async with checkout(tip) as sandbox:
-            # For the review: taken before any agent can change the code.
-            kept = await sandbox.snapshot() if push else None
-            try:
-                solve = solve_issue if mode == "solo" else fix_issue
-                report = await solve(text, sandbox, spawner, board, memory=memory)
-                patch = _save(runs_dir / run_id, report, run_id)
-                if report.stage != "VERIFIED" or report.fix is None:
-                    await say(_not_fixed(report, secrets))
-                    return IssueResult(
-                        outcome="NOT_FIXED", reason=report.reason, run_id=run_id, patch=patch
-                    )
-                if kept is None:
-                    return IssueResult(outcome="DRY_RUN", run_id=run_id, patch=patch)
-                review = await review_fix(report, kept, spawner, board, secrets=secrets)
-            finally:
-                if kept is not None:
-                    await kept.close()
-        if not review.passed:
-            why = "found something important" if review.report.blocking else "is incomplete"
-            detail = _first_problem(review, secrets)
-            await say(
-                f"**No pull request:** the fix passed its tests, but the review {why}: {detail}"
-            )
-            return IssueResult(
-                outcome="NOT_FIXED",
-                reason=f"the review {why}: {detail}",
-                run_id=run_id,
-                patch=patch,
-            )
-        description, _ = await describe_fix(text, report, spawner, secrets=secrets)
-        if state.stopped(key) or await _stopped(github, await github.comments(number)):
-            state.stop(key)
-            return IssueResult(outcome="SKIPPED", reason=STOPPED, run_id=run_id, patch=patch)
-        pr = await open_fix_pr(
-            github,
-            report,
-            issue_number=number,
-            base=base,
-            run_id=run_id,
-            secrets=secrets,
-            description=description,
-        )
-        # At once: the reply below can fail, and `memory sync` needs to know the PR.
-        if memory is not None:
-            try:
-                memory.attach_pr(run_id, pr.url)
-            except (sqlite3.Error, OSError, ValueError) as error:
-                spawner.tracer.event("memory_failed", error=redact(str(error), secrets))
-    except Exception as error:
-        # Docker, the model or GitHub failed: adding the label again should work (capped).
-        state.run_failed(key, what, claim)
-        # Only the kind of error: its text may quote code or output.
+    publishing = False
+    with run_lock(runs_dir, run_id):
+        board = Blackboard.open(runs_dir, run_id)
         try:
-            await say(f"**Drydock stopped on an error** ({type(error).__name__}, run `{run_id}`).")
-        except GitHubError as failed:
-            spawner.tracer.event("issue_reply_failed", error=redact(str(failed), secrets))
-        raise
-    await say(f"**Draft pull request:** {pr.url}\n\nRead the diff before merging.")
-    pr_opened(board, spawner.tracer, pr.url)
-    return IssueResult(outcome="PR_OPENED", url=pr.url, run_id=run_id, patch=patch)
+            await say(f"**Drydock is working on this issue** (run `{run_id}`).")
+            base = await github.default_branch()
+            tip = await github.branch_tip(base)
+            if tip is None:
+                raise GitHubError(f"no branch {base!r}")
+            async with checkout(tip) as sandbox:
+                # For the review: taken before any agent can change the code.
+                kept = await sandbox.snapshot() if push else None
+                try:
+                    solve = solve_issue if mode == "solo" else fix_issue
+                    report = await solve(text, sandbox, spawner, board, memory=memory)
+                    patch = _save(runs_dir / run_id, report, run_id)
+                    if report.stage != "VERIFIED" or report.fix is None:
+                        give_back_if_timed_out()
+                        await say(_not_fixed(report, secrets))
+                        return IssueResult(
+                            outcome="NOT_FIXED", reason=report.reason, run_id=run_id, patch=patch
+                        )
+                    if kept is None:
+                        return IssueResult(outcome="DRY_RUN", run_id=run_id, patch=patch)
+                    review = await review_fix(report, kept, spawner, board, secrets=secrets)
+                finally:
+                    if kept is not None:
+                        await kept.close()
+            if not review.passed:
+                why = "found something important" if review.report.blocking else "is incomplete"
+                detail = _first_problem(review, secrets)
+                give_back_if_timed_out()
+                await say(
+                    f"**No pull request:** the fix passed its tests, but the review {why}: {detail}"
+                )
+                return IssueResult(
+                    outcome="NOT_FIXED",
+                    reason=f"the review {why}: {detail}",
+                    run_id=run_id,
+                    patch=patch,
+                )
+            description, _ = await describe_fix(text, report, spawner, secrets=secrets)
+            if state.stopped(key) or await _stopped(github, await github.comments(number)):
+                state.stop(key)
+                return IssueResult(outcome="SKIPPED", reason=STOPPED, run_id=run_id, patch=patch)
+            publishing = True
+            state.no_replay()
+            pr = await open_fix_pr(
+                github,
+                report,
+                issue_number=number,
+                base=base,
+                run_id=run_id,
+                secrets=secrets,
+                description=description,
+            )
+            # At once: the reply below can fail, and `memory sync` needs to know the PR.
+            if memory is not None:
+                try:
+                    memory.attach_pr(run_id, pr.url)
+                except (sqlite3.Error, OSError, ValueError) as error:
+                    spawner.tracer.event("memory_failed", error=redact(str(error), secrets))
+        except asyncio.CancelledError:
+            # The hard stop at the time limit cancels the whole run.
+            if not publishing and isinstance(spawner, MeteredSpawner) and spawner.time_is_up:
+                state.run_failed(key, what, claim)
+            raise
+        except Exception as error:
+            # Docker, the model or GitHub failed: adding the label again should work (capped).
+            # Once publishing, only a clear refusal shows that no pull request was opened.
+            if not publishing or (isinstance(error, GitHubError) and error.status in REFUSED):
+                state.run_failed(key, what, claim)
+            # Only the kind of error: its text may quote code or output.
+            try:
+                await say(
+                    f"**Drydock stopped on an error** ({type(error).__name__}, run `{run_id}`)."
+                )
+            except GitHubError as failed:
+                spawner.tracer.event("issue_reply_failed", error=redact(str(failed), secrets))
+            raise
+        await say(f"**Draft pull request:** {pr.url}\n\nRead the diff before merging.")
+        pr_opened(board, spawner.tracer, pr.url)
+        return IssueResult(outcome="PR_OPENED", url=pr.url, run_id=run_id, patch=patch)
 
 
 async def _stopped(github: GitHub, comments: tuple[Comment, ...]) -> bool:

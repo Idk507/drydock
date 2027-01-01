@@ -1,9 +1,11 @@
 """The steward run against a fake GitHub, real pytest (toy code only) and a scripted model."""
 
+import asyncio
 import base64
 import io
 import json
 import os
+import subprocess
 import sys
 import tarfile
 from collections.abc import AsyncIterator, Sequence
@@ -19,10 +21,12 @@ from pydantic import SecretStr
 from drydock.agents.steward import MARKER
 from drydock.core.agent import SUBMIT_TOOL
 from drydock.core.messages import Message
-from drydock.core.subagent import Spawner
+from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.integrations.github_api import FileUpdate, GitHub, GitHubError
 from drydock.llm.client import LLMResponse
 from drydock.llm.fake import FakeLLMClient
+from drydock.pipelines import steward_pr as steward_module
+from drydock.pipelines.fix_ci import CiReport
 from drydock.pipelines.steward_pr import (
     Overlay,
     PushFailed,
@@ -36,6 +40,7 @@ from drydock.pipelines.steward_pr import (
 from drydock.sandbox.base import ExecSandbox, SandboxError
 
 from ..eval.test_end_to_end import HostSandbox
+from ..fix_pr_fakes import verified
 
 HEAD = "a" * 40
 BROKEN = "def double(n):\n    return n + 1\n"
@@ -140,6 +145,7 @@ async def run(
     during_checkout: Any = None,
     task: Task = "ci",
     spawner: Spawner | None = None,
+    max_attempts: int = 3,
 ) -> StewardResult:
     async with fake.client() as github:
 
@@ -162,7 +168,7 @@ async def run(
             4,
             checkout=checkout,
             spawner=spawner or Spawner(client or fixer()),
-            state=StewardState(tmp_path / "state.json"),
+            state=StewardState(tmp_path / "state.json", max_attempts=max_attempts),
             push=push,
             head_sha=head_sha,
             task=task,
@@ -437,3 +443,96 @@ async def test_a_commit_no_model_looked_at_can_be_rerun(
     assert first.report is not None
     assert first.report.outcome in ("MISSING_DEPENDENCIES", "CANNOT_JUDGE"), first
     assert again.reason == first.reason
+
+
+# Each process waits between reading the state and writing it, so without a lock they all
+# read the same old file.
+CLAIMER = """
+import sys, time
+from pathlib import Path
+from drydock.pipelines.steward_pr import StewardState
+
+class Slow(StewardState):
+    def _load(self):
+        record = super()._load()
+        time.sleep(0.3)
+        return record
+
+refused = Slow(Path(sys.argv[1]), max_attempts=2).claim("o/r#1", sys.argv[2], "push")
+print("" if refused else "ok")
+"""
+
+
+def test_attempts_are_bounded_across_processes(tmp_path: Path) -> None:
+    command = [sys.executable, "-c", CLAIMER, str(tmp_path / "s.json")]
+    running = [
+        subprocess.Popen([*command, str(n)], stdout=subprocess.PIPE, text=True) for n in range(4)
+    ]
+
+    answers = [p.communicate(timeout=60)[0].strip() for p in running]
+
+    assert [p.returncode for p in running] == [0] * 4
+    assert sorted(answers) == ["", "", "ok", "ok"]
+
+
+def timed(seconds: float) -> MeteredSpawner:
+    return MeteredSpawner(fixer(), max_seconds=seconds)
+
+
+async def test_a_run_the_time_limit_stopped_is_not_counted_but_only_so_often(
+    tmp_path: Path,
+) -> None:
+    results = [await run(Fake(), tmp_path, spawner=timed(0), max_attempts=1) for _ in range(4)]
+
+    assert [r.outcome for r in results] == ["NOT_FIXED"] * 3 + ["SKIPPED"]
+    assert "not counted" in results[0].reason and "not counted" in results[1].reason
+    assert "already tried" in results[3].reason
+
+
+async def test_the_hard_time_limit_gives_the_attempt_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def hang(*args: object, **kwargs: object) -> None:
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(steward_module, "fix_ci", hang)
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(1):
+            await run(Fake(), tmp_path, spawner=timed(0.1), max_attempts=1)
+
+    state = StewardState(tmp_path / "state.json", max_attempts=1)
+    assert state.claim("o/r#4", HEAD, "push") == ""
+
+
+async def test_the_hard_limit_during_the_last_checks_gives_the_attempt_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[int] = []
+
+    async def reason(github: GitHub, number: int) -> str:
+        asked.append(number)
+        if len(asked) > 1:  # just before the push
+            await asyncio.sleep(60)
+        return ""
+
+    async def quick(*args: object, **kwargs: object) -> CiReport:
+        return CiReport(outcome="VERIFIED", fix=verified().fix)
+
+    monkeypatch.setattr(steward_module, "stop_reason", reason)
+    monkeypatch.setattr(steward_module, "fix_ci", quick)
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(2):
+            await run(Fake(), tmp_path, spawner=timed(0.1), max_attempts=1)
+
+    assert len(asked) == 2
+    assert StewardState(tmp_path / "state.json", max_attempts=1).claim("o/r#4", HEAD, "push") == ""
+
+
+async def test_a_job_that_reached_the_push_is_not_run_again(tmp_path: Path) -> None:
+    state = StewardState(tmp_path / "state.json")
+    job_id = (state.accept("d", "o/r", [{}]) or [""])[0]
+
+    with state.job(job_id):
+        result = await run(Fake(), tmp_path)
+
+    assert result.outcome == "PUSHED" and not state.start_job(job_id)

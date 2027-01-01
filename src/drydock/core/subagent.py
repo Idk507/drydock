@@ -95,6 +95,7 @@ class MeteredSpawner(Spawner):
     max_tokens: int | None = None
     used_tokens: list[int] = field(default_factory=list)
     cut_short: list[str] = field(default_factory=list)  # agents the run's limits stopped
+    timed_out: list[str] = field(default_factory=list)  # those the time limit stopped
     reserved: list[int] = field(default_factory=list)  # the caps of children still running
     started: float = field(default_factory=monotonic)
 
@@ -113,6 +114,7 @@ class MeteredSpawner(Spawner):
         if self.max_seconds is not None:
             seconds_left = self.max_seconds - (monotonic() - self.started)
             if seconds_left <= 0:
+                self.timed_out.append(spec.name)
                 return self._refuse(spec, output_type, time_up)
         if self.max_usd is not None:
             left = self.max_usd - self.cost_usd
@@ -141,6 +143,7 @@ class MeteredSpawner(Spawner):
             if not deadline.expired():
                 raise
             self.tracer.event("agent_cancelled", agent=spec.name, reason=time_up)
+            self.timed_out.append(spec.name)
             result = self._refuse(spec, output_type, time_up).model_copy(
                 update={
                     "usage": ledger.usage,
@@ -179,6 +182,10 @@ class MeteredSpawner(Spawner):
             max_seconds=self.max_seconds,
             max_tokens=self.max_tokens,
         )
+
+    @property
+    def time_is_up(self) -> bool:
+        return self.max_seconds is not None and monotonic() - self.started >= self.max_seconds
 
     @property
     def cost_usd(self) -> float:

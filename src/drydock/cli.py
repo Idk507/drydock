@@ -26,7 +26,7 @@ from drydock.cli_ship import register_ship
 from drydock.cli_steward import register_steward
 from drydock.config import ConfigError, ModelTier, SandboxBackend, Settings
 from drydock.core.agent import AgentSpec, Answer
-from drydock.core.blackboard import Blackboard
+from drydock.core.blackboard import Blackboard, run_lock
 from drydock.core.hooks import default_hooks
 from drydock.core.messages import AgentResult
 from drydock.core.plugins import NO_PLUGINS, Plugins, load_plugins
@@ -194,6 +194,7 @@ async def _ask(
 
 @app.command()
 def fix(
+    ctx: typer.Context,
     repo: Annotated[Path, typer.Option("--repo", help="The repository with the bug")],
     issue_file: Annotated[
         Path | None, typer.Option("--issue-file", help="The bug report, as text")
@@ -296,9 +297,15 @@ def fix(
             issue = asyncio.run(_read_issue(github, settings.github_token, issue_number))
         except GitHubError as error:
             _fail(redact(str(error), secrets))
+    run_id = resume or new_run_id()
+    if resume is not None:
+        _check_saved(settings.runs_dir, resume)
+    try:  # held until the command ends, and taken before the saved state is read
+        ctx.with_resource(run_lock(settings.runs_dir, run_id))
+    except OSError as error:
+        _fail(str(error))
     if resume is not None:
         _check_resumable(settings.runs_dir, resume)
-    run_id = resume or new_run_id()
     # The code the fix is verified on, kept for the review: --repo may change meanwhile.
     kept: list[DockerSandbox] | None = [] if open_pr else None
     # One loop for the fix and its review: the LLM client's connections belong to the loop
@@ -421,10 +428,13 @@ def fix(
             typer.echo(f"Warning: the run's state was not saved: {why}", err=True)
 
 
-def _check_resumable(runs_dir: Path, run_id: str) -> None:
+def _check_saved(runs_dir: Path, run_id: str) -> None:
     """Before `Blackboard.open`, which would start a new run for an unknown id."""
     if not run_id.replace("-", "").isalnum() or not (runs_dir / run_id / "state.json").is_file():
         _fail(f"no saved run {run_id!r} in {runs_dir}")
+
+
+def _check_resumable(runs_dir: Path, run_id: str) -> None:
     try:
         stage = Blackboard.open(runs_dir, run_id).stage
     except (OSError, ValueError) as error:

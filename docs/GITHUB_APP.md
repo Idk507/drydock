@@ -115,4 +115,4 @@ was missed. To allow the PR again, delete what said it and its entry in `runs/st
 - A push made between Drydock's last check and its ref update is refused by GitHub (not a
   fast-forward). A branch rewound to an older commit in that same instant would be moved forward
   again.
-- Jobs are held in memory: restarting the server drops the queued ones.
+- Accepted jobs are saved until they end and run again after a restart, at most 3 starts each.

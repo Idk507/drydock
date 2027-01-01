@@ -4,12 +4,15 @@ Stages follow docs/ARCHITECTURE.md §3. Entries are typed: you put a `FrozenMode
 and read it back with the same type, so a stale or wrong entry fails loudly.
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from time import sleep
 from typing import Literal
 
 from pydantic import Field, JsonValue
 
+from drydock.core.filelock import LockBusy, locked
 from drydock.core.messages import FrozenModel
 
 Stage = Literal[
@@ -42,6 +45,17 @@ _NEXT: dict[Stage, tuple[Stage, ...]] = {
 
 
 SWAP_TRIES = 10  # about a second in all
+
+
+@contextmanager
+def run_lock(runs_dir: Path, run_id: str) -> Iterator[None]:
+    """Held by the one process working on a run. Taken before the run's state is opened."""
+    try:
+        with locked(runs_dir / run_id / "run.lock"):
+            yield
+    except LockBusy:
+        why = f"another drydock process is already working on run {run_id}"
+        raise LockBusy(why) from None
 
 
 class RunState(FrozenModel):
@@ -102,10 +116,10 @@ class Blackboard:
         # Write beside, then swap: a crash leaves the old state, never half a file.
         partial = self._path.with_suffix(".json.tmp")
         partial.write_text(self._state.model_dump_json(indent=2), encoding="utf-8")
-        _swap(partial, self._path)
+        swap_in(partial, self._path)
 
 
-def _swap(partial: Path, path: Path) -> None:
+def swap_in(partial: Path, path: Path) -> None:
     # Windows refuses to replace a file another program is reading (antivirus, an indexer,
     # someone watching the run), which is over in a moment.
     for attempt in range(SWAP_TRIES - 1):

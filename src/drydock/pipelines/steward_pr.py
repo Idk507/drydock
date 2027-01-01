@@ -4,20 +4,23 @@ Each is done in a sandbox and ends in one commit on the PR's branch.
 Pushing happens only when asked for (`push=True`); otherwise the run writes nothing to GitHub.
 Attempts are counted and saved before any work, so a crash or a repeated event can't loop.
 A push GitHub refuses is not counted, up to a small limit of its own per pull request, and so is
-a run that a model error or a budget cut off. A run that never called a model is not counted.
+a run that a model error, a budget or the time limit cut off. A run that never called a model
+is not counted.
 """
 
 import asyncio
 import io
 import os
 import tarfile
-from collections.abc import AsyncIterator, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator, Sequence
+from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
+from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, JsonValue
 
 from drydock.agents.steward import (
     MARKER,
@@ -28,8 +31,10 @@ from drydock.agents.steward import (
     pushed_comment,
 )
 from drydock.config import SandboxBackend
+from drydock.core.blackboard import swap_in
+from drydock.core.filelock import locked
 from drydock.core.messages import FrozenModel
-from drydock.core.subagent import Spawner
+from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.trace import key_like, redact
 from drydock.integrations.github_api import (
     MAX_LISTED_ITEMS,
@@ -53,6 +58,8 @@ MAX_PUSH_FAILURES = 2  # per pull request; refused pushes that don't count as at
 MAX_RUN_FAILURES = 2  # per pull request and mode; runs cut off by an error that don't count
 REFUSED = frozenset({401, 403, 404, 409, 422})  # GitHub said no: the branch did not move
 MAX_REMEMBERED = 1_000
+MAX_JOB_STARTS = 3  # a webhook job that never finished is run again up to this often
+LOCK_WAIT_S = 30.0  # the state lock is only held to read or write one small file
 MAX_UNPACKED_BYTES = 200_000_000
 MAX_UNPACKED_FILES = 20_000
 
@@ -88,16 +95,28 @@ class _PullRecord(BaseModel):
     handled: list[str] = Field(default_factory=list)  # review comments already addressed
 
 
+class _JobRecord(BaseModel):
+    repo: str
+    event: JsonValue
+    starts: int = 0
+    claim: tuple[str, str, str] | None = None  # key, what, mode: the attempt its run counted
+
+
 class _Record(BaseModel):
     pulls: dict[str, _PullRecord] = Field(default_factory=dict)
     deliveries: list[str] = Field(default_factory=list)
+    jobs: dict[str, _JobRecord] = Field(default_factory=dict)  # the webhook's unfinished jobs
+
+
+_current_job: ContextVar[str] = ContextVar("drydock_job", default="")
 
 
 class StewardState:
-    """What must survive a restart: stops, attempts and seen deliveries, in one JSON file.
+    """What must survive a restart: stops, attempts, seen deliveries and unfinished jobs, in one
+    JSON file.
 
-    Read again for every question, so a stop saved by another process is seen. Nothing here
-    awaits, so tasks in one process can't interleave; two processes writing at once can.
+    Read again for every question, so a stop saved by another process is seen. Each read and each
+    change holds a lock file, so processes sharing the file can't overwrite one another.
     A damaged file raises instead of being replaced: forgetting a stop is the wrong way to fail.
     """
 
@@ -106,81 +125,149 @@ class StewardState:
         self.max_attempts = max_attempts
 
     def stopped(self, key: str) -> bool:
-        record = self._load().pulls.get(key)
+        record = self._read().pulls.get(key)
         return record is not None and record.stopped
 
     def stop(self, key: str) -> None:
-        record = self._load()
-        record.pulls.setdefault(key, _PullRecord()).stopped = True
-        self._save(record)
+        with self._changing() as record:
+            record.pulls.setdefault(key, _PullRecord()).stopped = True
 
     def claim(self, key: str, head_sha: str, mode: str) -> str:
         """Count one attempt, or say why there may not be one. Dry runs are counted apart."""
-        record = self._load()
-        pull = record.pulls.setdefault(key, _PullRecord())
-        tag = f"{mode}:{head_sha}"
-        if tag in pull.heads:
-            return "this commit was already tried"
-        if pull.attempts.get(mode, 0) >= self.max_attempts:
-            return f"{self.max_attempts} attempts on this pull request are used up"
-        pull.heads = [*pull.heads, tag][-MAX_REMEMBERED:]
-        pull.attempts[mode] = pull.attempts.get(mode, 0) + 1
-        self._save(record)
+        with self._changing() as record:
+            pull = record.pulls.setdefault(key, _PullRecord())
+            tag = f"{mode}:{head_sha}"
+            if tag in pull.heads:
+                return "this commit was already tried"
+            if pull.attempts.get(mode, 0) >= self.max_attempts:
+                return f"{self.max_attempts} attempts on this pull request are used up"
+            pull.heads = [*pull.heads, tag][-MAX_REMEMBERED:]
+            pull.attempts[mode] = pull.attempts.get(mode, 0) + 1
+            if job := record.jobs.get(_current_job.get()):
+                job.claim = (key, head_sha, mode)
         return ""
 
     def refund(self, key: str, mode: str) -> None:
         """Give an attempt back when there was nothing to fix. The commit stays tried."""
-        record = self._load()
-        pull = record.pulls[key]
-        pull.attempts[mode] = max(0, pull.attempts.get(mode, 0) - 1)
-        self._save(record)
+        with self._changing() as record:
+            pull = record.pulls[key]
+            pull.attempts[mode] = max(0, pull.attempts.get(mode, 0) - 1)
+            _settle(record)
 
     def push_failed(self, key: str, head_sha: str) -> bool:
         """Give back an attempt whose push failed, and let its commit be tried again. False once
         that has happened `MAX_PUSH_FAILURES` times: each retry pays for the model again."""
-        record = self._load()
-        pull = record.pulls[key]
-        if pull.push_failures >= MAX_PUSH_FAILURES:
-            return False
-        pull.push_failures += 1
-        _untry(pull, head_sha, "push")
-        self._save(record)
+        with self._changing() as record:
+            pull = record.pulls[key]
+            if pull.push_failures >= MAX_PUSH_FAILURES:
+                return False
+            pull.push_failures += 1
+            _untry(pull, head_sha, "push")
+            _settle(record)
         return True
 
     def run_failed(self, key: str, what: str, mode: str) -> bool:
-        """The same for a run that an error or a budget cut off, up to `MAX_RUN_FAILURES`."""
-        record = self._load()
-        pull = record.pulls[key]
-        if pull.run_failures.get(mode, 0) >= MAX_RUN_FAILURES:
-            return False
-        pull.run_failures[mode] = pull.run_failures.get(mode, 0) + 1
-        _untry(pull, what, mode)
-        self._save(record)
+        """The same for a run that an error, a budget or the time limit cut off, up to
+        `MAX_RUN_FAILURES`."""
+        with self._changing() as record:
+            pull = record.pulls[key]
+            # Not claimed any more: it was already given back.
+            if f"{mode}:{what}" not in pull.heads:
+                return False
+            if pull.run_failures.get(mode, 0) >= MAX_RUN_FAILURES:
+                return False
+            pull.run_failures[mode] = pull.run_failures.get(mode, 0) + 1
+            _untry(pull, what, mode)
+            _settle(record)
         return True
 
     def release(self, key: str, what: str, mode: str) -> None:
         """Undo a claim that cost nothing: no model was called, so it may be run again."""
-        record = self._load()
-        _untry(record.pulls[key], what, mode)
-        self._save(record)
+        with self._changing() as record:
+            _untry(record.pulls[key], what, mode)
+            _settle(record)
 
     def handled(self, key: str) -> frozenset[str]:
-        record = self._load().pulls.get(key)
+        record = self._read().pulls.get(key)
         return frozenset(record.handled if record else ())
 
     def handle(self, key: str, notes: Sequence[str]) -> None:
-        record = self._load()
-        pull = record.pulls.setdefault(key, _PullRecord())
-        pull.handled = [*pull.handled, *notes][-MAX_REMEMBERED:]
-        self._save(record)
+        with self._changing() as record:
+            pull = record.pulls.setdefault(key, _PullRecord())
+            pull.handled = [*pull.handled, *notes][-MAX_REMEMBERED:]
 
     def seen(self, delivery: str) -> bool:
-        return delivery in self._load().deliveries
+        return delivery in self._read().deliveries
 
-    def remember(self, delivery: str) -> None:
-        record = self._load()
-        record.deliveries = [*record.deliveries, delivery][-MAX_REMEMBERED:]
-        self._save(record)
+    def accept(self, delivery: str, repo: str, events: Sequence[JsonValue]) -> list[str] | None:
+        """Remember the delivery and save its jobs in one step, so neither exists without the
+        other. None if it was seen before. A job is kept until `finish_job`; `events` must hold
+        no secrets."""
+        jobs = {uuid4().hex: _JobRecord(repo=repo.casefold(), event=event) for event in events}
+        with self._changing() as record:
+            if delivery in record.deliveries:
+                return None
+            record.deliveries = [*record.deliveries, delivery][-MAX_REMEMBERED:]
+            record.jobs.update(jobs)
+        return list(jobs)
+
+    def no_replay(self) -> None:
+        """The current job is about to publish: a restart must not run it a second time."""
+        with self._changing() as record:
+            record.jobs.pop(_current_job.get(), None)
+
+    def jobs(self, repo: str) -> list[tuple[str, JsonValue]]:
+        """The unfinished jobs, oldest first."""
+        jobs = self._read().jobs.items()
+        return [(job_id, job.event) for job_id, job in jobs if job.repo == repo.casefold()]
+
+    def start_job(self, job_id: str) -> bool:
+        """Count one start, or drop a job that was started `MAX_JOB_STARTS` times and never
+        finished: it may be what keeps killing the server. An attempt that an interrupted run
+        counted is given back, or this run would be refused as already tried."""
+        with self._changing() as record:
+            job = record.jobs.get(job_id)
+            if job is None:
+                return False
+            if job.starts >= MAX_JOB_STARTS:
+                del record.jobs[job_id]
+                return False
+            job.starts += 1
+            if job.claim:
+                key, what, mode = job.claim
+                _untry(record.pulls[key], what, mode)
+                job.claim = None
+        return True
+
+    def finish_job(self, job_id: str) -> None:
+        with self._changing() as record:
+            record.jobs.pop(job_id, None)
+
+    @contextmanager
+    def job(self, job_id: str) -> Iterator[None]:
+        """Attempts claimed inside are noted on this job."""
+        token = _current_job.set(job_id)
+        try:
+            yield
+        finally:
+            _current_job.reset(token)
+
+    def _locked(self) -> AbstractContextManager[None]:
+        return locked(self.path.with_name(f"{self.path.name}.lock"), wait_s=LOCK_WAIT_S)
+
+    def _read(self) -> _Record:
+        with self._locked():
+            return self._load()
+
+    @contextmanager
+    def _changing(self) -> Iterator[_Record]:
+        """Read, change and save as one step. Nothing is saved if the block raises."""
+        with self._locked():
+            record = self._load()
+            before = record.model_dump_json()
+            yield record
+            if record.model_dump_json() != before:
+                self._save(record)
 
     def _load(self) -> _Record:
         if not self.path.exists():
@@ -188,15 +275,20 @@ class StewardState:
         return _Record.model_validate_json(self.path.read_bytes())
 
     def _save(self, record: _Record) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         partial = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
         partial.write_text(record.model_dump_json(), encoding="utf-8")
-        partial.replace(self.path)
+        swap_in(partial, self.path)
 
 
 def _untry(pull: _PullRecord, what: str, mode: str) -> None:
     pull.attempts[mode] = max(0, pull.attempts.get(mode, 0) - 1)
     pull.heads = [tag for tag in pull.heads if tag != f"{mode}:{what}"]
+
+
+def _settle(record: _Record) -> None:
+    """The current job's attempt has been dealt with, so a restart must not give it back."""
+    if job := record.jobs.get(_current_job.get()):
+        job.claim = None
 
 
 def pull_key(repo: str, number: int) -> str:
@@ -318,116 +410,133 @@ async def steward_pr(
     if why := state.claim(key, what, mode):
         return StewardResult(outcome="SKIPPED", reason=why)
 
-    plan: MergePlan | None = None
-    if task == "conflicts":
-        report, plan = await resolve_conflicts(
-            github, pull.head_sha, base_sha, checkout=checkout, spawner=spawner
-        )
-        if plan is None:  # no model was called
-            if report.outcome in ("MISSING_DEPENDENCIES", "CANNOT_JUDGE"):
-                state.release(key, what, mode)
-            else:
-                state.refund(key, mode)
-            return StewardResult(outcome="NOT_FIXED", reason=report.reason, report=report)
-    else:
-        async with checkout(pull.head_sha) as sandbox:
-            if task == "reviews":
-                report = await address_reviews(sandbox, spawner, notes)
-            else:
-                report = await fix_ci(sandbox, spawner, log=redact(log, secrets))
-    # No model was called.
-    if report.outcome in ("MISSING_DEPENDENCIES", "CANNOT_JUDGE"):
-        state.release(key, what, mode)  # e.g. with a better image, the same commit can be run
-        outcome: Outcome = "NOT_FIXED"
-        if task == "reviews" or report.outcome == "MISSING_DEPENDENCIES":
-            outcome = "SKIPPED"
-        return StewardResult(outcome=outcome, reason=report.reason, report=report)
-    if report.outcome == "NOTHING_FAILS":
-        state.refund(key, mode)
-        return StewardResult(outcome="SKIPPED", reason=report.reason, report=report)
-    if report.unfinished:  # not a verdict on the comments
-        counted = (
-            "this attempt was not counted, so it can be run again"
-            if state.run_failed(key, what, mode)
-            else f"this attempt was counted: {MAX_RUN_FAILURES} cut-off runs already were not"
-        )
-        why = f"{report.reason} ({counted})"
-        return StewardResult(outcome="NOT_FIXED", reason=why, report=report)
-    # A merge git could do alone has no fix to show.
-    if report.outcome != "VERIFIED" or (report.fix is None and plan is None):
-        return StewardResult(outcome="NOT_FIXED", reason=report.reason, report=report)
+    publishing = False
 
-    changes = report.fix.changes if report.fix else ()
-    files = [FileUpdate(path=c.path, before=c.before, after=c.after) for c in changes]
-    for update in files:
-        # Compared by value, so swapping one key for another is caught too.
-        known = update.before or ""
-        if plan:
-            known += plan.theirs.get(update.path, "")
-        if key_like(update.after, secrets) - key_like(known, secrets):
-            why = f"{update.path} would add something that looks like a key"
-            return StewardResult(outcome="NOT_FIXED", reason=why, report=report)
-    if not push:
-        return StewardResult(outcome="DRY_RUN", reason="nothing was pushed", report=report)
-    # Fixing takes minutes: ask again before writing.
-    if why := await stopped():
-        return StewardResult(outcome="SKIPPED", reason=why, report=report)
+    async def veto() -> str:
+        nonlocal publishing
+        if not (why := await stopped()):
+            publishing = True  # the branch moves next
+            state.no_replay()
+        return why
 
     try:
-        if plan:
-            commit = await github.push_merge(
-                number,
-                expected_head=pull.head_sha,
-                base_sha=base_sha,
-                base_ref=pull.base_ref,
-                message=f"Merge {pull.base_ref} into {pull.head_ref}\n\nBy Drydock Steward.",
-                entries=plan.entries,
-                files={**plan.merged, **{u.path: u.after for u in files}},
-                modes=plan.modes,
-                veto=stopped,
+        plan: MergePlan | None = None
+        if task == "conflicts":
+            report, plan = await resolve_conflicts(
+                github, pull.head_sha, base_sha, checkout=checkout, spawner=spawner
             )
+            if plan is None:  # no model was called
+                if report.outcome in ("MISSING_DEPENDENCIES", "CANNOT_JUDGE"):
+                    state.release(key, what, mode)
+                else:
+                    state.refund(key, mode)
+                return StewardResult(outcome="NOT_FIXED", reason=report.reason, report=report)
         else:
-            subject = (
-                "fix: address review comments"
-                if task == "reviews"
-                else "fix: make failing tests pass"
+            async with checkout(pull.head_sha) as sandbox:
+                if task == "reviews":
+                    report = await address_reviews(sandbox, spawner, notes)
+                else:
+                    report = await fix_ci(sandbox, spawner, log=redact(log, secrets))
+        # No model was called.
+        if report.outcome in ("MISSING_DEPENDENCIES", "CANNOT_JUDGE"):
+            state.release(key, what, mode)  # e.g. with a better image, the same commit can be run
+            outcome: Outcome = "NOT_FIXED"
+            if task == "reviews" or report.outcome == "MISSING_DEPENDENCIES":
+                outcome = "SKIPPED"
+            return StewardResult(outcome=outcome, reason=report.reason, report=report)
+        if report.outcome == "NOTHING_FAILS":
+            state.refund(key, mode)
+            return StewardResult(outcome="SKIPPED", reason=report.reason, report=report)
+        timed_out = isinstance(spawner, MeteredSpawner) and bool(spawner.timed_out)
+        # Not a verdict on the work.
+        if report.unfinished or (timed_out and report.outcome != "VERIFIED"):
+            counted = (
+                "this attempt was not counted, so it can be run again"
+                if state.run_failed(key, what, mode)
+                else f"this attempt was counted: {MAX_RUN_FAILURES} cut-off runs already were not"
             )
-            commit = await github.push_to_pr(
-                number,
-                expected_head=pull.head_sha,
-                message=f"{subject}\n\nPushed by Drydock Steward.",
-                files=files,
-                veto=stopped,  # a stop may arrive while the commit is being built
-            )
-    except PushCancelled as error:
-        return StewardResult(outcome="SKIPPED", reason=str(error), report=report)
-    except GitHubError as error:
-        if error.status not in REFUSED:  # a timeout or 502 can hide a push that happened
-            why = f"{error} (the fix may or may not have been pushed: check the branch)"
-            raise PushFailed(why, error.status, report) from error
-        counted = (
-            "this attempt was not counted"
-            if state.push_failed(key, what)
-            else f"this attempt was counted: {MAX_PUSH_FAILURES} failed pushes already were not"
-        )
-        why = f"{error} (the verified fix was not pushed; {counted})"
-        raise PushFailed(why, error.status, report) from error
+            why = f"{report.reason} ({counted})"
+            return StewardResult(outcome="NOT_FIXED", reason=why, report=report)
+        # A merge git could do alone has no fix to show.
+        if report.outcome != "VERIFIED" or (report.fix is None and plan is None):
+            return StewardResult(outcome="NOT_FIXED", reason=report.reason, report=report)
 
-    if task == "reviews":
-        assert report.fix is not None
-        state.handle(key, [n.id for n in notes])
-        body = addressed_comment(commit, report.fix, len(notes), secrets)
-    elif plan:
-        body = merged_comment(commit, pull.base_ref, [u.path for u in files], secrets)
-    else:
-        assert report.fix is not None
-        body = pushed_comment(commit, report.fix, report.failing, secrets)
-    try:
-        await github.comment(number, body)
-    except GitHubError as error:
-        why = f"pushed, but the comment failed (undo with git revert {commit}): {error}"
-        return StewardResult(outcome="PUSHED", reason=why, commit=commit, report=report)
-    return StewardResult(outcome="PUSHED", commit=commit, report=report)
+        changes = report.fix.changes if report.fix else ()
+        files = [FileUpdate(path=c.path, before=c.before, after=c.after) for c in changes]
+        for update in files:
+            # Compared by value, so swapping one key for another is caught too.
+            known = update.before or ""
+            if plan:
+                known += plan.theirs.get(update.path, "")
+            if key_like(update.after, secrets) - key_like(known, secrets):
+                why = f"{update.path} would add something that looks like a key"
+                return StewardResult(outcome="NOT_FIXED", reason=why, report=report)
+        if not push:
+            return StewardResult(outcome="DRY_RUN", reason="nothing was pushed", report=report)
+        # Fixing takes minutes: ask again before writing.
+        if why := await stopped():
+            return StewardResult(outcome="SKIPPED", reason=why, report=report)
+
+        try:
+            if plan:
+                commit = await github.push_merge(
+                    number,
+                    expected_head=pull.head_sha,
+                    base_sha=base_sha,
+                    base_ref=pull.base_ref,
+                    message=f"Merge {pull.base_ref} into {pull.head_ref}\n\nBy Drydock Steward.",
+                    entries=plan.entries,
+                    files={**plan.merged, **{u.path: u.after for u in files}},
+                    modes=plan.modes,
+                    veto=veto,
+                )
+            else:
+                subject = (
+                    "fix: address review comments"
+                    if task == "reviews"
+                    else "fix: make failing tests pass"
+                )
+                commit = await github.push_to_pr(
+                    number,
+                    expected_head=pull.head_sha,
+                    message=f"{subject}\n\nPushed by Drydock Steward.",
+                    files=files,
+                    veto=veto,  # a stop may arrive while the commit is being built
+                )
+        except PushCancelled as error:
+            return StewardResult(outcome="SKIPPED", reason=str(error), report=report)
+        except GitHubError as error:
+            if error.status not in REFUSED:  # a timeout or 502 can hide a push that happened
+                why = f"{error} (the fix may or may not have been pushed: check the branch)"
+                raise PushFailed(why, error.status, report) from error
+            counted = (
+                "this attempt was not counted"
+                if state.push_failed(key, what)
+                else f"this attempt was counted: {MAX_PUSH_FAILURES} failed pushes already were not"
+            )
+            why = f"{error} (the verified fix was not pushed; {counted})"
+            raise PushFailed(why, error.status, report) from error
+
+        if task == "reviews":
+            assert report.fix is not None
+            state.handle(key, [n.id for n in notes])
+            body = addressed_comment(commit, report.fix, len(notes), secrets)
+        elif plan:
+            body = merged_comment(commit, pull.base_ref, [u.path for u in files], secrets)
+        else:
+            assert report.fix is not None
+            body = pushed_comment(commit, report.fix, report.failing, secrets)
+        try:
+            await github.comment(number, body)
+        except GitHubError as error:
+            why = f"pushed, but the comment failed (undo with git revert {commit}): {error}"
+            return StewardResult(outcome="PUSHED", reason=why, commit=commit, report=report)
+        return StewardResult(outcome="PUSHED", commit=commit, report=report)
+    except asyncio.CancelledError:
+        # The hard stop at the time limit cancels the whole run.
+        if not publishing and isinstance(spawner, MeteredSpawner) and spawner.time_is_up:
+            state.run_failed(key, what, mode)
+        raise
 
 
 def unpack_archive(data: bytes, destination: Path) -> None:

@@ -1,5 +1,6 @@
 """From a triggered issue to a draft PR: fake GitHub, scripted model, no Docker."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -9,8 +10,10 @@ from unittest.mock import ANY, AsyncMock, Mock
 import pytest
 
 from drydock.agents.steward import MARKER, IssueRequested
+from drydock.agents.triage import TRIAGE, TriageReport
 from drydock.core.blackboard import Blackboard, Stage
 from drydock.core.subagent import MeteredSpawner
+from drydock.core.tools import ToolRegistry
 from drydock.core.trace import Tracer
 from drydock.integrations.github_api import (
     MAX_LISTED_ITEMS,
@@ -96,13 +99,14 @@ class World:
         push: bool = True,
         replies: object = None,
         trigger: str = "comment",
+        seconds: float = 60,
         **options: Any,
     ) -> IssueResult:
         spawner = MeteredSpawner(
             FakeLLMClient(CLEAN if replies is None else replies),  # type: ignore[arg-type]
             Tracer.for_run(self.tmp_path / "runs", "t"),
             max_usd=1,
-            max_seconds=60,
+            max_seconds=seconds,
             max_tokens=1_000_000,
         )
         return await fix_from_issue(
@@ -292,6 +296,86 @@ async def test_a_failed_first_comment_does_not_use_up_the_issue(world: World) ->
 
     world.hub.comment.side_effect = None
     assert (await world.run()).outcome == "PR_OPENED"
+
+
+@pytest.mark.parametrize("how", ["agents", "hard stop"])
+async def test_a_run_the_time_limit_stopped_is_not_counted_but_only_so_often(
+    world: World, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    async def slow(
+        issue: str, sandbox: object, spawner: object, board: Blackboard, **kwargs: object
+    ) -> FixReport:
+        assert isinstance(spawner, MeteredSpawner)
+        if how == "hard stop":
+            await asyncio.sleep(60)
+        refused = await spawner.spawn(
+            TRIAGE, "task", tools=ToolRegistry(), output_type=TriageReport
+        )
+        assert refused.output is None and spawner.timed_out == ["triage"]
+        board.advance("NEEDS_INFO")
+        return FixReport(stage="NEEDS_INFO", reason="out of time")
+
+    monkeypatch.setattr(issue_fix, "fix_issue", slow)
+    world.state = StewardState(world.state.path, max_attempts=1)
+
+    async def once() -> str:
+        if how == "agents":
+            return (await world.run(trigger="label", seconds=0)).outcome
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(1):
+                await world.run(trigger="label", seconds=0.1)
+        return "NOT_FIXED"
+
+    for _ in range(3):  # the first, then the two that are given back
+        assert await once() == "NOT_FIXED"
+
+    again = await world.run(trigger="label", replies=[])
+    assert again.outcome == "SKIPPED" and "already tried" in again.reason
+
+
+class Died(BaseException):
+    """The process going away: nothing catches it."""
+
+
+async def test_a_job_that_reached_publishing_is_not_run_again(world: World) -> None:
+    world.hub.open_draft_pr.side_effect = Died
+    job_id = (world.state.accept("d", "o/r", [{}]) or [""])[0]
+
+    with world.state.job(job_id), pytest.raises(Died):
+        await world.run(trigger="label")
+
+    assert not world.state.start_job(job_id)
+
+
+@pytest.mark.parametrize("how", ["hard stop", "lost reply"])
+async def test_an_attempt_that_may_have_opened_a_pr_is_not_given_back(
+    world: World, how: str
+) -> None:
+    async def hang(**kwargs: object) -> None:
+        await asyncio.sleep(60)
+
+    if how == "hard stop":
+        world.hub.open_draft_pr.side_effect = hang
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(2):
+                await world.run(trigger="label", seconds=1)
+    else:
+        world.hub.open_draft_pr.side_effect = GitHubError("502", 502)
+        with pytest.raises(GitHubError):
+            await world.run(trigger="label")
+    assert world.hub.open_draft_pr.await_count == 1
+
+    again = await world.run(trigger="label", replies=[])
+    assert again.outcome == "SKIPPED" and "already tried" in again.reason
+
+
+async def test_a_refused_pull_request_is_given_back(world: World) -> None:
+    world.hub.open_draft_pr.side_effect = GitHubError("422", 422)
+    with pytest.raises(GitHubError):
+        await world.run(trigger="label")
+
+    world.hub.open_draft_pr.side_effect = None
+    assert (await world.run(trigger="label")).outcome == "PR_OPENED"
 
 
 @pytest.mark.parametrize("mode", ["pipeline", "solo"])
