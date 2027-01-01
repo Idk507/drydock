@@ -17,6 +17,7 @@ from openai import DEFAULT_MAX_RETRIES, AsyncOpenAI
 from drydock.config import LLMEndpoint, ModelTier
 from drydock.core.messages import Message, ToolCall, Usage, thaw_json
 from drydock.llm.client import (
+    DEFAULT_CONTEXT_WINDOW,
     LLMError,
     LLMResponse,
     LLMStopReason,
@@ -252,6 +253,7 @@ class OpenAICompatClient:
                 f"OpenAICompatClient needs an openai endpoint, got {endpoint.protocol}"
             )
         self._provider = endpoint.provider
+        self._windows = dict(endpoint.context_windows)
         self._models = dict(endpoint.models)  # our own copy: later changes can't reroute calls
         self._key = endpoint.api_key.get_secret_value() if endpoint.api_key else None
         if sdk is None:
@@ -268,6 +270,9 @@ class OpenAICompatClient:
         # Parallel agents (four explorers at triage) burst past a free Gemini key's per-minute
         # limit and every retry lands together, so a few at a time go out instead.
         self._gate = asyncio.Semaphore(GEMINI_CONCURRENCY) if self._provider == "gemini" else None
+
+    def context_window(self, model_tier: ModelTier) -> int:
+        return self._windows.get(model_tier, DEFAULT_CONTEXT_WINDOW)
 
     async def complete(
         self,
