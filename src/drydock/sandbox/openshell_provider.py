@@ -223,6 +223,8 @@ class OpenShellSandbox(DockerSandbox):
 
     Reading, listing and writing files are the Docker provider's, sent through `exec`."""
 
+    supports_background = False
+
     def __init__(
         self, name: str, policy: SandboxPolicy, runner: Runner = run_openshell, main_pid: int = 0
     ) -> None:
@@ -423,10 +425,14 @@ class OpenShellSandbox(DockerSandbox):
                 )
                 raise
 
-    async def exec(self, argv: Sequence[str]) -> ExecResult:
+    async def start(self, argv: Sequence[str]) -> str:
+        # Every command here ends by killing all other processes (`_KILL`).
+        raise SandboxError("background commands need the Docker provider, not OpenShell")
+
+    async def exec(self, argv: Sequence[str], *, timeout_s: float | None = None) -> ExecResult:
         if not argv:
             raise SandboxError("nothing to run")
-        seconds = self.policy.exec_timeout_s
+        seconds = self.policy.command_timeout(timeout_s)
         # The CLI's own --timeout leaves the remote process running, so `timeout` enforces it.
         inner = ["timeout", "--signal=KILL", f"{seconds:g}", *self._process_limit(), *argv]
         args = self._command(inner, timeout_s=seconds + 10)

@@ -100,6 +100,18 @@ def test_ask_uses_the_chosen_image(repo: Path, monkeypatch: pytest.MonkeyPatch) 
     assert made[0][1].image == "mine:1"
 
 
+def test_ask_uses_the_configured_time_limits(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DRYDOCK_EXEC_TIMEOUT_S", "30")
+    monkeypatch.setenv("DRYDOCK_EXEC_MAX_TIMEOUT_S", "60")
+    use(monkeypatch, FakeLLMClient([FakeLLMClient.reply("yes")]))
+    made = contain(monkeypatch)
+
+    result = runner.invoke(cli.app, ["ask", "--repo", str(repo), "q"])
+
+    assert result.exit_code == 0, result.output
+    assert (made[0][1].exec_timeout_s, made[0][1].timeout_ceiling_s) == (30, 60)
+
+
 def test_ask_without_docker_fails_cleanly(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     async def create(*args: object, **kwargs: object) -> _AskBox:
         raise SandboxError("docker could not start the container: not running")
