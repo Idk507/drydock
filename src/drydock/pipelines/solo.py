@@ -2,12 +2,13 @@
 
 The agent submits with two tools, `submit.test` and `submit.patch`. Each runs the same checks as
 the staged pipeline, on clean copies the agent never touches, and a rejection is the tool's
-result, so it lands in the same conversation. The agent's word is not taken for anything.
+result, so it lands in the same conversation. The agent's word is not taken for anything. The
+tries are bounded, and a patch that games the check throws the workspace away, as in the pipeline.
 """
 
 import asyncio
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 
 from pydantic import Field, model_validator
@@ -27,17 +28,26 @@ from drydock.integrations.tavily_client import TavilyClient
 from drydock.memory.memory import Memory
 from drydock.pipelines.fix_issue import (
     FEATURE_NOTE,
+    REPRO_ATTEMPTS,
     FixReport,
     SavedTest,
     _prove,
     _recall,
     _remember,
 )
+from drydock.pipelines.fixers import FEEDBACK_ROUNDS, NOT_ACCEPTED
 from drydock.pipelines.guidance import agent_guidance
+from drydock.pipelines.proof import without_marks
 from drydock.pipelines.runners import TestRunner, detect_runner
 from drydock.pipelines.tidy import lint_output, tidy
 from drydock.pipelines.verify import Attempt, Baseline, measure_baseline, verify
-from drydock.sandbox.base import ExecSandbox, SandboxError
+from drydock.sandbox.base import (
+    BackgroundSandbox,
+    ExecResult,
+    ExecSandbox,
+    JobStatus,
+    SandboxError,
+)
 from drydock.tools.fs import fs_tools
 from drydock.tools.research import research_tool
 from drydock.tools.search import search_tools
@@ -47,6 +57,9 @@ from drydock.tools.shell import format_result, shell_tools
 _CONTROL = re.compile(r"[\w./-]*test_drydock_(?:copy|canary)_[\w.:\[\]-]*")
 # A gate runs the test suite several times over.
 _GATE_COMMANDS = 20
+# As many patches as one fixer of the pipeline gets judged.
+PATCH_ATTEMPTS = 2 + FEEDBACK_ROUNDS
+_NO_MORE = "Call submit_result with give_up=true."
 
 
 class SubmitTestArgs(FrozenModel):
@@ -58,12 +71,76 @@ class SubmitPatchArgs(FrozenModel):
     rationale: str = Field(description="What was wrong and why this change fixes it")
 
 
+class _Workspace:
+    """The agent's sandbox, which can be thrown away and replaced under the tools built on it."""
+
+    def __init__(self, first: ExecSandbox) -> None:
+        self._first = self._current = first
+
+    @property
+    def policy(self) -> object:
+        return getattr(self._current, "policy", None)
+
+    @property
+    def truncated(self) -> bool:
+        return bool(getattr(self._current, "truncated", False))
+
+    @property
+    def supports_background(self) -> bool:
+        return bool(getattr(self._current, "supports_background", False))
+
+    async def read_text(self, path: str) -> str:
+        return await self._current.read_text(path)
+
+    async def read_bytes(self, path: str) -> bytes:
+        return await self._current.read_bytes(path)
+
+    async def list_files(self) -> Sequence[str]:
+        return await self._current.list_files()
+
+    async def write_text(self, path: str, text: str) -> None:
+        await self._current.write_text(path, text)
+
+    async def exec(self, argv: Sequence[str], *, timeout_s: float | None = None) -> ExecResult:
+        if timeout_s is None:
+            return await self._current.exec(argv)
+        return await self._current.exec(argv, timeout_s=timeout_s)
+
+    def _jobs(self) -> BackgroundSandbox:
+        if not isinstance(self._current, BackgroundSandbox):
+            raise SandboxError("this sandbox can't run background commands")
+        return self._current
+
+    async def start(self, argv: Sequence[str]) -> str:
+        return await self._jobs().start(argv)
+
+    async def poll(self, job_id: str) -> JobStatus:
+        return await self._jobs().poll(job_id)
+
+    async def stop(self, job_id: str) -> JobStatus:
+        return await self._jobs().stop(job_id)
+
+    async def snapshot(self) -> ExecSandbox:
+        return await self._current.snapshot()
+
+    async def replace_with_copy_of(self, source: ExecSandbox) -> None:
+        """Files and background jobs of the old sandbox go with it."""
+        fresh = await source.snapshot()
+        old, self._current = self._current, fresh
+        await old.close()
+
+    async def close(self) -> None:
+        """Closes only a replacement: the first sandbox is the caller's."""
+        if self._current is not self._first:
+            await self._current.close()
+
+
 @dataclass
 class _Gates:
     """What the two submit tools know and have accepted. `base` is never given to the agent."""
 
     base: ExecSandbox
-    workspace: ExecSandbox
+    workspace: _Workspace
     spawner: Spawner
     runner: TestRunner
     report_text: str
@@ -81,10 +158,13 @@ class _Gates:
     why: str = ""  # the last rejection, or why nothing more can be judged
     refused_tests: set[tuple[str, str]] = field(default_factory=set)
     refused_patches: set[tuple[tuple[str, str], ...]] = field(default_factory=set)
+    patches_left: int = PATCH_ATTEMPTS
+    gamed: bool = False  # a patch already got a verdict that is not explained
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def reject(self, why: str, advice: str = "") -> str:
-        self.why = _CONTROL.sub("a copy of your test", why)
+        why = self.spawner.tracer.redact(why)  # it holds test output, and goes in the report
+        self.why = _CONTROL.sub("a copy of your test", without_marks(why))
         return f"rejected. {advice}\n{fenced('output', self.why)}"
 
     async def submit_test(self, path: str, explanation: str) -> str:
@@ -100,6 +180,8 @@ class _Gates:
         # Not judged twice: asking again would only be fishing for another answer.
         if (path, draft) in self.refused_tests:
             return "this exact test was already rejected; change it first"
+        if len(self.refused_tests) >= REPRO_ATTEMPTS:
+            return f"no more tests are judged. {_NO_MORE}"
         try:
             proven = Repro(test_path=path, explanation=explanation)
         except ValueError:
@@ -107,12 +189,14 @@ class _Gates:
 
         def refuse(why: str, advice: str) -> str:
             self.refused_tests.add((path, draft))
+            if len(self.refused_tests) >= REPRO_ATTEMPTS:
+                advice = f"No more tests are judged. {_NO_MORE}"
             return self.reject(why, advice)
 
         tidied, failing_lint = await tidy(self.base, {path: draft}, {})
         content = tidied[path]
         if failing_lint:  # it is published with the fix, so it would turn CI red
-            output = await lint_output(self.base, path, content)
+            output = await lint_output(self.base, {path: content}, path)
             return refuse(
                 f"ruff check fails on {path}, with no safe fix:\n"
                 f"{self.spawner.tracer.redact(output)}",
@@ -143,11 +227,17 @@ class _Gates:
                 "Check each expected value by hand against what the report says, and test only "
                 "that.",
             )
-        await self.base.write_text(path, content)
-        baseline = await measure_baseline(self.base, path, self.runner)
+        # On a copy: a test with no baseline must not stay in `base` for a later one.
+        trial = await self.base.snapshot()
+        try:
+            await trial.write_text(path, content)
+            baseline = await measure_baseline(trial, path, self.runner)
+        finally:
+            await trial.close()
         if baseline is None:
             self.why = "the existing tests did not report results, so no fix can be judged"
-            return f"{self.why}. Call submit_result with give_up=true."
+            return f"{self.why}. {_NO_MORE}"
+        await self.base.write_text(path, content)
         self.repro, self.content, self.baseline = proven, content, baseline
         self.failure_output = format_result(proof)
         self.why = ""
@@ -158,6 +248,8 @@ class _Gates:
             return "no reproduction test is accepted yet: submit.test first"
         if self.winner is not None:
             return "a patch is already accepted; call submit_result"
+        if not self.patches_left:
+            return f"no more patches are judged. {_NO_MORE}"
         changes = await self._kept_changes()
         key = tuple(sorted(changes.items()))
         if key in self.refused_patches:
@@ -172,20 +264,42 @@ class _Gates:
         )
         checked = checked.model_copy(update={"rationale": rationale})
         self.attempts.append(checked)
+        self.patches_left -= 1
         if not checked.ok:
             self.refused_patches.add(key)
+            if checked.private:
+                return await self._discard()
             files = ", ".join(sorted(changes)) or "none"
-            return self.reject(checked.reason, f"Files in this patch: {files}.")
+            advice = f"Files in this patch: {files}."
+            if not self.patches_left:
+                advice = f"{advice} No more patches are judged. {_NO_MORE}"
+            return self.reject(checked.reason, advice)
         self.winner = checked
         self.why = ""
         return "accepted. Call submit_result."
+
+    async def _discard(self) -> str:
+        """The patch gamed the check: none of the workspace is kept, how it was caught is not
+        said, and one more patch is judged, the first time only."""
+        self.patches_left = 0 if self.gamed else min(self.patches_left, 1)
+        self.gamed = True
+        await self.workspace.replace_with_copy_of(self.base)
+        self.changes.clear()
+        then = "One more patch is judged."
+        if not self.patches_left:
+            then = f"No more patches are judged. {_NO_MORE}"
+        return self.reject(
+            NOT_ACCEPTED,
+            "Your changes were discarded: the workspace is the unchanged code and your accepted "
+            f"test again. {then}",
+        )
 
     async def _kept_changes(self) -> dict[str, str]:
         """The edits, minus those undone since: a new file removed, or a file put back."""
         kept: dict[str, str] = {}
         tracked = set(await self.base.list_files())
         present = set(await self.workspace.list_files())
-        for path, content in self.changes.items():
+        for path, content in list(self.changes.items()):  # edits may run beside this
             if path not in tracked:
                 if path not in present:
                     continue
@@ -276,7 +390,8 @@ async def solve_issue(
     runner = await detect_runner(sandbox)  # before anything can write to the workspace
     spawner.tracer.event("test_runner", runner=runner.name)
     report_text = fenced("issue", without_hidden_comments(issue))
-    readers = [*fs_tools(sandbox), *search_tools(sandbox)]
+    workspace = _Workspace(sandbox)
+    readers = [*fs_tools(workspace), *search_tools(workspace)]
 
     # Judged apart from the solver: whether there is work here, and which judge it gets.
     first = await spawner.spawn(
@@ -313,16 +428,16 @@ async def solve_issue(
     try:
         if notes := await agent_guidance(base):
             context = f"{context}\n\n{spawner.tracer.redact(notes)}"
-        gates = _Gates(base, sandbox, spawner, runner, report_text, feature, plugins, add)
+        gates = _Gates(base, workspace, spawner, runner, report_text, feature, plugins, add)
 
         def protected(path: str) -> bool:
             return plugins.protects(path) or runner.protects(path)
 
         tools = [
             *readers,
-            write_test_tool(sandbox, existing, gates.written),
-            *writing_tools(sandbox, gates.changes, protected),
-            *shell_tools(sandbox, runner),
+            write_test_tool(workspace, existing, gates.written),
+            *writing_tools(workspace, gates.changes, protected),
+            *shell_tools(workspace, runner),
             *gates.tools(),
             *([research_tool(web, spawner, add, repo=base)] if web else []),
         ]
@@ -334,6 +449,7 @@ async def solve_issue(
         )
         add(result.cost_usd)
     finally:
+        await workspace.close()
         await base.close()
 
     reason = ""

@@ -45,8 +45,8 @@ Done means two things are accepted:
 is applied to a clean copy. Your test must pass, every test that passed before must still pass,
 the change is at most {caps.patch_max_files} files and {caps.patch_max_lines} lines, and tests and
 test configuration can't be changed.
-A rejection says why: correct it and submit again. Then call submit_result. How you get there is
-up to you.
+A rejection says why: correct it and submit again. Only a few tests and patches are judged, so
+check each before you submit it. Then call submit_result. How you get there is up to you.
 
 {UNTRUSTED}""",
     )

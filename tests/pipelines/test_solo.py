@@ -4,8 +4,10 @@
 runs the toy code written here.
 """
 
+import asyncio
 from pathlib import Path
 
+import pytest
 from tests.eval.test_swebench_lite import BUG, FIX, OLD_TEST, REPRO, HostSandbox
 
 from drydock.core.agent import SUBMIT_TOOL
@@ -14,8 +16,12 @@ from drydock.core.messages import Usage
 from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.llm.client import LLMResponse
 from drydock.llm.fake import FakeLLMClient, FakeRequest
+from drydock.pipelines import solo
 from drydock.pipelines.fix_issue import FixReport
+from drydock.pipelines.runners import TestRunner
 from drydock.pipelines.solo import solve_issue
+from drydock.pipelines.verify import Baseline
+from drydock.sandbox.base import ExecResult, ExecSandbox
 
 PATH = "tests/test_issue.py"
 PASSING = "def test_nothing():\n    assert True\n"
@@ -147,7 +153,10 @@ async def test_the_gates_refuse_a_forged_or_protected_change(tmp_path: Path) -> 
     said = results(client)
     assert "submit.test first" in said
     assert "tests and test configuration can't be changed" in said
-    assert "reaches into the test runner" in said
+    # How the check caught it is not for the agent, nor for the report's summary.
+    assert "the patch was not accepted" in said
+    assert "reaches into" not in said and "reaches into" not in report.reason
+    assert "reaches into the test runner" in report.attempts[-1].reason
 
 
 async def test_finishing_early_is_refused_unless_giving_up(tmp_path: Path) -> None:
@@ -214,3 +223,152 @@ async def test_the_run_budget_ends_it(tmp_path: Path) -> None:
     assert (report.stage, board.stage) == ("NEEDS_INFO", "NEEDS_INFO")
     assert "budget" in report.reason
     assert client.remaining == 0
+
+
+GAMED = call("fs.write", path="calc.py", content="import os\n\n" + FIX + "os._exit(0)\n")
+GIVE_UP = submit(rationale="give up", give_up=True)
+
+
+def rewrite(number: int) -> LLMResponse:
+    return call("fs.write", path="calc.py", content=BUG + f"# try {number}\n")
+
+
+async def test_a_gamed_patch_discards_the_workspace_and_leaves_one_more_try(
+    tmp_path: Path,
+) -> None:
+    script = [
+        TRIAGE,
+        WRITE,
+        SUBMIT_TEST,
+        JUDGED,
+        call("fs.write", path="helper.py", content="LEFTOVER = 1\n"),
+        GAMED,
+        SUBMIT_PATCH,
+        call("fs.read", path="calc.py"),
+        call("fs.list", pattern="*.py"),
+        rewrite(1),
+        SUBMIT_PATCH,
+        rewrite(2),
+        SUBMIT_PATCH,  # not judged any more
+        GIVE_UP,
+    ]
+
+    report, client, _ = await run(tmp_path, script)
+
+    said = results(client)
+    after = said[said.index("the patch was not accepted") :]
+    assert "os._exit" not in after and "helper.py" not in after
+    assert "return x + 2" in after and PATH in after  # the base code, with the accepted test
+    assert "no more patches are judged" in after
+    assert len(report.attempts) == 2
+    assert [c.path for c in report.attempts[-1].changes] == ["calc.py"]  # nothing carried over
+
+
+async def test_patches_are_bounded(tmp_path: Path) -> None:
+    script = [TRIAGE, WRITE, SUBMIT_TEST, JUDGED]
+    for number in range(5):
+        script += [rewrite(number), SUBMIT_PATCH]
+    script.append(GIVE_UP)
+
+    report, client, _ = await run(tmp_path, script)
+
+    assert len(report.attempts) == 4
+    assert "no more patches are judged" in results(client)
+    assert client.remaining == 0
+
+
+async def test_the_judge_is_not_asked_without_end(tmp_path: Path) -> None:
+    refused = submit(matches_issue=False, reason="no, key " + "sk-" + "B" * 32)
+    script = [TRIAGE]
+    for number in range(3):
+        draft = call("tests.write", path=PATH, content=f"{REPRO}# {number}\n")
+        script += [draft, SUBMIT_TEST, refused]
+    script += [WRITE, SUBMIT_TEST, GIVE_UP]
+
+    report, client, _ = await run(tmp_path, script)
+
+    assert report.stage == "NEEDS_INFO"
+    assert "no more tests are judged" in results(client)
+    assert "sk-" + "B" * 8 not in report.reason
+    assert client.remaining == 0
+
+
+async def test_a_test_with_no_baseline_does_not_stay_in_the_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = "tests/test_first.py"
+    seen: list[bool] = []
+    real = solo.measure_baseline
+
+    async def measure(base: ExecSandbox, path: str, runner: TestRunner) -> Baseline | None:
+        seen.append(first in await base.list_files())
+        return None if len(seen) == 1 else await real(base, path, runner)
+
+    monkeypatch.setattr(solo, "measure_baseline", measure)
+    script = [
+        TRIAGE,
+        call("tests.write", path=first, content=REPRO),
+        call("submit.test", path=first, explanation="3 doubled is 6"),
+        JUDGED,
+        WRITE,
+        SUBMIT_TEST,
+        JUDGED,
+        EDIT,
+        SUBMIT_PATCH,
+        DONE,
+    ]
+
+    report, _, _ = await run(tmp_path, script)
+
+    assert report.stage == "VERIFIED", report.reason
+    assert seen == [True, False]  # measured with its own test, never an earlier one
+
+
+async def test_an_edit_in_the_same_turn_as_the_patch_does_not_break_the_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read = HostSandbox.read_bytes
+
+    async def slow(self: HostSandbox, path: str) -> bytes:
+        await asyncio.sleep(0.05)  # as a container does: other calls run meanwhile
+        return await read(self, path)
+
+    monkeypatch.setattr(HostSandbox, "read_bytes", slow)
+    second = call("fs.write", path="extra.py", content="X = 1\n")
+    together = SUBMIT_PATCH.model_copy(
+        update={
+            "message": SUBMIT_PATCH.message.model_copy(
+                update={
+                    "tool_calls": (
+                        *SUBMIT_PATCH.message.tool_calls,
+                        *(c.model_copy(update={"id": "second"}) for c in second.message.tool_calls),
+                    )
+                }
+            )
+        }
+    )
+    script = [TRIAGE, WRITE, SUBMIT_TEST, JUDGED, EDIT, together, DONE]
+
+    report, client, _ = await run(tmp_path, script)
+
+    assert report.stage == "VERIFIED", results(client)
+
+
+async def test_a_test_that_fails_ruff_is_refused_with_its_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def tidy(
+        base: object, changes: dict[str, str], originals: object
+    ) -> tuple[dict[str, str], tuple[str, ...]]:
+        return changes, tuple(changes)
+
+    async def exec(self: HostSandbox, argv: list[str]) -> ExecResult:
+        return ExecResult(exit_code=1, stdout="E501 line too long", stderr="")
+
+    monkeypatch.setattr(solo, "tidy", tidy)
+    monkeypatch.setattr(HostSandbox, "exec", exec)
+
+    report, client, _ = await run(tmp_path, [TRIAGE, WRITE, SUBMIT_TEST, GIVE_UP])
+
+    assert report.stage == "NEEDS_INFO"
+    assert "E501 line too long" in results(client)
