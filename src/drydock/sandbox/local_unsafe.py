@@ -26,6 +26,10 @@ MAX_FILES = 20_000
 _log = logging.getLogger(__name__)
 
 
+def warn_withheld(path: str) -> None:
+    _log.warning("left out, it seems to hold a credential: %s", redact(path))
+
+
 class LocalUnsafeSandbox:
     """Read-only access to `root` on this machine."""
 
@@ -123,12 +127,15 @@ class LocalUnsafeSandbox:
                 path = (folder / name).relative_to(self._root).as_posix()
                 try:
                     target = self._resolve(path)  # drops secrets and links that leave the repo
-                    with target.open("rb") as handle:
-                        start = handle.read(CHECKED_BYTES)
                 except (SandboxError, OSError):
                     continue
+                try:
+                    with target.open("rb") as handle:
+                        start = handle.read(CHECKED_BYTES)
+                except OSError:
+                    start = b""  # still listed, so that copying it fails aloud
                 if holds_credential(target.name, start):
-                    _log.warning("left out, it seems to hold a credential: %s", redact(path))
+                    warn_withheld(path)
                     self.withheld.add(path)
                     continue
                 found.append(path)

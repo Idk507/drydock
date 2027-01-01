@@ -130,11 +130,11 @@ async def review_pr(
 
     carried: list[ReviewFinding] = []
     resolved: list[ReviewFinding] = []
-    # Files left out of the sandbox for holding a credential are there, just not readable.
-    withheld: frozenset[str] = getattr(sandbox, "withheld", frozenset())
 
+    # Files left out of the sandbox for holding a credential are there, just not readable.
     async def held() -> set[str]:
-        return {*await sandbox.list_files(), *withheld}
+        names = await sandbox.list_files()
+        return {*names, *getattr(sandbox, "withheld", ())}  # read after: a listing may set it
 
     present = await held() if previous else set()
     renames = {f.old_path: f.path for f in files if f.old_path}

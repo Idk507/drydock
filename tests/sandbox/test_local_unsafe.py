@@ -213,3 +213,20 @@ async def test_only_the_start_of_a_large_file_is_checked(repo: Path) -> None:
     (repo / "big.log").write_text("." * 1_000_000 + f" {_KEY}\n", encoding="utf-8")
 
     assert "big.log" in await LocalUnsafeSandbox(repo).list_files()
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "copied"),
+    [
+        # A key of lower-case letters alone is still a key; a long CSS class is not.
+        ("a.yml", "token: " + "ghp_" + "qjzkvmwxptrhbnsdlfgc" + "yaeo", False),
+        ("spin.css", ".sk-folding-cube-before-animation { }", True),
+        # Sources a Python package may need to build.
+        ("ext.pyx", f'KEY = "{_KEY}"\n', True),
+        ("native.c", f'char *key = "{_KEY}";\n', True),
+    ],
+)
+async def test_which_files_are_withheld(repo: Path, name: str, content: str, copied: bool) -> None:
+    (repo / name).write_text(content, encoding="utf-8")
+
+    assert (name in await LocalUnsafeSandbox(repo).list_files()) is copied

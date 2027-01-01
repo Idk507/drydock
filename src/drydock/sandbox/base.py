@@ -91,8 +91,12 @@ def is_secret_path(path: str) -> bool:
 
 # A file's contents are checked too, for the key shapes redaction knows. Code is exempt: a module
 # that is missing breaks the target's tests, and redaction still covers what agents read of it.
-_CODE_SUFFIXES = (".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx")
-CHECKED_BYTES = 1_000_000  # only the start of a larger file is checked
+_CODE_SUFFIXES = (
+    *(".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"),
+    # What a Python package may need to build its extensions.
+    *(".pyx", ".pxd", ".c", ".h", ".cpp", ".hpp", ".rs"),
+)
+CHECKED_BYTES = 1_000_000  # a listing checks only this much; the copy checks all it packs
 _FAKE_MARKS = ("example", "fake", "dummy")
 _MIN_PRIVATE_KEY = 64  # base64 characters: a header quoted on its own is not a key
 
@@ -106,15 +110,17 @@ def _looks_real(match: str) -> bool:
         return False
     if len(set(match[-16:])) <= 3:  # xxxx..., 0000...
         return False
-    # Lower-case words and dashes, such as a CSS class, are not a random key.
-    return any(c.isdigit() or c.isupper() for c in match)
+    # Short lower-case words, such as a CSS class, are not a random key. A long unbroken run is.
+    return any(c.isdigit() or c.isupper() for c in match) or any(
+        len(word) >= 16 for word in re.split(r"[-_.]", match)
+    )
 
 
 def holds_credential(path: str, data: bytes) -> bool:
-    """True for a file, other than code, whose start holds what looks like a real key."""
+    """True for a file, other than code, where `data` holds what looks like a real key."""
     if path.lower().endswith(_CODE_SUFFIXES):
         return False
-    text = data[:CHECKED_BYTES].decode("latin-1")  # any bytes; keys are ASCII
+    text = data.decode("latin-1")  # any bytes; keys are ASCII
     return any(_looks_real(match) for match in key_like(text))
 
 

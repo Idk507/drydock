@@ -516,3 +516,26 @@ async def test_a_file_withheld_for_a_credential_does_not_resolve_its_finding() -
 
     assert [f.path for f in second.carried] == ["calc.py"] and second.resolved == ()
     assert second.problems == ("reviewers could not read calc.py (binary or too large?)",)
+
+
+async def test_files_withheld_by_the_listing_itself_are_still_there() -> None:
+    first = await review_pr(
+        DIFF,
+        Repo({"calc.py": SOURCE}),
+        Scripted(
+            findings={"correctness": [finding("boom")]},
+            verdicts={"boom": "confirmed important"},
+        ),
+        depth="quick",
+    )
+
+    class Lists(Repo):
+        withheld: frozenset[str] = frozenset()
+
+        async def list_files(self) -> Sequence[str]:
+            self.withheld = frozenset({"calc.py"})  # a new set, as LocalUnsafe makes
+            return []
+
+    second = await review_pr(DIFF, Lists({}), Scripted(), depth="quick", previous=first)
+
+    assert [f.path for f in second.carried] == ["calc.py"] and second.resolved == ()

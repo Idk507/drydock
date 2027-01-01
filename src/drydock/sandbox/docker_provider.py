@@ -27,10 +27,11 @@ from drydock.sandbox.base import (
     ExecResult,
     JobStatus,
     SandboxError,
+    holds_credential,
     is_secret_path,
     relative_parts,
 )
-from drydock.sandbox.local_unsafe import LocalUnsafeSandbox
+from drydock.sandbox.local_unsafe import LocalUnsafeSandbox, warn_withheld
 from drydock.sandbox.policy import SandboxPolicy
 
 WORKSPACE = "/workspace"
@@ -231,10 +232,20 @@ async def pack_repo(
         total = 0
         with tarfile.open(fileobj=buffer, mode="w") as archive:
             for name in names:
-                # Checked before reading, so a huge file is never pulled into memory.
-                if total + (repo / name).stat().st_size > MAX_COPY_BYTES:
-                    raise SandboxError(f"the repo is larger than {MAX_COPY_BYTES} bytes")
-                data = (repo / name).read_bytes()
+                try:
+                    # Checked before reading, so a huge file is never pulled into memory.
+                    if total + (repo / name).stat().st_size > MAX_COPY_BYTES:
+                        raise SandboxError(f"the repo is larger than {MAX_COPY_BYTES} bytes")
+                    data = (repo / name).read_bytes()
+                except OSError as error:
+                    why = type(error).__name__
+                    raise SandboxError(f"can't copy {name!r}: {why}") from None
+                # The very bytes that go in: the listing saw only a start, and an earlier one.
+                if holds_credential(name, data):
+                    warn_withheld(name)
+                    if withheld is not None:
+                        withheld.add(name)
+                    continue
                 total += len(data)
                 entry = tarfile.TarInfo(name)
                 entry.size = len(data)

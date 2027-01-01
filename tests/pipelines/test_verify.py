@@ -189,3 +189,32 @@ async def test_a_patch_of_only_tests_and_documents_is_rejected(paths: list[str])
 )
 def test_code_data_and_templates_count_as_a_fix(path: str) -> None:
     assert not verify_module.is_test_or_document(path)
+
+
+async def test_a_patch_to_a_withheld_file_is_rejected() -> None:
+    class Withholding(_OnePage):
+        withheld = frozenset({"hosts.yml"})
+
+    baseline = Baseline(passed=frozenset(), repro_failed=frozenset({"tests/test_x.py::test_bug"}))
+
+    attempt = await verify_module.verify(
+        cast(ExecSandbox, Withholding()),
+        "minimal",
+        {"hosts.yml": "oauth:\n"},
+        "tests/test_x.py",
+        baseline,
+    )
+
+    assert not attempt.ok and "hosts.yml" in attempt.reason and "credential" in attempt.reason
+
+
+@pytest.mark.parametrize(
+    "path", ["Tests/helper.py", "Test_app.py", "app.test.js", "ui.spec.tsx", "__tests__/a.js"]
+)
+def test_other_test_namings_are_tests(path: str) -> None:
+    assert verify_module.is_test_or_document(path)
+
+
+@pytest.mark.parametrize("path", ["pkg/prompts/system.md", "pkg/skills/review/SKILL.md"])
+def test_markdown_the_program_reads_counts_as_a_fix(path: str) -> None:
+    assert not verify_module.is_test_or_document(path)

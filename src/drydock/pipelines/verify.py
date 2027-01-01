@@ -31,14 +31,16 @@ NOT_A_FIX = (
 _DOC_SUFFIXES = (".md", ".markdown", ".rst", ".adoc")
 _DOC_NAMES = frozenset({"readme", "changelog", "license", "authors", "contributing", "notice"})
 # Markdown in these folders is usually read by the program: a prompt or a page template.
-_PROGRAM_DIRS = frozenset({"src", "templates"})
+_PROGRAM_DIRS = frozenset({"src", "templates", "prompts", "skills"})
+_JS_TEST = re.compile(r"\.(test|spec)\.[cm]?[jt]sx?$")
 
 
 def is_test_or_document(path: str) -> bool:
     parts = PurePosixPath(path.lower()).parts
     name = PurePosixPath(parts[-1])
     named = name.stem in _DOC_NAMES and name.suffix in ("", ".txt", *_DOC_SUFFIXES)
-    if named or is_test_path(path):
+    tests = is_test_path(path.lower()) or "__tests__" in parts or _JS_TEST.search(parts[-1])
+    if named or tests:
         return True
     if parts[0] in ("doc", "docs") and len(parts) > 1:
         return name.suffix not in (".py", ".pyi")
@@ -152,6 +154,9 @@ async def verify(
             ),
         )
 
+    if withheld := set(changes) & set(getattr(base, "withheld", ())):
+        why = "it was left out of the sandbox because it seems to hold a credential"
+        return attempt(f"can't patch {min(withheld)}: {why}")
     if unreadable:
         return attempt(f"can't patch {unreadable}: it isn't readable UTF-8 text")
     if not files:
