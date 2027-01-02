@@ -28,7 +28,7 @@ Only cancellation propagates.
 import asyncio
 import json
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 from pydantic import NonNegativeFloat, PositiveInt, ValidationError
@@ -56,6 +56,7 @@ from drydock.core.messages import (
     thaw_json,
 )
 from drydock.core.scratch import Notes, OutputStore, scratch_tools
+from drydock.core.steering import user_guidance
 from drydock.core.tools import ToolRegistry
 from drydock.core.trace import Tracer, redact
 from drydock.core.untrusted import fenced
@@ -120,6 +121,8 @@ class Agent[T: FrozenModel]:
         *,
         tracer: Tracer | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        # Every note the user has sent so far; each is said once, before the next model call.
+        guidance: Callable[[], Sequence[str]] | None = None,
     ) -> None:
         if SUBMIT_TOOL in tools.names():
             raise ValueError(f"the tool name {SUBMIT_TOOL!r} is reserved for the agent loop")
@@ -130,6 +133,7 @@ class Agent[T: FrozenModel]:
         self._plain_answer = output_type is Answer
         self._tracer = tracer or Tracer()
         self._sleep = sleep
+        self._guidance = guidance
 
     async def run(self, task: str, *, ledger: CostLedger | None = None) -> AgentResult[T]:
         """A caller that may cancel the run passes its own `ledger`, to know what was spent."""
@@ -187,6 +191,7 @@ class _Run[T: FrozenModel]:
         # The last request's real size, and how many messages it held.
         self.measured: tuple[int, int] | None = None
         self.pinned: Message | None = None  # the notes as last said again
+        self.guided: list[Message] = []  # the user's notes, as said to this agent
         self.overflowed = False  # compacted for a refused request; reset by an answered one
         self.summary_failures = 0  # summary calls that gave nothing to use
 
@@ -217,6 +222,7 @@ class _Run[T: FrozenModel]:
                     return self._stop(self.cut_off, f"still cut off after {self.turns} model calls")
                 return self._stop("max_turns", f"no answer after {self.turns} model calls")
             offered = definitions
+            self._hear_user()
             self._warn_of_budget()
             if self.turns >= self.spec.max_turns - 1:
                 how = "Answer" if self.agent._plain_answer else f"Call {SUBMIT_TOOL}"
@@ -349,6 +355,16 @@ class _Run[T: FrozenModel]:
                 left = min(left, bought)
         return min(limit, max(FALLBACK_OUTPUT_TOKENS, left))
 
+    def _hear_user(self) -> None:
+        if self.agent._guidance is None:
+            return
+        for note in self.agent._guidance()[len(self.guided) :]:
+            text = user_guidance(self.agent._tracer.redact(note))
+            message = Message(role="user", text=text)
+            self.guided.append(message)
+            self.messages.append(message)
+            self.agent._tracer.event("steering_delivered", agent=self.spec.name, note=note)
+
     def _warn_of_budget(self) -> None:
         """Said in time, a model submits what it has instead of being cut off with nothing."""
         used = self.ledger.usage.budget_tokens()
@@ -434,6 +450,8 @@ class _Run[T: FrozenModel]:
 
     def _pin_notes(self) -> None:
         self.messages = [m for m in self.messages if m is not self.pinned]
+        # A summary may have swallowed what the user said: say it again, word for word.
+        self.messages += [g for g in self.guided if not any(m is g for m in self.messages)]
         self.pinned = None
         if text := self.notes.pinned():
             self.pinned = Message(role="user", text=self.agent._tracer.redact(redact(text)))
