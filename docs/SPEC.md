@@ -59,6 +59,7 @@ All run as `uv run drydock <command>`.
 | `sandbox-image` | A trusted `--repo` (default: current folder) | A Docker image with the project's dependencies |
 | `memory` | `--repo` (default: current folder) | List, show, add, forget, export, import, sync |
 | `graph` | `--repo` (default: current folder) | `build` and `query` a code graph |
+| `improve` | `--repo`; `collect` (also `--pr`), `draft` a skill file, `eval` a proposal | Signals; a proposal; a pass or block with its reasons |
 | `eval`, `eval-review` | Built-in cases | Pass rates, optional HTML report |
 | `mcp-serve` | MCP calls over stdio | One tool, `fix_issue` |
 | `steer` | A run id and a note | The note is saved for a `fix --steerable` run |
@@ -504,6 +505,12 @@ The Docker sandbox ([docker_provider.py](../src/drydock/sandbox/docker_provider.
 `DRYDOCK_SANDBOX=openshell` selects [openshell_provider.py](../src/drydock/sandbox/openshell_provider.py).
 Nothing falls back from one backend to the other. Dependencies come from an image built by
 `sandbox-image` ([image.py](../src/drydock/sandbox/image.py)) from `uv.lock`, `requirements*.txt` or `pyproject.toml`, using hashed wheels only.
+
+Learned skills ([core/learned.py](../src/drydock/core/learned.py),
+[improve/folder.py](../src/drydock/improve/folder.py)): per target repository, in Drydock's data folder, put into the
+prompts of fixers, reviewers, the reproducer and the solver (never judges or checkers), 2000 characters at most.
+`drydock improve eval` ([improve/gate.py](../src/drydock/improve/gate.py)) gates a proposed one: static checks, proof of
+injection, no regression on the eval cases (3 reruns), tokens within 20%, a token budget. It never applies one.
 
 ### 5.6 Memory
 

@@ -76,6 +76,8 @@ async def evaluate_case(
             spawner.tracer,
             hooks=spawner.hooks,
             skills=spawner.skills,
+            learned=spawner.learned,
+            offered=spawner.offered,
             caps=spawner.caps,
         )
     board = History.open(runs_dir, new_run_id())

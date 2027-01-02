@@ -24,6 +24,7 @@ from drydock.agents.fixer import HINTS
 from drydock.agents.localizer import Localization
 from drydock.agents.reproducer import Repro
 from drydock.cli_graph import register_graph
+from drydock.cli_improve import register_improve
 from drydock.cli_memory import attach_pr, open_memory, register_memory
 from drydock.cli_runs import register_runs
 from drydock.cli_runs import tolerant_output as _tolerant_output
@@ -34,6 +35,7 @@ from drydock.config import ConfigError, ModelTier, SandboxBackend, Settings
 from drydock.core.agent import AgentSpec, Answer
 from drydock.core.blackboard import Blackboard, run_lock
 from drydock.core.hooks import default_hooks
+from drydock.core.learned import NO_LEARNED, Learned
 from drydock.core.messages import AgentResult, FrozenModel
 from drydock.core.plugins import NO_PLUGINS, Plugins, load_plugins
 from drydock.core.steering import MAX_NOTE_CHARS, Steerable, Steering
@@ -45,6 +47,7 @@ from drydock.eval.review_cases import REVIEW_CASES, ReviewCase
 from drydock.eval.review_run import ReviewResult, evaluate_reviews, review_summary
 from drydock.eval.run import CaseResult, WebFactory, evaluate, summary
 from drydock.eval.seeded_bugs import CASES, SeededBug
+from drydock.improve.folder import load_learned
 from drydock.integrations.github_api import GitHub, GitHubError
 from drydock.integrations.local_git import GITHUB, GitError, pull_head_archive
 from drydock.integrations.mcp_client import (
@@ -58,7 +61,7 @@ from drydock.integrations.tavily_client import TavilyClient
 from drydock.llm.client import LLMClient, LLMError
 from drydock.llm.factory import create_client
 from drydock.llm.pricing import cost_text
-from drydock.memory.memory import Memory
+from drydock.memory.memory import Memory, repo_key
 from drydock.pipelines.approvals import Decision, assess_pull, report_check
 from drydock.pipelines.fix_ci import CiReport, fix_ci
 from drydock.pipelines.fix_issue import RESUMABLE, FixReport, PlanGate, SavedTest, fix_issue
@@ -112,6 +115,7 @@ register_ship(app)
 register_memory(app)
 register_runs(app)
 register_graph(app)
+register_improve(app)
 
 
 @app.callback()
@@ -362,7 +366,15 @@ def fix(
             title = next((x.strip() for x in issue.splitlines() if x.strip()), "")[:200]
             tracer.event("run_start", repo=str(repo.resolve()), issue=named, title=title)
             board = Blackboard.open(settings.runs_dir, run_id)
+            # `improve collect` finds this repository's runs by it.
+            key = repo_key(repo)
+            tracer.event("run_repo", repo=key)
             spawner = _metered(client, tracer, settings)
+            spawner = replace(
+                spawner,
+                learned=_learned(settings.runs_dir, repo, key, secrets),
+                offered=plugins.offered,
+            )
             memory = None if no_memory else open_memory(settings, repo, secrets)
             if approve_plan and board.get("request", Request) is None:
                 board.put("request", _request(repo, issue))
@@ -516,6 +528,15 @@ def fix(
         except OSError as error:  # the PR exists: don't report the run as failed
             why = redact(str(error), secrets)
             typer.echo(f"Warning: the run's state was not saved: {why}", err=True)
+
+
+def _learned(runs_dir: Path, repo: Path, key: str, secrets: list[str]) -> Learned:
+    """A help, not a need: a folder that can't be trusted is named and left out."""
+    try:
+        return load_learned(runs_dir, repo, key)
+    except (OSError, ValueError) as error:
+        typer.echo(f"Warning: learned skills not used: {redact(str(error), secrets)}", err=True)
+        return NO_LEARNED
 
 
 def _note_end(tracer: Tracer, reason: str) -> None:

@@ -14,16 +14,16 @@ from typing import Annotated, Never
 import typer
 from pydantic import SecretStr, ValidationError
 
-from drydock.agents.steward import MARKER
 from drydock.config import Settings
 from drydock.core.trace import redact
-from drydock.integrations.github_api import TRUSTED_AUTHORS, GitHub, GitHubError
+from drydock.integrations.github_api import GitHub, GitHubError
+from drydock.memory.feedback import trusted
 from drydock.memory.memory import Memory, repo_key
 from drydock.memory.models import MemoryRecord
 from drydock.memory.store import MemoryStore
 
-_BROKEN = (sqlite3.Error, OSError, ValueError)
-_PR_URL = re.compile(r"https://github\.com/([^/]+/[^/]+)/pull/(\d+)")
+BROKEN = (sqlite3.Error, OSError, ValueError)
+PR_URL = re.compile(r"https://github\.com/([^/]+/[^/]+)/pull/(\d+)")
 
 RepoOption = Annotated[Path, typer.Option("--repo", help="The repository the memory is about")]
 
@@ -44,7 +44,7 @@ def attach_pr(memory: Memory, run_id: str, url: str) -> None:
     """Note which PR a run's records went into. The PR exists, so this never fails the run."""
     try:
         memory.attach_pr(run_id, url)
-    except _BROKEN as error:
+    except BROKEN as error:
         typer.echo(f"Warning: the PR was not noted in memory: {redact(str(error))}", err=True)
 
 
@@ -61,13 +61,13 @@ def _memory(settings: Settings, repo: Path | str, secrets: Sequence[str]) -> Mem
     )
 
 
-def _open(repo: Path) -> tuple[Memory, Settings, tuple[str, ...]]:
+def open_command(repo: Path) -> tuple[Memory, Settings, tuple[str, ...]]:
     try:
         settings = Settings()
     except ValidationError as error:
-        _fail("; ".join(e["msg"] for e in error.errors(include_input=False)))
+        fail("; ".join(e["msg"] for e in error.errors(include_input=False)))
     if not repo.is_dir():
-        _fail(f"not a directory: {repo}")
+        fail(f"not a directory: {repo}")
     secrets = tuple(
         value.get_secret_value()
         for name in type(settings).model_fields
@@ -82,41 +82,41 @@ def list_records(
     every: Annotated[bool, typer.Option("--all", help="Every repository's records")] = False,
 ) -> None:
     """One line per record."""
-    memory, _, _ = _open(repo)
+    memory, _, _ = open_command(repo)
     try:
         records = memory.store.all(None if every else memory.repo)
-    except _BROKEN as error:
-        _fail(f"can't read the memory: {error}")
+    except BROKEN as error:
+        fail(f"can't read the memory: {error}")
     if not records:
         typer.echo("Nothing remembered yet.")
     for r in records:
         line = f"{r.id}  {r.kind:8}  {r.weight:.2f}  {r.summary}"
-        typer.echo(_printable(" ".join(line.split("\n"))[:200]))
+        typer.echo(printable(" ".join(line.split("\n"))[:200]))
 
 
 @memory_app.command()
 def show(record_id: str, repo: RepoOption = Path()) -> None:
     """One record in full."""
-    memory, _, _ = _open(repo)
+    memory, _, _ = open_command(repo)
     try:
         record = memory.store.get(record_id)
-    except _BROKEN as error:
-        _fail(f"can't read the memory: {error}")
+    except BROKEN as error:
+        fail(f"can't read the memory: {error}")
     if record is None:
-        _fail(f"no record {record_id!r}")
-    typer.echo(_printable(record.model_dump_json(indent=2)))
+        fail(f"no record {record_id!r}")
+    typer.echo(printable(record.model_dump_json(indent=2)))
 
 
 @memory_app.command()
 def forget(record_id: str, repo: RepoOption = Path()) -> None:
     """Delete one record."""
-    memory, _, _ = _open(repo)
+    memory, _, _ = open_command(repo)
     try:
         found = memory.store.forget(record_id)
-    except _BROKEN as error:
-        _fail(f"can't change the memory: {error}")
+    except BROKEN as error:
+        fail(f"can't change the memory: {error}")
     if not found:
-        _fail(f"no record {record_id!r}")
+        fail(f"no record {record_id!r}")
     typer.echo(f"Forgot {record_id}")
 
 
@@ -129,9 +129,9 @@ def add(
     ] = None,
 ) -> None:
     """Tell Drydock a fact about the repository; fixers see the ones that match an issue."""
-    memory, _, secrets = _open(repo)
+    memory, _, secrets = open_command(repo)
     if not fact.strip():
-        _fail("the fact is empty")
+        fail("the fact is empty")
     record = MemoryRecord.create(
         repo=memory.repo,
         kind="insight",
@@ -140,8 +140,8 @@ def add(
     )
     try:
         memory.store.add(record)
-    except _BROKEN as error:
-        _fail(f"can't change the memory: {error}")
+    except BROKEN as error:
+        fail(f"can't change the memory: {error}")
     typer.echo(f"Remembered {record.id}")
 
 
@@ -152,25 +152,25 @@ def export_records(
     output: Annotated[Path | None, typer.Option("--output", "-o", help="Write here")] = None,
 ) -> None:
     """The records as JSON, for `memory import`."""
-    memory, _, _ = _open(repo)
+    memory, _, _ = open_command(repo)
     try:
         text = memory.store.dump(None if every else memory.repo)
         if output is None:
             typer.echo(text)
         else:
             output.write_text(text, encoding="utf-8")
-    except _BROKEN as error:
-        _fail(f"can't export the memory: {error}")
+    except BROKEN as error:
+        fail(f"can't export the memory: {error}")
 
 
 @memory_app.command(name="import")
 def import_records(file: Path, repo: RepoOption = Path()) -> None:
     """Add records from an export. They reach your fixers, so import only files you trust."""
-    memory, _, _ = _open(repo)
+    memory, _, _ = open_command(repo)
     try:
         count = memory.store.load(file.read_text(encoding="utf-8-sig"))
-    except _BROKEN as error:
-        _fail(f"can't import {file}: {error}")
+    except BROKEN as error:
+        fail(f"can't import {file}: {error}")
     typer.echo(f"Imported {count} records")
 
 
@@ -178,11 +178,11 @@ def import_records(file: Path, repo: RepoOption = Path()) -> None:
 def sync(repo: RepoOption = Path()) -> None:
     """Read from GitHub what became of the remembered PRs: merged ones are trusted more, closed
     ones less, and review comments by owners, members and collaborators are kept."""
-    memory, settings, secrets = _open(repo)
+    memory, settings, secrets = open_command(repo)
     try:
         urls = dict.fromkeys(url for r in memory.store.all(memory.repo) for url in r.unread_prs)
-    except _BROKEN as error:
-        _fail(f"can't read the memory: {error}")
+    except BROKEN as error:
+        fail(f"can't read the memory: {error}")
     if not urls:
         typer.echo("No pull requests to read.")
         return
@@ -197,7 +197,7 @@ async def _sync(
     """Whether any PR could not be read."""
     failed = False
     for url in urls:
-        match = _PR_URL.fullmatch(url)
+        match = PR_URL.fullmatch(url)
         if match is None:
             continue
         slug, number = match[1], int(match[2])
@@ -208,16 +208,9 @@ async def _sync(
                     typer.echo(f"{url}: still open")
                     continue
                 written = (*await github.comments(number), *await github.review_comments(number))
-            # Anyone can comment on a public PR: only people with a say in the repo are kept.
-            comments = tuple(
-                c.body
-                for c in written
-                if c.author_association in TRUSTED_AUTHORS
-                and not c.bot
-                and not c.body.startswith(MARKER)
-            )
+            comments = tuple(c.body for c in trusted(written))
             memory.outcome(url, merged=state == "merged", comments=comments)
-        except (GitHubError, *_BROKEN) as error:
+        except (GitHubError, *BROKEN) as error:
             typer.echo(f"Warning: {url}: {redact(str(error), secrets)}", err=True)
             failed = True
             continue
@@ -225,11 +218,11 @@ async def _sync(
     return failed
 
 
-def _printable(text: str) -> str:
+def printable(text: str) -> str:
     """Without control characters: remembered text could drive the terminal."""
     return "".join(c for c in text if c in "\n\t" or c.isprintable())
 
 
-def _fail(message: str) -> Never:
+def fail(message: str) -> Never:
     typer.echo(f"Error: {message}", err=True)
     raise typer.Exit(2)

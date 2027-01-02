@@ -9,6 +9,8 @@ A plugin is a folder:
     version = "0.1.0"
     description = "One line."
     reproducer_skills = ["my-skill"]     # offered to the reproducer
+    fixer_skills = ["my-skill"]          # offered to every fixer
+    reviewer_skills = ["my-skill"]       # offered to every reviewer
     protected_files = ["*.test.js"]      # fixers can't write these, on top of the built-in list
 
     [[fixers]]                           # one more fixer, beside the built-in three
@@ -53,6 +55,8 @@ class Manifest(FrozenModel):
     version: Line
     description: Line
     reproducer_skills: tuple[Name, ...] = ()
+    fixer_skills: tuple[Name, ...] = ()
+    reviewer_skills: tuple[Name, ...] = ()
     protected_files: tuple[Line, ...] = Field(default=(), max_length=30)
     fixers: tuple[PluginFixer, ...] = Field(default=(), max_length=MAX_FIXERS)
 
@@ -80,6 +84,21 @@ class Plugins(FrozenModel):
     def reproducer_skills(self) -> tuple[str, ...]:
         names = (name for p in self.loaded for name in p.manifest.reproducer_skills)
         return tuple(dict.fromkeys(names))
+
+    @property
+    def offered(self) -> dict[str, tuple[Skill, ...]]:
+        """The guides for existing fixers and reviewers, for `Spawner.offered`."""
+        found: dict[str, dict[str, Skill]] = {}
+        for plugin in self.loaded:
+            known = {s.name: s for s in (*builtin_skills(), *plugin.skills)}
+            manifest = plugin.manifest
+            for role, names in (
+                ("fixer", manifest.fixer_skills),
+                ("reviewer", manifest.reviewer_skills),
+            ):
+                for name in names:
+                    found.setdefault(role, {})[name] = known[name]
+        return {role: tuple(skills.values()) for role, skills in found.items()}
 
     def protects(self, path: str) -> bool:
         """Whether some plugin keeps fixers from writing `path`. Case-insensitive."""
@@ -118,6 +137,7 @@ def load_plugins(
         # Only its own skills or the built-in ones: not another plugin's, whatever the order.
         known = {s.name for s in (*builtin_skills(), *plugin.skills)}
         wanted = [*plugin.manifest.reproducer_skills]
+        wanted += [*plugin.manifest.fixer_skills, *plugin.manifest.reviewer_skills]
         wanted += [name for fixer in plugin.manifest.fixers for name in fixer.skills]
         if unknown := sorted(set(wanted) - known):
             raise ValueError(f"plugin {folder}: unknown skill(s): {', '.join(unknown)}")
