@@ -52,8 +52,13 @@ class TestRunner:
         """What the `tests.run` tool executes."""
         if self.name == "node":
             argv = ["node", "--test", "--test-reporter=spec"]
+            # Node matches a pattern against a test's names joined by spaces. Named tests are
+            # only filtered if every path names one, or a whole file's tests would be left out.
+            named = [path.split("::", 1)[1] for path in paths if "::" in path]
             if keyword:
                 argv.append(f"--test-name-pattern={keyword}")
+            elif paths and len(named) == len(paths):
+                argv += [f"--test-name-pattern={_name_pattern(name)}" for name in named]
             return [*argv, *(path.split("::")[0] for path in paths)]
         argv = ["python", "-m", self.name]
         if self.name == "pytest":
@@ -96,6 +101,13 @@ class TestRunner:
         return path, source, f"Canary{tag}.test_canary_{tag}"
 
 
+def _name_pattern(name: str) -> str:
+    """The `--test-name-pattern` for one test id's name, as `node_proof` writes it."""
+    name = re.sub(r" #\d+$", "", name).replace(" > ", " ")
+    plain = re.sub(r"\\([\\#>])", r"\1", name)
+    return "^" + re.sub(r"[.*+?^${}()|\[\]\\/]", r"\\\g<0>", plain) + "$"
+
+
 def _dotted(path: str) -> str:
     file, _, rest = path.partition("::")
     name = file.removesuffix(".py").replace("/", ".")
@@ -123,7 +135,7 @@ UNITTEST = TestRunner(
 
 # Lock files, and config that Node or a tool beside it reads.
 _NODE_CONFIG = re.compile(
-    r"package(?:-lock)?\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|node\.config\.json"
+    r"bun\.lockb?|package(?:-lock)?\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|node\.config\.json"
     r"|(?:ts|js)config(?:\.[\w-]+)*\.json|\.babelrc.*|\.mocharc.*|\.c8rc.*|\.nycrc.*"
     r"|(?:babel|jest|vite|vitest)\.(?:config|setup|workspace)\..+"
 )
@@ -196,7 +208,7 @@ async def _node_project(sandbox: Sandbox, files: set[str]) -> bool:
     return (
         isinstance(scripts, dict)
         and scripts.get("test") == "node --test"
-        and "pretest" not in scripts
+        and not {"pretest", "posttest"} & set(scripts)  # `npm test` runs them, we don't
     )
 
 

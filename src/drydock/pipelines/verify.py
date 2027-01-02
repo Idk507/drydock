@@ -16,6 +16,7 @@ from drydock.codegraph.resolve import is_test_path
 from drydock.core.caps import Caps
 from drydock.core.messages import FrozenModel
 from drydock.pipelines.forgery import make_controls, suspicious_lines
+from drydock.pipelines.node_proof import UNSUPPORTED_NODE
 from drydock.pipelines.proof import SuiteResult, new_tag_file, parse_results, without_marks
 from drydock.pipelines.runners import PYTEST, TestRunner, get_runner
 from drydock.pipelines.tidy import lint_output, tidy
@@ -90,6 +91,8 @@ async def run_suite(
         tag_file = new_tag_file()
         await copy.write_text(tag_file, nonce)
         result = await copy.exec(runner.suite_command(tag_file, *paths))
+        if runner.name == "node" and result.exit_code == UNSUPPORTED_NODE:
+            raise SandboxError(result.stderr.strip())  # say why, not "no results"
         return None if result.timed_out else parse_results(result.stdout, nonce)
     finally:
         await copy.close()

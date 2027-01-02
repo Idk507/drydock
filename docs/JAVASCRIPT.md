@@ -9,12 +9,14 @@ decides how results are produced or reported**.
 **One path: Node's built-in `node --test`.**
 
 - A project is treated as a Node project only when its root `package.json` has exactly
-  `"test": "node --test"`, with no `pretest` script and no `workspaces`, and nothing in it points
+  `"test": "node --test"`, with no `pretest` or `posttest` script and no `workspaces`, and nothing in it points
   to Python (`pyproject.toml`, `setup.py`, `setup.cfg`, `tox.ini`, `conftest.py`, pytest config
   or a `.py` test file).
-- The `test` script is read, never run. Drydock's own driver (`pipelines/node_proof.py`), passed
-  with `node -e`, finds the test files by Node's default name patterns and runs them one at a time
-  with the `node:test` `run()` API. No reporter, setup file or config of the repository is loaded.
+- The `test` script is read, never run. Drydock's own driver (`pipelines/node_proof.py`) finds
+  the test files by Node's default name patterns and runs them with the `node:test` `run()` API,
+  side by side like `node --test`, at most 4 at once. No reporter, setup file or config of the repository is
+  loaded. A short `node -e` script writes the driver to the temporary folder and starts it: from
+  Node 24, `run()` hands a driver's own `-e` to its children.
 - Each file runs in a child process. The driver (the parent) holds the run's random tag, reads it
   and deletes its file before any repository code runs, and writes the results line itself. It
   starts with `--disable-sigusr1`, so a child can't open the debugger in it.
@@ -59,8 +61,8 @@ This was not checked in a container.
 
 ## The sandbox image
 
-Runs have no network. The image needs Node 22.18 or newer (older ones report no results, so the
-gates fail closed), git, and the project's dependencies. Module lookup walks up from
+Runs have no network. The image needs Node 22.18 or newer 22.x, or 24 or newer (others are
+refused with a message saying so), git, and the project's dependencies. Module lookup walks up from
 `/workspace`, so packages installed in `/node_modules` are found. Build such an image yourself
 from a lock file you trust, and pass it with `--image`:
 
@@ -75,5 +77,5 @@ USER 1000:1000
 WORKDIR /workspace
 ```
 
-This image was not built or run. The driver was tested with Node 22.19 on Windows, without a
-sandbox.
+This image was not built or run. The driver's tests ran with Node 22.19 and 24.16 on Windows,
+without a sandbox; CI runs them with Node 24 on Windows and Linux.

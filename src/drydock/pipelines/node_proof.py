@@ -6,22 +6,51 @@ results. The report is in `proof.py`'s shape, and a test's id is `path/to/x.test
 A child can still forge what it says about its own file: see `docs/JAVASCRIPT.md`.
 """
 
+import json
+
 from drydock.pipelines.proof import _MARK, _PROOF_MARK, PROVEN
 
-# `--disable-sigusr1`: or a child could signal this process to open its debugger, and read the
-# tag. A Node without the flag refuses to start, so nothing is reported.
-LAUNCH = ("node", "--disable-sigusr1", "--input-type=commonjs", "-e")
+LAUNCH = ("node", "--input-type=commonjs", "-e")
+UNSUPPORTED_NODE = 3  # the exit code for a Node the driver won't run on
+
+# What `node -e` runs. It writes the driver to a file outside the repository and starts that:
+# `run()` passes a process's own options on to its children, and from Node 24 that can't be
+# undone, so a driver given with `-e` would run again in place of each test file.
+# `--disable-sigusr1`: or a child could signal the driver to open its debugger, and read the tag.
+_BOOT = r"""
+process.on('SIGUSR1', () => {})  // no debugger in this process either
+const [major, minor] = process.versions.node.split('.').map(Number)
+if (!((major === 22 && minor >= 18) || major >= 24)) {
+  process.stderr.write(`drydock: Node ${process.versions.node} is not supported: node --test ` +
+    'projects need Node 22.18 or newer 22.x, or 24 or newer in the sandbox image\n')
+  process.exit(UNSUPPORTED)
+}
+const fs = require('node:fs')
+const path = require('node:path')
+const folder = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'drydock-'))
+const driver = path.join(folder, 'driver.cjs')
+fs.writeFileSync(driver, DRIVER)
+const done = require('node:child_process').spawnSync(
+  process.execPath, ['--disable-sigusr1', driver, ...process.argv.slice(1)], { stdio: 'inherit' })
+fs.rmSync(folder, { recursive: true, force: true })
+process.exit(done.status ?? 1)
+"""
+
+
+def _boot(driver: str) -> str:
+    head = f"const UNSUPPORTED = {UNSUPPORTED_NODE}\nconst DRIVER = {json.dumps(driver)}\n"
+    return head + _BOOT
+
 
 _COMMON = r"""
 const fs = require('node:fs')  // "node:" names can't be stood in for by the repository
 const path = require('node:path')
 const { run } = require('node:test')
 
-const [tagFile, ...wanted] = process.argv.slice(1)
+const [tagFile, ...wanted] = process.argv.slice(2)
 // Read and deleted before any repo code runs, so that code can't repeat it.
 const nonce = fs.readFileSync(tagFile, 'ascii').trim()
 fs.unlinkSync(tagFile)
-process.execArgv.splice(0)  // run() hands these to its children, which would run this script
 
 // Node's default name patterns. The `test` script of the repository is never run.
 function testFiles(folder = '.') {
@@ -61,7 +90,9 @@ async function runFile(file, log) {
       const suite = data.details?.type === 'suite'
       if (suite && !(failed && error?.failureType !== 'subtestsFailed')) continue
       if (data.skip !== undefined || data.todo !== undefined) continue
-      let name = [...stack.slice(0, data.nesting), data.name].join(' > ')
+      // Escaped, so a name can't look like a nested one or like a repeat's number.
+      const parts = [...stack.slice(0, data.nesting), data.name]
+      let name = parts.map((part) => part.replace(/[\\#>]/g, '\\$&')).join(' > ')
       const count = (seen.get(name) ?? 0) + 1
       seen.set(name, count)
       if (count > 1) name += ' #' + count
@@ -82,8 +113,21 @@ async function runTests(paths, log) {
     ids.get(file).add(item)
   }
   const all = { passed: [], failed: [], proven: [], broken: [] }
-  for (const [file, asked] of ids) {
-    const found = await runFile(file, log)
+  // Files run side by side, as `node --test` runs them, but never more than 4: the sandbox
+  // has little memory and may report more cores than it gives.
+  const files = [...ids.keys()]
+  const results = []
+  let next = 0
+  const worker = async () => {
+    while (next < files.length) {
+      const at = next++
+      results[at] = await runFile(files[at], log)
+    }
+  }
+  const workers = Math.min(Math.max(require('node:os').availableParallelism() - 1, 1), 4)
+  await Promise.all(Array.from({ length: workers }, worker))
+  for (const [at, [file, asked]] of [...ids].entries()) {
+    const found = results[at]
     const chosen = (id) => asked.has(file) || asked.has(id)
     for (const key of ['passed', 'failed', 'proven']) all[key].push(...found[key].filter(chosen))
     if (found.broken) all.broken.push(file)
@@ -92,7 +136,7 @@ async function runTests(paths, log) {
 }
 """
 
-PROOF_SCRIPT = f"""{_COMMON}
+_PROOF = f"""{_COMMON}
 async function main() {{
   // Everything the tests print goes to stderr: only this script writes to stdout.
   const found = await runTests(wanted, (text) => process.stderr.write(text))
@@ -104,7 +148,7 @@ async function main() {{
 main()
 """
 
-SUITE_SCRIPT = f"""{_COMMON}
+_SUITE = f"""{_COMMON}
 async function main() {{
   const output = []
   const found = await runTests(wanted, (text) => output.push(text))
@@ -123,3 +167,6 @@ async function main() {{
 }}
 main()
 """
+
+PROOF_SCRIPT = _boot(_PROOF)
+SUITE_SCRIPT = _boot(_SUITE)
