@@ -8,7 +8,7 @@ code. Without `push`, nothing is written to GitHub and the patch is only saved.
 import asyncio
 import sqlite3
 from collections.abc import Callable
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, suppress
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal
@@ -17,7 +17,7 @@ from drydock.agents.steward import MARKER, IssueRequested, is_stop_command, may_
 from drydock.core.blackboard import Blackboard, run_lock
 from drydock.core.messages import FrozenModel
 from drydock.core.subagent import MeteredSpawner, Spawner
-from drydock.core.trace import new_run_id, redact
+from drydock.core.trace import Tracer, new_run_id, redact
 from drydock.integrations.github_api import (
     MAX_LISTED_ITEMS,
     Comment,
@@ -27,7 +27,7 @@ from drydock.integrations.github_api import (
 )
 from drydock.integrations.safe_text import safe_markdown
 from drydock.memory.memory import Memory
-from drydock.pipelines.fix_issue import FixReport, fix_issue
+from drydock.pipelines.fix_issue import FixReport, fix_issue, trace_end
 from drydock.pipelines.publish import describe_fix, issue_text, open_fix_pr
 from drydock.pipelines.review_fix import FixReview, pr_opened, review_fix
 from drydock.pipelines.solo import solve_issue
@@ -104,7 +104,11 @@ async def fix_from_issue(
     publishing = False
     with run_lock(runs_dir, run_id):
         board = Blackboard.open(runs_dir, run_id)
+        # The agents are traced with the job; this run's folder says what it was and how it ended.
+        record = Tracer.for_run(runs_dir, run_id, secrets=secrets)
         try:
+            named = f"{github.repo}#{number}"
+            record.event("run_start", repo=github.repo, issue=named, title=request.title[:200])
             await say(f"**Drydock is working on this issue** (run `{run_id}`).")
             base = await github.default_branch()
             tip = await github.branch_tip(base)
@@ -116,6 +120,7 @@ async def fix_from_issue(
                 try:
                     solve = solve_issue if mode == "solo" else fix_issue
                     report = await solve(text, sandbox, spawner, board, memory=memory)
+                    trace_end(record, report)
                     patch = _save(runs_dir / run_id, report, run_id)
                     if report.stage != "VERIFIED" or report.fix is None:
                         give_back_if_timed_out()
@@ -169,6 +174,8 @@ async def fix_from_issue(
                 state.run_failed(key, what, claim)
             raise
         except Exception as error:
+            with suppress(OSError):  # only the kind: its text may quote code or output
+                record.event("run_failed", error=type(error).__name__)
             # Docker, the model or GitHub failed: adding the label again should work (capped).
             # Once publishing, only a clear refusal shows that no pull request was opened.
             if not publishing or (isinstance(error, GitHubError) and error.status in REFUSED):
