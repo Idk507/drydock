@@ -12,6 +12,7 @@ from drydock.config import Settings
 from drydock.core.blackboard import RunState, Stage
 from drydock.core.steering import add_note
 from drydock.core.trace import redact
+from drydock.pipelines.fix_issue import PlanGate
 
 # Where some agent may still take a turn.
 _GOING: tuple[Stage, ...] = (
@@ -43,15 +44,26 @@ def steer(
         _fail(f"no saved run {run_id!r} in {settings.runs_dir}")
     values = (getattr(settings, name) for name in type(settings).model_fields)
     secrets = [v.get_secret_value() for v in values if isinstance(v, SecretStr)]
-    try:
+
+    def check() -> None:
         # Read only: opening the board would save it, over what the run is writing.
-        stage = RunState.model_validate_json(state.read_text(encoding="utf-8")).stage
-        if stage not in _GOING:
-            _fail(f"that run is over ({stage})")
-        add_note(settings.runs_dir, run_id, redact(note, secrets))
+        saved = RunState.model_validate_json(state.read_text(encoding="utf-8"))
+        if saved.stage not in _GOING:
+            _fail(f"that run is over ({saved.stage})")
+        if "steering" not in saved.entries:
+            _fail("that run does not read notes: it was not started with --steerable")
+        plan = saved.entries.get("plan")
+        if plan is not None and PlanGate.model_validate(plan).status == "rejected":
+            _fail("the plan of that run was rejected, so it will not continue")
+
+    try:
+        add_note(settings.runs_dir, run_id, redact(note, secrets), check=check)
     except (OSError, ValueError) as error:
         _fail(redact(str(error), secrets))
-    typer.echo("Note saved. A `fix --steerable` run reads it before its next model call.")
+    typer.echo(
+        "Note saved. The run reads it before its next model call, and says so if it stops "
+        "without reading it."
+    )
 
 
 def _fail(message: str) -> Never:

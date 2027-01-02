@@ -185,9 +185,12 @@ uv run drydock fix --repo C:\path\to\project --issue-file bug.md --plugin C:\pat
 - `--approve-plan` stops after reproducing and shows the plan (cause, files, failing test) before
   any fixer runs. At a terminal you approve, reject or add a note. Without one, the run stops and
   `--resume <run id> --approve` (optionally `--note`) continues it. A rejected run stays rejected.
+  The approval holds only for the same repository and issue text.
 - `--steerable` lets `drydock steer <run id> "..."` add a note while the run goes on. The agent at
   work reads it before its next model call, marked as your guidance. The judges and reviewers never
-  see it, and the checks are the same. Notes come only from that command.
+  see it, and the checks are the same. Notes come only from that command. A resumed run keeps
+  reading them. A run takes at most 20 notes (8000 characters), and says if it stopped with any
+  unread.
 - Read the test and the diff yourself: test code runs in the same process as the proof.
 
 `fix` also shows its fixers the repository's `CLAUDE.md` and `AGENTS.md`, taken from the base

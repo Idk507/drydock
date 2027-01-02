@@ -7,15 +7,25 @@ is advice to the agent doing the work; the gates are code and judges that never 
 """
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 from drydock.core.filelock import locked
+from drydock.core.messages import FrozenModel
 from drydock.core.untrusted import fenced
 
 MAX_NOTE_CHARS = 2000
+MAX_NOTES = 20  # of one run, with `MAX_RUN_CHARS`: every agent is told all of them
+MAX_RUN_CHARS = 8000
 # The agents that do the work, by name or name prefix. Judges and reviewers are never listed:
 # a note must not be able to talk a check round.
 _STEERED = ("triage", "explorer-", "localizer", "reproducer", "fixer-", "solver")
+
+
+class Steerable(FrozenModel):
+    """Saved on the blackboard of a run started with `--steerable`."""
+
+    enabled: bool = True
 
 
 def steerable(agent: str) -> bool:
@@ -32,26 +42,49 @@ def user_guidance(note: str) -> str:
     )
 
 
-def add_note(runs_dir: Path, run_id: str, note: str) -> None:
+def add_note(
+    runs_dir: Path, run_id: str, note: str, *, check: Callable[[], None] = lambda: None
+) -> None:
+    """`check` runs under the notes' lock and raises if the run can no longer take a note."""
     note = note.strip()
     if not note or len(note) > MAX_NOTE_CHARS:
         raise ValueError(f"a note needs 1 to {MAX_NOTE_CHARS} characters")
     folder = runs_dir / run_id
-    with (
-        locked(folder / "notes.lock", wait_s=5.0),
-        (folder / "notes.jsonl").open("a", encoding="utf-8", newline="\n") as handle,
-    ):
-        handle.write(json.dumps(note) + "\n")
+    with locked(folder / "notes.lock", wait_s=5.0):
+        check()
+        earlier = Steering(runs_dir, run_id)._read()
+        if len(earlier) >= MAX_NOTES or sum(map(len, earlier)) + len(note) > MAX_RUN_CHARS:
+            raise ValueError(
+                f"this run takes no more notes (at most {MAX_NOTES}, {MAX_RUN_CHARS} characters)"
+            )
+        path = folder / "notes.jsonl"
+        torn = path.is_file() and not path.read_bytes().endswith((b"\n",))
+        with path.open("a", encoding="utf-8", newline="\n") as handle:
+            # A write cut off half-way must not swallow this one: end its line first.
+            handle.write(("\n" if torn else "") + json.dumps(note) + "\n")
 
 
 class Steering:
     def __init__(self, runs_dir: Path, run_id: str) -> None:
-        self._path = runs_dir / run_id / "notes.jsonl"
+        self._folder = runs_dir / run_id
+        self._heard = 0
 
     def notes(self) -> tuple[str, ...]:
-        """Every note so far, oldest first. A line still being written is left for next time."""
+        """Every note so far, oldest first, for the agents of this run."""
+        found = self._read()
+        self._heard = len(found)
+        return found
+
+    def unread(self) -> int:
+        """Notes no agent has been given. Taken under the lock, so a note being saved as the run
+        ends is either counted here or refused by its `check`."""
+        with locked(self._folder / "notes.lock", wait_s=5.0):
+            return len(self._read()) - self._heard
+
+    def _read(self) -> tuple[str, ...]:
+        """A line still being written is left for next time, and a torn one is skipped."""
         try:
-            text = self._path.read_text(encoding="utf-8", errors="replace")
+            text = (self._folder / "notes.jsonl").read_text(encoding="utf-8", errors="replace")
         except OSError:
             return ()
         found: list[str] = []

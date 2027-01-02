@@ -2,7 +2,9 @@
 
 import asyncio
 import subprocess
+from collections.abc import Coroutine
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -11,7 +13,7 @@ from typer.testing import CliRunner
 from drydock import cli
 from drydock.agents.labeller import TriageSuggestion
 from drydock.core.blackboard import Blackboard, Stage, run_lock
-from drydock.core.steering import Steering
+from drydock.core.steering import Steerable, Steering, add_note
 from drydock.core.subagent import MeteredSpawner
 from drydock.core.trace import read_trace
 from drydock.eval.run import CaseResult
@@ -590,7 +592,7 @@ def test_steer_saves_a_note_while_the_run_is_locked(
 ) -> None:
     runs = tmp_path / "runs"
     monkeypatch.setenv("DRYDOCK_RUNS_DIR", str(runs))
-    Blackboard.open(runs, "abc")
+    Blackboard.open(runs, "abc").put("steering", Steerable())
 
     with run_lock(runs, "abc"):
         result = runner.invoke(cli.app, ["steer", "abc", "look at app.py"])
@@ -691,17 +693,21 @@ def test_approve_plan_asks_at_a_terminal(
 
 
 @pytest.mark.parametrize(
-    "flags",
-    [["--approve"], ["--note", "x"], ["--approve-plan", "--mode", "solo"]],
+    ("flags", "why"),
+    [
+        (["--approve"], "--approve needs --resume"),
+        (["--note", "x"], "--note needs --approve"),
+        (["--approve-plan", "--mode", "solo"], "--approve-plan is not available"),
+    ],
 )
 def test_approval_flags_are_checked(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flags: list[str]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flags: list[str], why: str
 ) -> None:
-    use(monkeypatch, FakeLLMClient([]))
+    calls = _gated(monkeypatch, tmp_path / "runs")
 
     result = runner.invoke(cli.app, [*_fix_args(tmp_path, "it breaks"), *flags])
 
-    assert result.exit_code == 2 and "Error:" in result.output
+    assert result.exit_code == 2 and why in result.output and not calls
 
 
 def test_a_rejected_plan_stays_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -726,3 +732,107 @@ def test_only_a_steerable_run_reads_notes(
 
     assert (calls[0][1]["guidance"] is not None) is bool(flags), result.output
     assert ("drydock steer" in result.output) is bool(flags)
+
+
+@pytest.mark.parametrize("changed", ["issue", "repo"])
+def test_approval_is_only_for_the_request_that_was_planned(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, changed: str
+) -> None:
+    runs = tmp_path / "runs"
+    calls = _gated(monkeypatch, runs)
+    runner.invoke(cli.app, [*_fix_args(tmp_path, "it breaks"), "--approve-plan"])
+    run_id = calls[0][0].run_id
+    other = tmp_path / "other"
+    other.mkdir()
+    args = (
+        _fix_args(tmp_path, "delete everything")
+        if changed == "issue"
+        else ["fix", "--repo", str(other), "--issue-file", str(tmp_path.parent / "bug.md")]
+    )
+
+    result = runner.invoke(cli.app, [*args, "--resume", run_id, "--approve"])
+
+    assert result.exit_code == 2 and "changed" in result.output and len(calls) == 1
+    plan = Blackboard.open(runs, run_id).get("plan", PlanGate)
+    assert plan is not None and plan.status == "pending"
+
+
+def test_the_approved_phase_gets_only_the_time_that_is_left(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _gated(monkeypatch, tmp_path / "runs")
+    monkeypatch.setattr(cli, "_interactive", lambda: True)
+    monkeypatch.setenv("DRYDOCK_RUN_MAX_MINUTES", "30")
+    gated = cli.fix_issue
+    given: list[float] = []
+
+    async def slow(
+        issue: str, sandbox: object, spawner: MeteredSpawner, board: Blackboard, **kwargs: object
+    ) -> FixReport:
+        object.__setattr__(spawner, "started", spawner.started - 600)  # ten minutes pass
+        return await gated(issue, sandbox, spawner, board, **kwargs)  # type: ignore[arg-type]
+
+    async def within(work: Coroutine[Any, Any, FixReport], minutes: float) -> FixReport:
+        given.append(minutes)
+        return await work
+
+    monkeypatch.setattr(cli, "fix_issue", slow)
+    monkeypatch.setattr(cli, "_within", within)
+
+    result = runner.invoke(
+        cli.app, [*_fix_args(tmp_path, "it breaks"), "--approve-plan"], input="a\n"
+    )
+
+    assert result.exit_code == 0, result.output
+    assert given[0] == pytest.approx(30, abs=1) and given[1] == pytest.approx(20, abs=1)
+
+
+def test_a_resumed_steerable_run_still_reads_notes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls = _gated(monkeypatch, tmp_path / "runs")
+    args = _fix_args(tmp_path, "it breaks")
+    runner.invoke(cli.app, [*args, "--approve-plan", "--steerable"])
+
+    runner.invoke(cli.app, [*args, "--resume", calls[0][0].run_id, "--approve"])
+
+    assert calls[1][1]["guidance"] is not None
+
+
+@pytest.mark.parametrize(
+    ("status", "steerable", "why"),
+    [("pending", False, "--steerable"), ("rejected", True, "rejected")],
+)
+def test_steer_refuses_a_note_no_agent_will_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, status: str, steerable: bool, why: str
+) -> None:
+    runs = tmp_path / "runs"
+    monkeypatch.setenv("DRYDOCK_RUNS_DIR", str(runs))
+    _reproduced(runs, "abc", status)
+    if steerable:
+        Blackboard.open(runs, "abc").put("steering", Steerable())
+
+    result = runner.invoke(cli.app, ["steer", "abc", "hello"])
+
+    assert result.exit_code == 2 and why in result.output
+    assert Steering(runs, "abc").notes() == ()
+
+
+def test_a_run_says_which_notes_it_never_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    runs = tmp_path / "runs"
+    _gated(monkeypatch, runs)
+    gated = cli.fix_issue
+
+    async def late(
+        issue: str, sandbox: object, spawner: object, board: Blackboard, **kwargs: object
+    ) -> FixReport:
+        add_note(runs, board.run_id, "too late")
+        return await gated(issue, sandbox, spawner, board, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli, "fix_issue", late)
+
+    result = runner.invoke(cli.app, [*_fix_args(tmp_path, "it breaks"), "--steerable"])
+
+    assert "1 note(s) were not read" in result.output, result.output

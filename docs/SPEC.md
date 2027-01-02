@@ -284,11 +284,15 @@ stateDiagram-v2
   rejects or adds a note to the plan. It is saved as `plan` in `state.json`, and `fix_issue` refuses
   to fix a plan that is not approved. Without a terminal the run stops there, and
   `--resume <run id> --approve [--note "..."]` continues. The note goes to the fixers, not the judge.
+  The plan is bound to the repository path and a hash of the issue text; a resume with others is
+  refused. The approved phase gets only the time the run has left.
 - `--steerable`: `drydock steer <run id> "..."` appends to `notes.jsonl` under its own lock, never
   the run lock. Triage, explorers, localizer, reproducer, fixers and the solo solver get each note
   before their next model call, labelled as user guidance; agents started later get it too. Judges
   and reviewers never do. No agent, sandbox, issue or web page can write a note, and the gates of
-  section 3 do not change.
+  section 3 do not change. Being steerable is saved with the run, so a resume reads notes too.
+  `steer` refuses a run that is over, rejected or not steerable, and a run takes at most 20 notes
+  (8000 characters). A run that stops with unread notes says how many.
 
 ### 4.3 Solo mode (`--mode solo`)
 

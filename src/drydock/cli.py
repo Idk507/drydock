@@ -5,6 +5,7 @@ uv run drydock ask --repo . "Where is the agent loop implemented?"
 """
 
 import asyncio
+import hashlib
 import re
 import sys
 import unicodedata
@@ -31,9 +32,9 @@ from drydock.config import ConfigError, ModelTier, SandboxBackend, Settings
 from drydock.core.agent import AgentSpec, Answer
 from drydock.core.blackboard import Blackboard, run_lock
 from drydock.core.hooks import default_hooks
-from drydock.core.messages import AgentResult
+from drydock.core.messages import AgentResult, FrozenModel
 from drydock.core.plugins import NO_PLUGINS, Plugins, load_plugins
-from drydock.core.steering import MAX_NOTE_CHARS, Steering
+from drydock.core.steering import MAX_NOTE_CHARS, Steerable, Steering
 from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.core.trace import Tracer, new_run_id, redact
@@ -335,19 +336,33 @@ def fix(
         _fail(str(error))
     if resume is not None:
         _check_resumable(settings.runs_dir, resume)
-        _approval(settings.runs_dir, resume, secrets, gate=approve_plan, approve=approve, note=note)
+        _approval(
+            settings.runs_dir,
+            resume,
+            secrets,
+            request=_request(repo, issue),
+            gate=approve_plan,
+            approve=approve,
+            note=note,
+        )
     # The code the fix is verified on, kept for the review: --repo may change meanwhile.
     kept: list[DockerSandbox] | None = [] if open_pr else None
     # One loop for the fix and its review: the LLM client's connections belong to the loop
     # that opened them.
     with asyncio.Runner() as runner:
+        notes: Steering | None = None
         try:
             tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
             board = Blackboard.open(settings.runs_dir, run_id)
             spawner = _metered(client, tracer, settings)
             memory = None if no_memory else open_memory(settings, repo, secrets)
+            if approve_plan and board.get("request", Request) is None:
+                board.put("request", _request(repo, issue))
             if steerable:
-                spawner = replace(spawner, guidance=Steering(settings.runs_dir, run_id).notes)
+                board.put("steering", Steerable())  # a resume reads notes too
+            if board.get("steering", Steerable) is not None:
+                notes = Steering(settings.runs_dir, run_id)
+                spawner = replace(spawner, guidance=notes.notes)
                 how = f'drydock steer {run_id} "..."'
                 typer.echo(f"run {run_id}; to add a note: {how}", err=True)
 
@@ -370,7 +385,8 @@ def fix(
                             mode=mode,
                             approve_plan=approve_plan,
                         ),
-                        settings.run_max_minutes,
+                        # What is left: a second phase gets no new allowance.
+                        max(settings.run_max_minutes - (monotonic() - spawner.started) / 60, 0.0),
                     )
                 )
 
@@ -391,6 +407,9 @@ def fix(
                     typer.echo(_how_to_approve(run_id))
         except (LLMError, SandboxError, McpError, OSError) as error:
             _fail(redact(str(error), secrets))
+        finally:
+            if notes is not None:
+                _report_unread(notes)
 
         reason = _printable(redact(report.reason, secrets))
         typer.echo(f"{report.stage}: {reason}" if reason else report.stage)
@@ -496,11 +515,37 @@ def _check_resumable(runs_dir: Path, run_id: str) -> None:
         _fail(f"that run is at {stage}; only {' or '.join(RESUMABLE)} can be resumed")
 
 
+class Request(FrozenModel):
+    """What a plan was made for, so an approval can't be spent on something else."""
+
+    repo: str
+    issue_sha256: str
+
+
+def _request(repo: Path, issue: str) -> Request:
+    digest = hashlib.sha256(issue.encode("utf-8", errors="replace")).hexdigest()
+    return Request(repo=str(repo.resolve()), issue_sha256=digest)
+
+
+def _report_unread(notes: Steering) -> None:
+    try:
+        unread = notes.unread()
+    except OSError:
+        return
+    if unread:
+        typer.echo(
+            f"{unread} note(s) were not read before the run stopped; a --resume reads them, "
+            "if the run can be resumed",
+            err=True,
+        )
+
+
 def _approval(
     runs_dir: Path,
     run_id: str,
     secrets: list[str],
     *,
+    request: "Request",
     gate: bool,
     approve: bool,
     note: str | None,
@@ -515,6 +560,11 @@ def _approval(
         if approve:
             _fail("that run has no plan waiting for approval")
         return
+    planned = board.get("request", Request)
+    if planned is None:
+        board.put("request", request)
+    elif planned != request:
+        _fail("the issue or the repository changed since that plan was made; start a new run")
     if plan.status == "rejected":
         _fail("the plan of that run was rejected; start a new run")
     if approve:
