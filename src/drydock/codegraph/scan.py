@@ -6,6 +6,7 @@ and no loop is walked. The secret files and folders the sandbox copy skips are s
 
 import os
 import stat
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,7 +31,16 @@ class Scan:
     truncated: bool
 
 
-def scan_repo(root: Path) -> Scan:
+class BuildStopped(Exception):
+    """The caller no longer wants the graph."""
+
+
+def scan_repo(
+    root: Path,
+    only: Collection[str] | None = None,
+    stopped: Callable[[], bool] = lambda: False,
+) -> Scan:
+    """With `only`, no other file is opened."""
     top = root.resolve()
     found: list[SourceFile] = []
     skipped = entries = total = 0
@@ -46,6 +56,8 @@ def scan_repo(root: Path) -> Scan:
             continue
         below: list[str] = []
         for entry in children:
+            if stopped():
+                raise BuildStopped
             entries += 1
             if entries > MAX_ENTRIES:
                 truncated = True
@@ -59,6 +71,8 @@ def scan_repo(root: Path) -> Scan:
                         below.append(path)
                     continue
                 if not entry.name.endswith(".py") or is_secret_path(path) or not _safe(path):
+                    continue
+                if only is not None and path not in only:
                     continue
                 info = entry.stat(follow_symlinks=False)
                 if not stat.S_ISREG(info.st_mode):  # a pipe would block the read

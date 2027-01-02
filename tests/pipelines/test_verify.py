@@ -1,6 +1,7 @@
 """The patch text must apply with real `git apply`, and keep each file's own conventions."""
 
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
@@ -250,10 +251,12 @@ class Runs:
         )
 
 
-async def measure(*outcomes: str) -> tuple[Baseline | None, list[str], Runs]:
+async def measure(
+    *outcomes: str, not_failing: Callable[[str], None] = lambda why: None
+) -> tuple[Baseline | None, list[str], Runs]:
     sandbox, notes = Runs(*outcomes), []
     baseline = await verify_module.measure_baseline(
-        cast(ExecSandbox, sandbox), "tests/test_x.py", note=notes.append
+        cast(ExecSandbox, sandbox), "tests/test_x.py", note=notes.append, not_failing=not_failing
     )
     return baseline, notes, sandbox
 
@@ -289,7 +292,9 @@ async def test_two_lost_runs_give_no_baseline_and_say_why(outcome: str, why: str
 
 
 async def test_a_reproduction_that_does_not_fail_gives_no_baseline() -> None:
-    baseline, notes, _ = await measure("ok", "ok", "green")
+    green: list[str] = []
 
-    assert baseline is None
-    assert "no failing test" in notes[-1]
+    baseline, lost, _ = await measure("timeout", "ok", "ok", "green", not_failing=green.append)
+
+    assert baseline is None and len(lost) == 1  # the retried run, and nothing else
+    assert "no failing test" in green[-1]

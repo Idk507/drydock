@@ -430,7 +430,12 @@ async def test_a_test_with_no_baseline_counts_toward_the_limit(
     measured: list[str] = []
 
     async def measure(
-        base: ExecSandbox, path: str, runner: TestRunner, *, note: Callable[[str], None]
+        base: ExecSandbox,
+        path: str,
+        runner: TestRunner,
+        *,
+        note: Callable[[str], None],
+        **_: object,
     ) -> Baseline | None:
         measured.append(path)
         note("suite run 1 timed out (exit code 124)")

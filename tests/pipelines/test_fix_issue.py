@@ -1187,3 +1187,27 @@ async def test_only_the_localizer_and_fixer_get_the_extra_code_tools(tmp_path: P
     # triage and the explorer don't, the localizer does, the reproducer and judge don't
     assert given[:6] == [False, False, True, False, False, False]
     assert given[6:] and all(given[6:])  # the fixer
+
+
+async def test_a_baseline_with_no_failing_test_is_not_called_a_lost_run(tmp_path: Path) -> None:
+    class Green(Suite):
+        async def exec(self, argv: Sequence[str]) -> ExecResult:
+            if "DRYDOCK-RESULTS" in argv[3]:
+                found = f'\nDRYDOCK-RESULTS {self.files[argv[4]]} {{"code": 0}}\n'
+                return ExecResult(exit_code=0, stdout=found, stderr="")
+            return await super().exec(argv)
+
+    report = await fix_issue(
+        "add(1, 1) returns 0",
+        Green(),
+        Spawner(FakeLLMClient(script()), Tracer(tmp_path / "trace.jsonl")),
+        Blackboard.open(tmp_path, "r"),
+        strategies=("symbols",),
+        hints=("minimal",),
+    )
+
+    assert report.stage == "NO_VALID_FIX"
+    assert "no failing test" in report.reason
+    assert "did not report results" not in report.reason
+    kinds = [e["kind"] for e in read_trace(tmp_path / "trace.jsonl")]
+    assert "baseline_repro_did_not_fail" in kinds and "baseline_run_lost" not in kinds

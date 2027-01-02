@@ -75,8 +75,17 @@ FEATURE_NOTE = (
 )
 
 
-def no_baseline(lost: Sequence[str]) -> str:
-    """Why no fix can be judged, naming the run that failed last."""
+def trace_baseline(spawner: Spawner, lost: Sequence[str], green: Sequence[str]) -> None:
+    for why in lost:
+        spawner.tracer.event("baseline_run_lost", why=why)
+    for why in green:
+        spawner.tracer.event("baseline_repro_did_not_fail", why=why)
+
+
+def no_baseline(lost: Sequence[str], green: Sequence[str]) -> str:
+    """Why no fix can be judged: the reproduction did not fail, or else the run lost last."""
+    if green:
+        return f"there is no baseline ({green[-1]}), so no fix can be judged"
     which = f" ({lost[-1]})" if lost else ""
     return f"the existing tests did not report results{which}, so no fix can be judged"
 
@@ -402,11 +411,13 @@ async def _fix_stage(
         board.advance("FIXING")
     test_path = repro.test_path
     lost: list[str] = []
-    baseline = await measure_baseline(base, test_path, runner, note=lost.append)
-    for why in lost:
-        spawner.tracer.event("baseline_run_lost", why=why)
+    green: list[str] = []
+    baseline = await measure_baseline(
+        base, test_path, runner, note=lost.append, not_failing=green.append
+    )
+    trace_baseline(spawner, lost, green)
     if baseline is None:
-        raise _Stop(no_baseline(lost))
+        raise _Stop(no_baseline(lost, green))
     task = (
         f"{context}\n\nLocalization:\n{localization.model_dump_json()}\n\n"
         f"Reproduction test: {test_path}\n{fenced('test', spawner.tracer.redact(content))}\n"

@@ -35,6 +35,7 @@ from drydock.pipelines.fix_issue import (
     _recall,
     _remember,
     no_baseline,
+    trace_baseline,
 )
 from drydock.pipelines.fixers import FEEDBACK_ROUNDS, NOT_ACCEPTED
 from drydock.pipelines.guidance import agent_guidance
@@ -242,13 +243,15 @@ class _Gates:
         try:
             await trial.write_text(path, content)
             lost: list[str] = []
-            baseline = await measure_baseline(trial, path, self.runner, note=lost.append)
+            green: list[str] = []
+            baseline = await measure_baseline(
+                trial, path, self.runner, note=lost.append, not_failing=green.append
+            )
         finally:
             await trial.close()
-        for why in lost:
-            self.spawner.tracer.event("baseline_run_lost", why=why)
+        trace_baseline(self.spawner, lost, green)
         if baseline is None:
-            self.why = no_baseline(lost)
+            self.why = no_baseline(lost, green)
             return f"{self.why}. {_NO_MORE}"
         await self.base.write_text(path, content)
         # What commands changed so far must not reach the patch through a later fs.edit.

@@ -6,6 +6,7 @@ changed. Links depend on several files, so they are resolved again whenever anyt
 
 import hashlib
 import sqlite3
+from collections.abc import Callable, Collection
 from contextlib import closing
 from pathlib import Path
 from typing import Any, Self
@@ -15,7 +16,7 @@ from pydantic import ValidationError
 from drydock.codegraph.models import BuildStats, Confidence, Link, Symbol
 from drydock.codegraph.parse import FileFacts, parse_source
 from drydock.codegraph.resolve import is_test_path, resolve
-from drydock.codegraph.scan import scan_repo
+from drydock.codegraph.scan import BuildStopped, scan_repo
 
 # Change it when parsing or resolving changes, so old stores are rebuilt.
 VERSION = "3"
@@ -59,8 +60,15 @@ class CodeGraph:
     def __exit__(self, *_: object) -> None:
         self._db.close()
 
-    def build(self, root: Path) -> BuildStats:
-        scan = scan_repo(root)
+    def build(
+        self,
+        root: Path,
+        only: Collection[str] | None = None,
+        stopped: Callable[[], bool] = lambda: False,
+    ) -> BuildStats:
+        """`only` limits which files are opened. `stopped` is asked between files; once it says
+        yes, `BuildStopped` is raised and the store is left as it was."""
+        scan = scan_repo(root, only, stopped)
         with self._db, closing(self._db.cursor()) as db:
             row = db.execute("SELECT value FROM meta WHERE key = 'version'").fetchone()
             if row is None or row[0] != VERSION:
@@ -72,6 +80,8 @@ class CodeGraph:
             facts: dict[str, FileFacts] = {}
             parsed = unparsed = 0
             for source in scan.files:
+                if stopped():
+                    raise BuildStopped
                 digest = hashlib.sha256(source.data).hexdigest()
                 known = old.get(source.path)
                 if known is not None and known[0] == digest:

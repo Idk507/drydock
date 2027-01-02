@@ -107,9 +107,10 @@ async def measure_baseline(
     runner: TestRunner = PYTEST,
     *,
     note: Callable[[str], None] = lambda why: None,
+    not_failing: Callable[[str], None] = lambda why: None,
 ) -> Baseline | None:
     """None if there is nothing to judge a fix by. `note` is told of each run that reported no
-    results, and last why there is no baseline."""
+    results; `not_failing` if the reproduction ran and had no failing test."""
 
     async def finished(label: str, *tests: str) -> SuiteResult | None:
         # Once more if there are no results, as in `verify`.
@@ -130,7 +131,7 @@ async def measure_baseline(
     if repro is None:
         return None
     if not repro.failed:
-        note(f"the reproduction run reported no failing test (exit code {repro.code})")
+        not_failing(f"the reproduction run reported no failing test (exit code {repro.code})")
         return None
     return Baseline(
         passed=frozenset(first.passed) & frozenset(second.passed),

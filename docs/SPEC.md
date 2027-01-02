@@ -114,7 +114,8 @@ The review must be complete and have no important finding. The PR is always a dr
 
 A suite run that reports no results while the baseline is measured is tried once more. The trace
 (`baseline_run_lost`) and the run's reason name the run and say whether it timed out, with its exit
-code. Without a baseline there is still no verdict.
+code. A reproduction that runs but does not fail is reported as that (`baseline_repro_did_not_fail`),
+not as a lost run. Without a baseline there is still no verdict.
 
 ### 2.6 Safety invariants
 
@@ -592,7 +593,7 @@ Each file is a prompt, a budget and an output type. **Why separate agents:** fre
 |---|---|
 | [memory/](../src/drydock/memory/) | Section 5.6 |
 | [codegraph/](../src/drydock/codegraph/) | Files, classes, functions and links from `ast`, in SQLite. Built to help find the file to change. Agents see it only with `DRYDOCK_CODE_GRAPH=true` |
-| [tools/codegraph.py](../src/drydock/tools/codegraph.py) | `code.graph`: definitions, callers and imports, read-only, for the localizer, fixers and solver. Off by default. Built by parsing the host copy; nothing in the repo runs |
+| [tools/codegraph.py](../src/drydock/tools/codegraph.py) | `code.graph`: definitions, callers and imports, read-only, for the localizer, fixers and solver. Off by default. Built by parsing the host copy, opening only files the sandbox also holds; nothing in the repo runs |
 | [eval/seeded_bugs.py](../src/drydock/eval/seeded_bugs.py), [run.py](../src/drydock/eval/run.py) | Ten planted bugs with hidden checks |
 | [eval/review_cases.py](../src/drydock/eval/review_cases.py), [review_run.py](../src/drydock/eval/review_run.py) | Labelled diffs for review precision and recall |
 | [eval/swebench_lite.py](../src/drydock/eval/swebench_lite.py) | SWE-bench Lite subset from your own files. `--gold` checks an image without a model. `--mode solo` compares designs |
