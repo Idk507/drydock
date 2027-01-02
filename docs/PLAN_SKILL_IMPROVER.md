@@ -1,6 +1,7 @@
 # Plan: a scheduled skill improver with an eval gate
 
-Status: draft, nothing built. Based on Warp's two-skill loop
+Status: phases 1 to 3 built and tested with fakes only (2027-01-02); no live, Docker or real-PR run.
+Phases 4 and 5 not started. Based on Warp's two-skill loop
 (https://claude.com/resources/articles/how-warp-builds-self-improving-agents-on-claude).
 
 ## 1. Goal
@@ -126,7 +127,17 @@ and `apply` needs a person.
 
 Build 1 to 3 first. A proposer without a working gate has nothing to hold it back.
 
+As built (phases 1 to 3):
+
+- `improve draft <skill.md> --for fixer|reviewer|reproducer` writes a proposal by hand.
+- The gate uses only the existing eval cases. Target cases built from feedback (4.4 step 3) and
+  held-out cases are not built, so a pass is always "unproven".
+- The seeded bugs are judged in pipeline mode only.
+- Only `fix` loads learned skills; steward, issue triggers and `mcp-serve` do not.
+- `apply` does not exist: add a skill to the `learned` folder by hand (see the README).
+
 ## 7. Decisions needed
 
-1. Learned skills per target repo first (recommended), or edits to Drydock's built-in skills?
-2. Token budget per `improve eval` run.
+1. Decided: learned skills per target repository; built-in skills are not edited.
+2. Token budget per `improve eval` run: 4,000,000 by default (`--max-tokens`). Not yet checked against a
+   live run; the review cases' cost is not known.

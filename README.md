@@ -372,6 +372,20 @@ as `skill_injected`. The folder can't add agents, tools, protected files or budg
 don't read it. With no folder nothing changes. It is never read from inside the target repository.
 Plugins can also name `fixer_skills` and `reviewer_skills`; those are listed for the agent to load.
 
+**The eval gate.** Test a skill you wrote before you add it:
+
+```powershell
+uv run drydock improve draft C:\drafts\our-names.md --for fixer --repo C:\path\to\repo
+uv run drydock improve eval <proposal-id> --repo C:\path\to\repo     # --case, --max-tokens (default 4000000)
+```
+
+`eval` runs the current and the proposed skills on the seeded bugs (fixer, reproducer) or the review
+cases (reviewer). It blocks the proposal on a failed static check (URLs, fetch or install commands,
+words about skipping tests or rules, size), if the text never reached an agent, on a regression (a
+failure is rerun 3 times first), on more than 20% extra tokens, or if the budget runs out. It calls
+your model many times and never applies anything. A pass shows no harm on these cases, not that the
+skill helps; the static checks are a filter, so read the skill yourself.
+
 ### Measure
 
 These call your model many times, so start with one case.
