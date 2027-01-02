@@ -66,6 +66,7 @@ from drydock.sandbox.docker_provider import DockerSandbox
 from drydock.sandbox.image import BASE_IMAGE, build_image
 from drydock.sandbox.policy import SandboxPolicy
 from drydock.sandbox.select import create_sandbox
+from drydock.tools.codegraph import code_graph
 from drydock.tools.fs import fs_tools
 from drydock.tools.search import search_tools
 
@@ -332,6 +333,7 @@ def fix(
                         backend=settings.sandbox,
                         servers=servers,
                         mode=mode,
+                        graph=settings.code_graph,
                     ),
                     settings.run_max_minutes,
                 )
@@ -476,6 +478,7 @@ async def _fix(
     backend: SandboxBackend,
     servers: Sequence[McpServerConfig] = (),
     mode: Literal["pipeline", "solo"] = "pipeline",
+    graph: bool = False,
 ) -> FixReport:
     """With `keep`, a verified fix also leaves an untouched copy of the code there, for the
     caller to review on and close."""
@@ -484,10 +487,20 @@ async def _fix(
     try:
         if keep is not None:
             keep.append(await sandbox.snapshot())  # before any agent can change it
-        async with _with_mcp(spawner, servers) as tooled:
+        async with (
+            _with_mcp(spawner, servers) as tooled,
+            code_graph(repo, sandbox, enabled=graph, tracer=spawner.tracer) as code_tools,
+        ):
             solve = solve_issue if mode == "solo" else fix_issue
             report = await solve(
-                issue, sandbox, tooled, board, web=web, plugins=plugins, memory=memory
+                issue,
+                sandbox,
+                tooled,
+                board,
+                web=web,
+                plugins=plugins,
+                memory=memory,
+                code_tools=code_tools,
             )
         verified = report.stage == "VERIFIED"
         return report

@@ -45,7 +45,8 @@ class CodeGraph:
     def __init__(self, database: Path | str) -> None:
         if database != ":memory:":
             Path(database).parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(database)
+        # A build may run in a worker thread; it ends before anything queries.
+        self._db = sqlite3.connect(database, check_same_thread=False)
         try:
             self._db.executescript(_SCHEMA)
         except sqlite3.Error:

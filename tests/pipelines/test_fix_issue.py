@@ -16,9 +16,10 @@ from drydock.agents.pr_author import pr_author_spec
 from drydock.agents.reproducer import write_test_tool
 from drydock.core.agent import SUBMIT_TOOL
 from drydock.core.blackboard import Blackboard
-from drydock.core.messages import ToolCall
+from drydock.core.messages import FrozenModel, ToolCall
 from drydock.core.subagent import MeteredSpawner, Spawner
-from drydock.core.tools import ToolRegistry
+from drydock.core.tools import ToolRegistry, tool
+from drydock.core.trace import Tracer, read_trace
 from drydock.integrations.tavily_client import TavilyClient
 from drydock.llm.client import LLMError, LLMResponse
 from drydock.llm.fake import FakeLLMClient
@@ -346,7 +347,7 @@ class Suite(MemorySandbox):
         )
 
     async def snapshot(self) -> "Suite":
-        copy = Suite()
+        copy = type(self)()
         copy.files = dict(self.files)
         return copy
 
@@ -1137,3 +1138,52 @@ def test_feature_specs_keep_the_budgets_and_names() -> None:
     assert feature.model_copy(update={"system_prompt": bug.system_prompt}) == bug
     assert '"feat: "' in pr_author_spec(feature=True).system_prompt
     assert pr_author_spec(feature=False).system_prompt.count('"fix: "') == 1
+
+
+async def test_a_lost_baseline_says_which_run_and_why(tmp_path: Path) -> None:
+    class Slow(Suite):
+        async def exec(self, argv: Sequence[str]) -> ExecResult:
+            if "DRYDOCK-RESULTS" in argv[3]:
+                return ExecResult(exit_code=124, stdout="", stderr="", timed_out=True)
+            return await super().exec(argv)
+
+    report = await fix_issue(
+        "add(1, 1) returns 0",
+        Slow(),
+        Spawner(FakeLLMClient(script()), Tracer(tmp_path / "trace.jsonl")),
+        Blackboard.open(tmp_path, "r"),
+        strategies=("symbols",),
+        hints=("minimal",),
+    )
+
+    assert (report.stage, report.fix) == ("NO_VALID_FIX", None)
+    assert "did not report results" in report.reason
+    assert "suite run 1, try 2 of 2, timed out (exit code 124)" in report.reason
+    lost = [e for e in read_trace(tmp_path / "trace.jsonl") if e["kind"] == "baseline_run_lost"]
+    assert len(lost) == 2
+
+
+async def test_only_the_localizer_and_fixer_get_the_extra_code_tools(tmp_path: Path) -> None:
+    class Args(FrozenModel):
+        name: str
+
+    @tool("code.graph", "look up")
+    async def lookup(args: Args) -> str:
+        return ""
+
+    client = FakeLLMClient([*script(), *patched(GOOD)])
+    await fix_issue(
+        "add(1, 1) returns 0",
+        Suite(),
+        Spawner(client),
+        Blackboard.open(tmp_path, "r"),
+        strategies=("symbols",),
+        hints=("minimal",),
+        max_parallel=1,
+        code_tools=[lookup],
+    )
+
+    given = [any(t.name == "code.graph" for t in r.tools) for r in client.requests]
+    # triage and the explorer don't, the localizer does, the reproducer and judge don't
+    assert given[:6] == [False, False, True, False, False, False]
+    assert given[6:] and all(given[6:])  # the fixer

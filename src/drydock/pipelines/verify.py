@@ -7,7 +7,7 @@ accepted patches the smallest wins.
 """
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from difflib import unified_diff
 from pathlib import PurePosixPath
 from uuid import uuid4
@@ -19,7 +19,7 @@ from drydock.pipelines.forgery import make_controls, suspicious_lines
 from drydock.pipelines.proof import SuiteResult, new_tag_file, parse_results, without_marks
 from drydock.pipelines.runners import PYTEST, TestRunner, get_runner
 from drydock.pipelines.tidy import lint_output, tidy
-from drydock.sandbox.base import ExecSandbox, SandboxError
+from drydock.sandbox.base import ExecResult, ExecSandbox, SandboxError
 from drydock.tools.shell import format_result
 
 BOM = chr(0xFEFF)  # the byte-order mark some Windows editors write
@@ -81,6 +81,12 @@ async def run_suite(
     base: ExecSandbox, changes: Mapping[str, str], *paths: str, runner: TestRunner = PYTEST
 ) -> SuiteResult | None:
     """Tests on a throwaway copy of `base` with `changes` applied."""
+    return (await _run_suite(base, changes, *paths, runner=runner))[0]
+
+
+async def _run_suite(
+    base: ExecSandbox, changes: Mapping[str, str], *paths: str, runner: TestRunner
+) -> tuple[SuiteResult | None, ExecResult]:
     copy = await base.snapshot()
     try:
         for path, content in changes.items():
@@ -89,18 +95,42 @@ async def run_suite(
         tag_file = new_tag_file()
         await copy.write_text(tag_file, nonce)
         result = await copy.exec(runner.suite_command(tag_file, *paths))
-        return None if result.timed_out else parse_results(result.stdout, nonce)
+        found = None if result.timed_out else parse_results(result.stdout, nonce)
+        return found, result
     finally:
         await copy.close()
 
 
 async def measure_baseline(
-    base: ExecSandbox, test_path: str, runner: TestRunner = PYTEST
+    base: ExecSandbox,
+    test_path: str,
+    runner: TestRunner = PYTEST,
+    *,
+    note: Callable[[str], None] = lambda why: None,
 ) -> Baseline | None:
-    first = await run_suite(base, {}, runner=runner)
-    second = await run_suite(base, {}, runner=runner)
-    repro = await run_suite(base, {}, test_path, runner=runner)
-    if first is None or second is None or repro is None or not repro.failed:
+    """None if there is nothing to judge a fix by. `note` is told of each run that reported no
+    results, and last why there is no baseline."""
+
+    async def finished(label: str, *tests: str) -> SuiteResult | None:
+        # Once more if there are no results, as in `verify`.
+        for attempt in (1, 2):
+            found, ran = await _run_suite(base, {}, *tests, runner=runner)
+            if found is not None:
+                return found
+            note(f"{label}, try {attempt} of 2, {_lost(ran)}")
+        return None
+
+    first = await finished("suite run 1")
+    if first is None:
+        return None
+    second = await finished("suite run 2")
+    if second is None:
+        return None
+    repro = await finished("reproduction run", test_path)
+    if repro is None:
+        return None
+    if not repro.failed:
+        note(f"the reproduction run reported no failing test (exit code {repro.code})")
         return None
     return Baseline(
         passed=frozenset(first.passed) & frozenset(second.passed),
@@ -108,6 +138,14 @@ async def measure_baseline(
         still_broken=frozenset(first.broken) | frozenset(second.broken),
         runner=runner.name,
     )
+
+
+def _lost(ran: ExecResult) -> str:
+    """Why a suite run has no results."""
+    if ran.timed_out:
+        return f"timed out (exit code {ran.exit_code})"
+    cut = "; its output was cut at the sandbox's limit" if ran.truncated else ""
+    return f"reported no results (exit code {ran.exit_code}{cut})"
 
 
 async def verify(
