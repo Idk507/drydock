@@ -113,6 +113,11 @@ Among accepted patches the smallest wins.
 **Gate 3: publishing** ([review_fix.py](../src/drydock/pipelines/review_fix.py), `--open-pr` only).
 The review must be complete and have no important finding. The PR is always a draft.
 
+A suite run that reports no results while the baseline is measured is tried once more. The trace
+(`baseline_run_lost`) and the run's reason name the run and say whether it timed out, with its exit
+code. A reproduction that runs but does not fail is reported as that (`baseline_repro_did_not_fail`),
+not as a lost run. Without a baseline there is still no verdict.
+
 ### 2.6 Safety invariants
 
 | Invariant | Where enforced |
@@ -602,7 +607,8 @@ Each file is a prompt, a budget and an output type. **Why separate agents:** fre
 | Module | What and why |
 |---|---|
 | [memory/](../src/drydock/memory/) | Section 5.6 |
-| [codegraph/](../src/drydock/codegraph/) | Files, classes, functions and links from `ast`, in SQLite. Built to help find the file to change. **No agent uses it** |
+| [codegraph/](../src/drydock/codegraph/) | Files, classes, functions and links from `ast`, in SQLite. Built to help find the file to change. Agents see it only with `DRYDOCK_CODE_GRAPH=true` |
+| [tools/codegraph.py](../src/drydock/tools/codegraph.py) | `code.graph`: definitions, callers and imports, read-only, for the localizer, fixers and solver. Off by default. Built by parsing the host copy, opening only files the sandbox also holds; nothing in the repo runs |
 | [eval/seeded_bugs.py](../src/drydock/eval/seeded_bugs.py), [run.py](../src/drydock/eval/run.py) | Ten planted bugs with hidden checks |
 | [eval/review_cases.py](../src/drydock/eval/review_cases.py), [review_run.py](../src/drydock/eval/review_run.py) | Labelled diffs for review precision and recall |
 | [eval/swebench_lite.py](../src/drydock/eval/swebench_lite.py) | SWE-bench Lite subset from your own files. `--gold` checks an image without a model. `--mode solo` compares designs |
@@ -653,7 +659,7 @@ are unsupported (django, sympy, pytest), and the grading script is not the offic
 | Cost | A model without a built-in or user-given price shows "unknown", and USD limits do not apply. User prices are flat (no long-prompt tier) and matched on the model id the provider reports |
 | Memory in Actions | The issue workflow example does not keep `memory.db` between jobs |
 | Approvals | Observe mode only. The check run needs a GitHub App token |
-| Code graph | Built, not used by agents. Module-level variables are not seen, so `from package import name` can link a submodule when `name` is a variable of the package |
+| Code graph | Off by default, and its effect on agents is not measured. Only `fix` and the SWE-bench runner offer it, not `steward` or `mcp-serve`. It shows the code before any change, and call maps are incomplete. Module-level variables are not seen, so `from package import name` can link a submodule when `name` is a variable of the package |
 | Git tools | Built and tested, given to no agent. The sandbox does not copy `.git` |
 | Memory | The on/off effect has not been measured |
 

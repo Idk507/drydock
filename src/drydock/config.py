@@ -306,6 +306,9 @@ class Settings(BaseSettings):
     log_level: LogLevel = Field(default="INFO", validation_alias="DRYDOCK_LOG_LEVEL")
     # Remember fixes and failures between runs, in memory.db beside the runs.
     memory: bool = Field(default=True, validation_alias="DRYDOCK_MEMORY")
+    # Give the localizer, fixers and solver a read-only lookup of callers, definitions and
+    # imports. Off by default: it has not been shown to help.
+    code_graph: bool = Field(default=False, validation_alias="DRYDOCK_CODE_GRAPH")
     # A ceiling for one whole run, on top of each agent's own budget.
     run_max_usd: PositiveFloat = Field(default=10.0, validation_alias="DRYDOCK_RUN_MAX_USD")
     run_max_minutes: PositiveFloat = Field(default=90.0, validation_alias="DRYDOCK_RUN_MAX_MINUTES")

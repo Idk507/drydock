@@ -71,6 +71,7 @@ from drydock.sandbox.docker_provider import DockerSandbox
 from drydock.sandbox.image import BASE_IMAGE, build_image
 from drydock.sandbox.policy import SandboxPolicy
 from drydock.sandbox.select import create_sandbox
+from drydock.tools.codegraph import code_graph
 from drydock.tools.fs import fs_tools
 from drydock.tools.search import search_tools
 
@@ -384,6 +385,7 @@ def fix(
                             servers=servers,
                             mode=mode,
                             approve_plan=approve_plan,
+                            graph=settings.code_graph,
                         ),
                         # What is left: a second phase gets no new allowance.
                         max(settings.run_max_minutes - (monotonic() - spawner.started) / 60, 0.0),
@@ -659,6 +661,7 @@ async def _fix(
     backend: SandboxBackend,
     servers: Sequence[McpServerConfig] = (),
     mode: Literal["pipeline", "solo"] = "pipeline",
+    graph: bool = False,
     approve_plan: bool = False,
 ) -> FixReport:
     """With `keep`, a verified fix also leaves an untouched copy of the code there, for the
@@ -668,10 +671,20 @@ async def _fix(
     try:
         if keep is not None:
             keep.append(await sandbox.snapshot())  # before any agent can change it
-        async with _with_mcp(spawner, servers) as tooled:
+        async with (
+            _with_mcp(spawner, servers) as tooled,
+            code_graph(repo, sandbox, enabled=graph, tracer=spawner.tracer) as code_tools,
+        ):
             if mode == "solo":
                 report = await solve_issue(
-                    issue, sandbox, tooled, board, web=web, plugins=plugins, memory=memory
+                    issue,
+                    sandbox,
+                    tooled,
+                    board,
+                    web=web,
+                    plugins=plugins,
+                    memory=memory,
+                    code_tools=code_tools,
                 )
             else:
                 report = await fix_issue(
@@ -683,6 +696,7 @@ async def _fix(
                     plugins=plugins,
                     memory=memory,
                     approve_plan=approve_plan,
+                    code_tools=code_tools,
                 )
         verified = report.stage == "VERIFIED"
         return report

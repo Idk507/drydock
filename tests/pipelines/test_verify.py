@@ -1,6 +1,7 @@
 """The patch text must apply with real `git apply`, and keep each file's own conventions."""
 
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
@@ -8,9 +9,9 @@ import pytest
 
 from drydock.core.diff import parse_diff
 from drydock.pipelines import verify as verify_module
-from drydock.pipelines.proof import SuiteResult
+from drydock.pipelines.proof import _MARK, SuiteResult
 from drydock.pipelines.verify import BOM, Baseline, _like, unified
-from drydock.sandbox.base import ExecSandbox, SandboxError
+from drydock.sandbox.base import ExecResult, ExecSandbox, SandboxError
 
 PAGE_BREAK, LINE_SEP = chr(12), chr(0x2028)  # str.splitlines breaks on both; git does not
 
@@ -218,3 +219,82 @@ def test_other_test_namings_are_tests(path: str) -> None:
 @pytest.mark.parametrize("path", ["pkg/prompts/system.md", "pkg/skills/review/SKILL.md"])
 def test_markdown_the_program_reads_counts_as_a_fix(path: str) -> None:
     assert not verify_module.is_test_or_document(path)
+
+
+class Runs:
+    """A sandbox whose suite runs are scripted: "ok", "timeout", "crash", "cut" or "green"."""
+
+    def __init__(self, *outcomes: str) -> None:
+        self.outcomes = list(outcomes)
+        self.tags: dict[str, str] = {}
+
+    async def snapshot(self) -> "Runs":
+        return self
+
+    async def write_text(self, path: str, text: str) -> None:
+        self.tags[path] = text
+
+    async def close(self) -> None:
+        pass
+
+    async def exec(self, argv: list[str]) -> ExecResult:
+        outcome = self.outcomes.pop(0)
+        if outcome == "timeout":
+            return ExecResult(exit_code=124, stdout="", stderr="", timed_out=True)
+        if outcome in ("crash", "cut"):
+            return ExecResult(exit_code=3, stdout="", stderr="", truncated=outcome == "cut")
+        nonce = next(self.tags[arg] for arg in argv if arg in self.tags)
+        failed = () if outcome == "green" else ("tests/test_x.py::test_bug",)
+        result = SuiteResult(code=1, passed=("tests/test_y.py::test_old",), failed=failed)
+        return ExecResult(
+            exit_code=1, stdout=f"{_MARK} {nonce} {result.model_dump_json()}", stderr=""
+        )
+
+
+async def measure(
+    *outcomes: str, not_failing: Callable[[str], None] = lambda why: None
+) -> tuple[Baseline | None, list[str], Runs]:
+    sandbox, notes = Runs(*outcomes), []
+    baseline = await verify_module.measure_baseline(
+        cast(ExecSandbox, sandbox), "tests/test_x.py", note=notes.append, not_failing=not_failing
+    )
+    return baseline, notes, sandbox
+
+
+@pytest.mark.parametrize("lost", [0, 1, 2])
+async def test_a_baseline_run_without_results_is_tried_once_more(lost: int) -> None:
+    outcomes = ["ok", "ok", "ok"]
+    outcomes.insert(lost, "timeout")
+
+    baseline, notes, sandbox = await measure(*outcomes)
+
+    assert baseline is not None and baseline.passed == {"tests/test_y.py::test_old"}
+    assert not sandbox.outcomes
+    [note] = notes
+    assert ["suite run 1", "suite run 2", "reproduction run"][lost] in note
+    assert "timed out (exit code 124)" in note
+
+
+@pytest.mark.parametrize(
+    ("outcome", "why"),
+    [
+        ("timeout", "timed out (exit code 124)"),
+        ("crash", "reported no results (exit code 3)"),
+        ("cut", "output was cut"),
+    ],
+)
+async def test_two_lost_runs_give_no_baseline_and_say_why(outcome: str, why: str) -> None:
+    baseline, notes, sandbox = await measure("ok", outcome, outcome)
+
+    assert baseline is None and not sandbox.outcomes  # the reproduction is not run
+    assert len(notes) == 2
+    assert "suite run 2" in notes[-1] and why in notes[-1]
+
+
+async def test_a_reproduction_that_does_not_fail_gives_no_baseline() -> None:
+    green: list[str] = []
+
+    baseline, lost, _ = await measure("timeout", "ok", "ok", "green", not_failing=green.append)
+
+    assert baseline is None and len(lost) == 1  # the retried run, and nothing else
+    assert "no failing test" in green[-1]
