@@ -197,6 +197,7 @@ class CostRecorder(Hook):
             total_usd=self.total_usd,
             total_tokens=self.tokens,
             unpriced=self.unpriced,
+            call_unpriced=event.unpriced,
         )
 
 

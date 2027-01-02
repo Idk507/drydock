@@ -8,7 +8,7 @@ itself holds, passed in by value, and anything shaped like a common API key.
 import json
 import re
 from collections.abc import Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
@@ -138,7 +138,8 @@ def traced_run(tracer: Tracer, folder: Path, **start: Any) -> Iterator[None]:
             yield
         except BaseException as error:  # a time limit cancels: that is how the run ended too
             # Only the kind: its text may quote code or output.
-            tracer.event("run_failed", error=type(error).__name__)
+            with suppress(OSError):  # the note must not replace the error it is about
+                tracer.event("run_failed", error=type(error).__name__)
             raise
 
 

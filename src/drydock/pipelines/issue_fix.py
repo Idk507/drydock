@@ -27,7 +27,7 @@ from drydock.integrations.github_api import (
 )
 from drydock.integrations.safe_text import safe_markdown
 from drydock.memory.memory import Memory
-from drydock.pipelines.fix_issue import FixReport, fix_issue, trace_end
+from drydock.pipelines.fix_issue import FixReport, fix_issue
 from drydock.pipelines.publish import describe_fix, issue_text, open_fix_pr
 from drydock.pipelines.review_fix import FixReview, pr_opened, review_fix
 from drydock.pipelines.solo import solve_issue
@@ -122,7 +122,6 @@ async def fix_from_issue(
                     try:
                         solve = solve_issue if mode == "solo" else fix_issue
                         report = await solve(text, sandbox, spawner, board, memory=memory)
-                        trace_end(spawner.tracer, report)
                         patch = _save(runs_dir / run_id, report, run_id)
                         if report.stage != "VERIFIED" or report.fix is None:
                             give_back_if_timed_out()
@@ -142,6 +141,8 @@ async def fix_from_issue(
                 if not review.passed:
                     why = "found something important" if review.report.blocking else "is incomplete"
                     detail = _first_problem(review, secrets)
+                    stopped = f"No pull request: the review {why}: {detail}"
+                    spawner.tracer.event("run_stopped", reason=stopped)
                     give_back_if_timed_out()
                     await say(
                         "**No pull request:** the fix passed its tests, but the review "
@@ -156,6 +157,7 @@ async def fix_from_issue(
                 description, _ = await describe_fix(text, report, spawner, secrets=secrets)
                 if state.stopped(key) or await _stopped(github, await github.comments(number)):
                     state.stop(key)
+                    spawner.tracer.event("run_stopped", reason=f"No pull request: {STOPPED}")
                     return IssueResult(
                         outcome="SKIPPED", reason=STOPPED, run_id=run_id, patch=patch
                     )

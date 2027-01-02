@@ -9,6 +9,7 @@ shown.
 import json
 import math
 import re
+import sys
 from collections import deque
 from collections.abc import Iterator, Mapping
 from datetime import datetime
@@ -18,7 +19,7 @@ from typing import Annotated, Any, Never
 import typer
 from pydantic import BaseModel, SecretStr, ValidationError
 
-from drydock.config import Settings
+from drydock.config import ConfigError, Settings
 from drydock.core.steering import Steering
 from drydock.core.trace import redact
 from drydock.llm.pricing import cost_text
@@ -82,6 +83,14 @@ class RunView(BaseModel):
 
 def register_runs(app: typer.Typer) -> None:
     app.add_typer(runs_app, name="runs")
+
+
+def tolerant_output() -> None:
+    """A redirected Windows console can't encode every character a model writes."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="replace")
 
 
 def load_run(runs_dir: Path, run_id: str, secrets: tuple[str, ...]) -> RunView | None:
@@ -198,7 +207,7 @@ class _Reader:
         self.secrets = tuple(sorted(secrets, key=len, reverse=True))
         self.view = RunView(run_id=run_id)
         self.totals = Totals()
-        # Agents that started and have not ended, oldest first, by name.
+        # Agents that started and have not ended, by name; an end goes with the latest start.
         self.open: dict[str, list[tuple[AgentRow | None, datetime | None]]] = {}
         self.spent: dict[str, tuple[int, int, int]] = {}  # an agent's last `cost` line
         self.rejected: deque[Rejection] = deque(maxlen=MAX_ITEMS)
@@ -209,6 +218,8 @@ class _Reader:
         self.last: datetime | None = None
         self.costs = 0
         self.started = 0
+        self.ended = Totals()  # what `agent_end` lines add up to, for traces with no `cost` lines
+        self.ends = 0
         self.runs: dict[str, None] = {}  # those a shared trace says it holds, in order
 
     def clean(self, value: object, limit: int = MAX_TEXT) -> str:
@@ -240,6 +251,10 @@ class _Reader:
             self.open.setdefault(name, []).append((self._row(name), at))
         elif kind == "agent_end":
             self._end(name, at, self.clean(found.get("stop_reason"), 40), found)
+            if isinstance(found.get("usage"), dict):
+                self.ends += 1
+                own = found.get("unpriced_models") != [] or "cost_usd" not in found
+                _add(self.ended, _tokens(found["usage"]), _money(found.get("cost_usd")), own)
         elif kind == "cost":
             self._cost(name, found)
         elif kind == "agent_cancelled":
@@ -262,6 +277,9 @@ class _Reader:
         elif kind == "run_start":
             if (run := self.clean(found.get("run"), 100)) and len(self.runs) < MAX_ITEMS:
                 self.runs[run] = None
+            if run in ("", self.view.run_id):  # this run again: what was open was killed
+                self.open.clear()
+                self.spent.clear()
             # A resume: what ended the run before no longer does.
             self.end_stage = self.end_reason = self.stopped = ""
             self.view.attempts = []
@@ -277,6 +295,8 @@ class _Reader:
                 for a in (attempts if isinstance(attempts, list) else [])[:MAX_ITEMS]
                 if isinstance(a, dict) and not a.get("ok")
             ]
+        elif kind == "run_stopped":  # after the pipeline's end: no PR, and why
+            self.end_reason = self.clean(found.get("reason"))
         elif kind == "run_failed":
             self.end_reason = f"the run failed: {self.clean(found.get('error'))}"
 
@@ -291,7 +311,7 @@ class _Reader:
     def _end(self, name: str, at: datetime | None, stop: str, found: Mapping[str, Any]) -> None:
         waiting = self.open.get(name)
         if waiting:
-            row, began = waiting.pop(0)
+            row, began = waiting.pop()
             if not waiting:
                 del self.open[name]
         else:  # the start is missing
@@ -312,22 +332,19 @@ class _Reader:
         self.costs += 1
         tokens = _tokens(found.get("usage"))
         self.spent[name] = tokens
-        self.totals.input_tokens += tokens[0]
-        self.totals.output_tokens += tokens[1]
-        self.totals.cache_tokens += tokens[2]
-        self.totals.cost_usd += _money(found.get("cost_usd"))
-        self.totals.unpriced = self.totals.unpriced or found.get("unpriced") is not False
+        # `unpriced` adds up over every run of one recorder; `call_unpriced` is this agent's own.
+        own = found.get("call_unpriced", found.get("unpriced")) is not False
+        _add(self.totals, tokens, _money(found.get("cost_usd")), own)
 
     def finish(self, state: Mapping[str, Any], folder: Path) -> RunView:
-        view, totals = self.view, self.totals
-        totals.unpriced = totals.unpriced or (not self.costs and self.started > 0)
+        view, totals = self.view, self.totals if self.costs else self.ended
         totals.cost = (
             "unpriced"
             if totals.unpriced and not totals.cost_usd
             else cost_text(totals.cost_usd, totals.unpriced)
         )
         totals.seconds = _between(self.first, self.last)
-        view.totals = totals if self.costs or self.started else None
+        view.totals = totals if self.costs or self.ends else None
         view.rejected, view.lost_baselines = list(self.rejected), list(self.lost)
 
         entries = _map(state.get("entries"))
@@ -350,10 +367,10 @@ class _Reader:
             view.attempts = []
         elif view.plan == "rejected":
             view.reason = "you rejected the plan"
-        elif view.stage == "NO_VALID_FIX" and self.end_stage == "VERIFIED":
-            view.reason = "the review found something important in the verified fix"
         elif self.end_reason:
             view.reason = self.end_reason
+        elif view.stage == "NO_VALID_FIX" and self.end_stage == "VERIFIED":
+            view.reason = "the review found something important in the verified fix"
         elif not self.end_stage and view.stage not in ("VERIFIED", "REVIEWED", "PR_OPENED"):
             why = self.stopped
             if view.stage == "NO_VALID_FIX" and self.rejected:
@@ -363,11 +380,22 @@ class _Reader:
         return view
 
 
+def _add(totals: Totals, tokens: tuple[int, int, int], usd: float, unpriced: bool) -> None:
+    totals.input_tokens += tokens[0]
+    totals.output_tokens += tokens[1]
+    totals.cache_tokens += tokens[2]
+    totals.cost_usd += usd
+    totals.unpriced = totals.unpriced or unpriced
+
+
 def _settings() -> tuple[Path, tuple[str, ...]]:
+    tolerant_output()
     try:
         settings = Settings()
     except ValidationError as error:
         _fail("; ".join(e["msg"] for e in error.errors(include_input=False)))
+    except ConfigError as error:
+        _fail(str(error))
     secrets = tuple(
         value.get_secret_value()
         for name in type(settings).model_fields
@@ -452,7 +480,8 @@ def _text(view: RunView) -> str:
             f"cached, cost {total.cost}, {_duration(total.seconds)}",
         ]
     else:
-        lines += ["", "agents not recorded in this folder"]
+        missing = "totals" if view.agents else "agents"
+        lines += ["", f"{missing} not recorded in this folder"]
     if view.skipped_lines:
         lines.append(f"({view.skipped_lines} unreadable trace lines skipped)")
     return "\n".join(lines)
