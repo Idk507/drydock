@@ -41,7 +41,26 @@ def load_learned(runs_dir: Path, repo: Path, key: str) -> Learned:
     return learned
 
 
+def check_outside(runs_dir: Path, repo: Path, key: str) -> None:
+    """Raises `ValueError` if signals, proposals or traces would be read from inside the target
+    checkout: a repository can ship its own `runs` folder."""
+    root = _checkout_root(repo)
+    for folder in (runs_dir, repo_data(runs_dir, key)):
+        real = folder.resolve()  # through links
+        # By identity, not by spelling: case and short names name the same folder.
+        if any(part.is_dir() and part.samefile(root) for part in (real, *real.parents)):
+            raise ValueError(
+                f"{folder} is inside the target repository, which is not trusted: set "
+                "DRYDOCK_RUNS_DIR to an absolute folder outside it"
+            )
+
+
 def _checkout_root(repo: Path) -> Path:
-    """The whole checkout `repo` is in: a subfolder's neighbours are no more trusted than it."""
+    """The whole checkout `repo` is in: a subfolder's neighbours are no more trusted than it.
+    A repository at or above the home folder (dotfiles) is the user's own, not the target."""
     real = repo.resolve()
-    return next((part for part in (real, *real.parents) if (part / ".git").exists()), real)
+    home = Path.home().resolve()
+    for part in (real, *real.parents):
+        if (part / ".git").exists():
+            return real if home.is_relative_to(part) else part
+    return real

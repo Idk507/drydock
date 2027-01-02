@@ -366,7 +366,8 @@ uv run drydock improve collect --repo C:\path\to\repo     # [--pr <url>]; no mod
 `collect` lists what was said about Drydock's work on that repository: comments by owners, members
 and collaborators on its pull requests, pull requests closed unmerged, and patches the gates
 rejected, each with the skills its run loaded. It is kept in `improve/` under `DRYDOCK_RUNS_DIR`
-(set that to an absolute folder outside the target repository).
+(set that to an absolute folder outside the target repository: every `improve` command refuses one
+inside it).
 
 **Learned skills.** `fix` (pipeline and `--mode solo`) loads a folder kept for the target
 repository, `improve/<name>-<hash>/learned/` under `DRYDOCK_RUNS_DIR` (`collect` prints the parent):
@@ -391,8 +392,10 @@ uv run drydock improve eval <proposal-id> --repo C:\path\to\repo     # --case, -
 `eval` runs the current and the proposed skills on the seeded bugs (fixer, reproducer) or the review
 cases (reviewer). It blocks the proposal on a failed static check (URLs, fetch or install commands,
 words about skipping tests or rules, size), if the text never reached an agent, on a regression (a
-failure is rerun 3 times first), on more than 20% extra tokens, or if the budget runs out. It calls
-your model many times and never applies anything. A pass shows no harm on these cases, not that the
+failure is rerun 3 times first; a planted defect reported as important must stay important), on more than 20% extra tokens, or if the budget runs out. It calls
+your model many times and never applies anything. A new text is judged for every kind of agent that already has
+a skill of that name, a run that errors is not a baseline, and `--case` needs a review case with a
+planted defect. A pass shows no harm on these cases, not that the
 skill helps; the static checks are a filter, so read the skill yourself.
 
 ### Measure

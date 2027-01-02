@@ -36,6 +36,9 @@ def cases_for(roles: Sequence[Role], only: Sequence[str] = ()) -> tuple[str, ...
         chosen = [name for name in group if not only or name in only]
         if not chosen:
             raise ValueError("--case leaves one kind of agent with no case to be judged on")
+        reviews = [_REVIEWS[name] for name in chosen if name in _REVIEWS]
+        if reviews and all(case.defect_line is None for case in reviews):
+            raise ValueError("--case needs a review case with a planted defect: sound ones alone")
         wanted += chosen
     return tuple(wanted)
 
@@ -68,6 +71,8 @@ def case_runner(
                 [_BUGS[name]], create, spawner, folder / "runs", folder / "repos"
             )
             passed, tokens, reason = fixed.resolved, fixed.tokens, fixed.reason
+            important = False
+            broke = fixed.stage == "ERROR" or reason.startswith("the hidden check could not run")
         else:
             [found] = await evaluate_reviews(
                 [_REVIEWS[name]],
@@ -81,9 +86,16 @@ def case_runner(
             caught = found.caught or not found.planted
             passed = found.complete and caught and not found.false_alarms
             tokens, reason = found.tokens, found.reason
+            important, broke = found.important, False
         events = read_trace(tracer.path)[before:] if tracer.path.is_file() else []
+        # A model that fails ends an agent, not the run, so the trace has to be asked.
+        broke = broke or any(
+            e["kind"] == "agent_end" and e.get("stop_reason") == "error" for e in events
+        )
         return CaseOutcome(
             passed=passed,
+            errored=broke and not passed,
+            important=important,
             tokens=tokens,
             reason=tracer.redact(reason)[:300],
             injected=tuple(

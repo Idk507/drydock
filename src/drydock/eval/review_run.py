@@ -19,6 +19,7 @@ class ReviewResult(FrozenModel):
     name: str
     planted: bool
     caught: bool = False
+    important: bool = False  # the planted defect was reported as important
     false_alarms: int = 0  # important findings that point at nothing planted
     complete: bool = True
     seconds: float = 0.0
@@ -36,6 +37,10 @@ def score(case: ReviewCase, report: ReviewReport) -> ReviewResult:
         name=case.name,
         planted=case.defect_line is not None,
         caught=any(f.path == case.path and hits(f.line) for f in report.findings),
+        important=any(
+            f.severity == "important" and f.path == case.path and hits(f.line)
+            for f in report.findings
+        ),
         false_alarms=sum(
             f.severity == "important" and not (f.path == case.path and hits(f.line))
             for f in report.findings

@@ -148,7 +148,8 @@ def read_signals(folder: Path) -> list[Signal]:
         return []
     return [
         Signal.model_validate(json.loads(line))
-        for line in path.read_text(encoding="utf-8").splitlines()
+        # Only "\n" ends a line: U+2028 and the like are written unescaped inside a string.
+        for line in path.read_text(encoding="utf-8").split("\n")
         if line.strip()
     ]
 

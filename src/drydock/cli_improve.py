@@ -22,11 +22,12 @@ from drydock.improve.collect import (
     repo_runs,
     save_signals,
 )
-from drydock.improve.folder import load_learned, repo_data
+from drydock.improve.folder import check_outside, load_learned, repo_data
 from drydock.improve.gate import CaseOutcome, GateResult, run_gate
 from drydock.improve.proposal import (
     ROLES,
     Proposal,
+    affected_roles,
     load_proposal,
     new_proposal,
     proposal_path,
@@ -36,6 +37,7 @@ from drydock.improve.proposal import (
 from drydock.integrations.github_api import GitHub, GitHubError
 from drydock.llm.client import LLMError
 from drydock.llm.factory import create_client
+from drydock.memory.memory import Memory
 from drydock.sandbox.base import ExecSandbox, SandboxError
 from drydock.sandbox.policy import SandboxPolicy
 from drydock.sandbox.select import create_sandbox
@@ -54,6 +56,22 @@ def register_improve(app: typer.Typer) -> None:
     app.add_typer(improve_app, name="improve")
 
 
+def _open(repo: Path) -> tuple[Memory, Settings, tuple[str, ...]]:
+    """Refuses, before anything is read, a data folder the target repository could have made."""
+    memory, settings, secrets = open_command(repo)
+    try:
+        check_outside(settings.runs_dir, repo, memory.repo)
+    except (OSError, ValueError) as error:
+        fail(printable(redact(str(error), secrets)))
+    return memory, settings, secrets
+
+
+def _ours(url: str, key: str) -> bool:
+    """A PR of the repository `key` names. A checkout with no GitHub remote takes any."""
+    match = PR_URL.fullmatch(url)
+    return match is not None and (Path(key).is_absolute() or match[1].lower() == key.lower())
+
+
 @improve_app.command()
 def collect(
     repo: RepoOption = Path(),
@@ -63,7 +81,7 @@ def collect(
 ) -> None:
     """Gather signals: trusted comments and outcomes of Drydock's PRs on this repository, and
     patches the gates rejected. No model is called."""
-    memory, settings, secrets = open_command(repo)
+    memory, settings, secrets = _open(repo)
     key = memory.repo
     try:
         records = memory.store.all(key)
@@ -78,9 +96,12 @@ def collect(
     for run in runs:
         for url in run.pr_urls:
             urls[url] = run.run_id
+    # A trace or a memory record is no better a source of URLs than --pr is.
+    for url in [url for url in urls if not _ours(url, key)]:
+        typer.echo(printable(f"Warning: not a pull request of this repository: {url}"), err=True)
+        del urls[url]
     for url in pr or ():
-        match = PR_URL.fullmatch(url)
-        if match is None or (not Path(key).is_absolute() and match[1].lower() != key.lower()):
+        if not _ours(url, key):
             fail(f"not a pull request of this repository: {url}")
         urls.setdefault(url, "")
     found, failed = asyncio.run(_read_prs(urls, settings.github_token, secrets))
@@ -111,7 +132,7 @@ def draft(
     ] = None,
 ) -> None:
     """Make a proposal from a skill you wrote, for `improve eval`. Nothing is applied."""
-    memory, settings, secrets = open_command(repo)
+    memory, settings, secrets = _open(repo)
     if unknown := sorted(set(for_role) - set(ROLES)):
         fail(f"--for must be fixer, reviewer or reproducer, not {', '.join(unknown)}")
     try:
@@ -145,12 +166,12 @@ def eval_proposal(
 ) -> None:
     """Compare the current learned skills with a proposal on the eval cases. Calls your model
     many times. It blocks or passes a proposal and never applies one."""
-    memory, settings, secrets = open_command(repo)
+    memory, settings, secrets = _open(repo)
     data = repo_data(settings.runs_dir, memory.repo)
     try:
         proposal = load_proposal(data, proposal_id)
         current = load_learned(settings.runs_dir, repo, memory.repo)
-        cases = cases_for(proposal.roles, case or ())
+        cases = cases_for(affected_roles(current, proposal), case or ())
         result_path = proposal_path(data, proposal.id, result=True)
     except (OSError, ValueError) as error:
         fail(printable(redact(str(error), secrets)))
@@ -204,8 +225,11 @@ async def _evaluate(
 
 def _show(proposal: Proposal, result: GateResult, path: Path) -> None:
     for run in result.runs:
-        verdict = "pass" if run.passed else "FAIL"
+        verdict = "ERROR" if run.errored else "pass" if run.passed else "FAIL"
         typer.echo(printable(f"{verdict}  {run.arm:8}  {run.case}  {run.tokens} tokens"))
+    if result.runs:
+        names = ", ".join(result.compared) or "none"
+        typer.echo(f"compared {len(result.compared)} of {len(result.cases)} cases: {names}")
     for reason in result.reasons:
         typer.echo(printable(f"blocked: {reason}"))
     typer.echo(f"{result.verdict.upper()}; {result.tokens_total} tokens; result: {path}")

@@ -107,6 +107,16 @@ def load_proposal(data: Path, proposal_id: str) -> Proposal:
     return Proposal.model_validate_json(path.read_bytes())
 
 
+def affected_roles(current: Learned, proposal: Proposal) -> tuple[Role, ...]:
+    """Every kind of agent the new text would reach: those the proposal names, and those that
+    already have a skill of that name."""
+    return tuple(
+        role
+        for role in ROLES
+        if role in proposal.roles or any(s.name == proposal.name for s in current.of(role))
+    )
+
+
 def with_proposal(current: Learned, proposal: Proposal) -> Learned:
     """`current` as it would be: a skill is one file, so a new body reaches every kind of agent
     that already has it, and those the proposal names."""

@@ -9,9 +9,14 @@ from typing import Literal
 
 from drydock.core.learned import Learned, digest, roles_of
 from drydock.core.messages import FrozenModel
-from drydock.improve.proposal import Proposal, static_problems, with_proposal
+from drydock.improve.proposal import (
+    Proposal,
+    affected_roles,
+    static_problems,
+    with_proposal,
+)
 
-RERUNS = 3  # of a failure with B, before it is a regression
+RERUNS = 3  # of a broken run with A, or a worse one with B, before it counts
 COST_LIMIT = 1.2  # B's tokens against A's
 
 
@@ -22,6 +27,8 @@ class CaseOutcome(FrozenModel):
     tokens: int | None  # None: not known
     injected: tuple[tuple[str, str, str], ...] = ()  # (agent, skill, digest)
     cut: bool = False  # a limit stopped an agent
+    errored: bool = False  # it broke (model, sandbox, time): it says nothing about the skills
+    important: bool = False  # a review case's planted defect was reported as important
     reason: str = ""
 
 
@@ -33,6 +40,7 @@ class Run(FrozenModel):
     arm: Literal["current", "proposed"]
     case: str
     passed: bool
+    errored: bool = False
     tokens: int | None
     given: int  # agents that had the proposed text in their prompt
     reason: str = ""
@@ -43,6 +51,8 @@ class GateResult(FrozenModel):
     verdict: Literal["passed", "blocked"]
     reasons: tuple[str, ...] = ()
     cases: tuple[str, ...] = ()
+    # Those that could show harm: both ran, and the current skills did something to lose.
+    compared: tuple[str, ...] = ()
     runs: tuple[Run, ...] = ()
     tokens_current: int = 0  # first run of each case, for the cost comparison
     tokens_proposed: int = 0
@@ -78,6 +88,7 @@ class _Gate:
                 arm=arm,
                 case=case,
                 passed=outcome.passed,
+                errored=outcome.errored,
                 tokens=outcome.tokens,
                 given=len(given),
                 reason=outcome.reason,
@@ -87,6 +98,21 @@ class _Gate:
             raise _Stop(f"the tokens {case} used are unknown, so the budget can't be held to")
         self.spent += outcome.tokens
         return outcome
+
+
+def _worse(a: CaseOutcome, b: CaseOutcome) -> bool:
+    return (a.passed and not b.passed) or (a.important and not b.important)
+
+
+def _regression(case: str, a: CaseOutcome, b: CaseOutcome) -> str:
+    times = f"{RERUNS + 1} times with the proposed one"
+    if b.errored:
+        return f"{case} errored with the proposed skill, after {RERUNS} reruns ({b.reason})"
+    if a.passed and not b.passed:
+        return f"regression on {case}: it passes with the current skills and failed {times}"
+    return (
+        f"regression on {case}: the defect is important with the current skills and was not {times}"
+    )
 
 
 async def run_gate(
@@ -114,35 +140,48 @@ async def run_gate(
     proposed = with_proposal(current, proposal)
     gate = _Gate(proposal, run_case, max_tokens)
     reasons: list[str] = []
-    first: list[tuple[CaseOutcome, CaseOutcome]] = []
+    first: list[tuple[CaseOutcome, CaseOutcome]] = []  # the runs the costs are compared on
+    compared: list[str] = []
     try:
         for case in cases:
             a = await gate.run("current", case, current)
+            for _ in range(RERUNS):
+                if not a.errored:
+                    break
+                a = await gate.run("current", case, current)
+            if a.errored:
+                raise _Stop(
+                    f"the run of {case} with the current skills errored {RERUNS + 1} times: "
+                    f"there is no baseline ({a.reason})"
+                )
             if a.cut and not a.passed:
                 raise _Stop(
                     f"the run of {case} with the current skills was cut short by a limit: there "
                     "is no baseline (a larger --max-tokens may help)"
                 )
             b = await gate.run("proposed", case, proposed)
-            first.append((a, b))
-            if not a.passed or b.passed:
-                continue
             for _ in range(RERUNS):
-                if (await gate.run("proposed", case, proposed)).passed:
+                if not _worse(a, b):
                     break
-            else:
-                raise _Stop(
-                    f"regression on {case}: it passes with the current skills and failed "
-                    f"{RERUNS + 1} times with the proposed one"
-                )
+                again = await gate.run("proposed", case, proposed)
+                if b.errored or not _worse(a, again):
+                    b = again  # a broken run's tokens are not what the skill costs
+                if not _worse(a, again):
+                    break
+            first.append((a, b))
+            if _worse(a, b):
+                raise _Stop(_regression(case, a, b))
+            if a.passed or a.important:
+                compared.append(case)
     except _Stop as stop:
         reasons.append(str(stop))
     current_tokens = sum(a.tokens or 0 for a, _ in first)
     proposed_tokens = sum(b.tokens or 0 for _, b in first)
     if not reasons:  # these need the whole comparison
-        if not any(a.passed for a, _ in first):
+        if not compared:
             reasons.append("no case passed with the current skills: there is nothing to compare")
-        if missing := [role for role in proposal.roles if role not in gate.reached]:
+        affected = affected_roles(current, proposal)
+        if missing := [role for role in affected if role not in gate.reached]:
             reasons.append(f"the skill was never given to a {' or '.join(missing)} in these runs")
         if current_tokens <= 0 or proposed_tokens > COST_LIMIT * current_tokens:
             reasons.append(
@@ -151,6 +190,7 @@ async def run_gate(
             )
     return verdict(
         reasons,
+        compared=tuple(compared),
         runs=tuple(gate.runs),
         tokens_current=current_tokens,
         tokens_proposed=proposed_tokens,

@@ -26,6 +26,7 @@ from drydock.integrations.github_api import (
 )
 from drydock.integrations.safe_text import safe_markdown
 from drydock.llm.pricing import CostLedger, prices_of
+from drydock.memory.feedback import REVIEW_MARKER
 from drydock.pipelines.fix_issue import FixReport
 from drydock.pipelines.review_pr import ReviewReport, render, scrubbed
 
@@ -169,7 +170,8 @@ async def post_review(
         ReviewComment(
             path=f.path,
             line=f.line,
-            body=safe_markdown(
+            body=f"{REVIEW_MARKER}\n"
+            + safe_markdown(
                 f"**{f.severity}** ({f.angle}): {f.claim}\n\nTrigger: {f.evidence}", keys
             ),
         )
@@ -177,5 +179,5 @@ async def post_review(
         if f.inline
     ]
     elsewhere = tuple(f for f in report.findings if not f.inline)
-    body = safe_markdown(render(report, listed=elsewhere), keys)
+    body = f"{REVIEW_MARKER}\n{safe_markdown(render(report, listed=elsewhere), keys)}"
     await github.review(number, commit, body, comments)
