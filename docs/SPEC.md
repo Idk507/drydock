@@ -61,9 +61,10 @@ All run as `uv run drydock <command>`.
 | `graph` | `--repo` (default: current folder) | `build` and `query` a code graph |
 | `eval`, `eval-review` | Built-in cases | Pass rates, optional HTML report |
 | `mcp-serve` | MCP calls over stdio | One tool, `fix_issue` |
+| `steer` | A run id and a note | The note is saved for a `fix --steerable` run |
 
 Useful `fix` flags: `--open-pr` (needs `--github` and `--issue`), `--mode solo`, `--resume <run id>`, `--web`, `--plugin <folder>`,
-`--mcp-config <file>`, `--no-memory`, `--max-usd`, `--max-minutes`, `--max-patch-files`, `--max-patch-lines`.
+`--approve-plan`, `--approve` and `--note` (with `--resume`), `--steerable`, `--mcp-config <file>`, `--no-memory`, `--max-usd`, `--max-minutes`, `--max-patch-files`, `--max-patch-lines`.
 
 ### 2.4 Inputs and outputs of `fix`
 
@@ -279,6 +280,19 @@ stateDiagram-v2
 - `--resume` works from `REPRODUCED` or `FIXING`. It proves and judges the test again first. A second process on the same run exits.
 - A run cut off by run limits or model errors while fixing stays at `FIXING`, so it can resume.
 - An incomplete review with nothing important leaves the run at `VERIFIED` and opens no PR.
+- `--approve-plan` (pipeline mode only): after `REPRODUCED` and before any fixer, the user approves,
+  rejects or adds a note to the plan. It is saved as `plan` in `state.json`, and `fix_issue` refuses
+  to fix a plan that is not approved. Without a terminal the run stops there, and
+  `--resume <run id> --approve [--note "..."]` continues. The note goes to the fixers, not the judge.
+  The plan is bound to the repository path and a hash of the issue text; a resume with others is
+  refused. The approved phase gets only the time the run has left.
+- `--steerable`: `drydock steer <run id> "..."` appends to `notes.jsonl` under its own lock, never
+  the run lock. Triage, explorers, localizer, reproducer, fixers and the solo solver get each note
+  before their next model call, labelled as user guidance; agents started later get it too. Judges
+  and reviewers never do. No agent, sandbox, issue or web page can write a note, and the gates of
+  section 3 do not change. Being steerable is saved with the run, so a resume reads notes too.
+  `steer` refuses a run that is over, rejected or not steerable, and a run takes at most 20 notes
+  (8000 characters). A run that stops with unread notes says how many.
 
 ### 4.3 Solo mode (`--mode solo`)
 
@@ -554,6 +568,7 @@ Each file is a prompt, a budget and an output type. **Why separate agents:** fre
 |---|---|
 | [fix_issue.py](../src/drydock/pipelines/fix_issue.py) | The staged flow of section 4.1 |
 | [solo.py](../src/drydock/pipelines/solo.py) | Section 4.3. Added to test a leaner design against the staged one |
+| [steering.py](../src/drydock/core/steering.py), [cli_steer.py](../src/drydock/cli_steer.py) | The user's notes to a running run: the file, who may hear them, the `steer` command |
 | [fixers.py](../src/drydock/pipelines/fixers.py) | Runs fixers in separate snapshots. A rejected patch goes back with reason, diff and test output for 2 more rounds, then 1 fresh start with notes |
 | [verify.py](../src/drydock/pipelines/verify.py) | Gate 2. Code only |
 | [proof.py](../src/drydock/pipelines/proof.py), [unittest_proof.py](../src/drydock/pipelines/unittest_proof.py) | Scripts that prove a real test failure and report results with a secret tag |
