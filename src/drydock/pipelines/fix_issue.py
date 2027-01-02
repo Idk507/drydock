@@ -9,7 +9,7 @@ acceptable patch at NO_VALID_FIX. The user's repository is never changed; the fi
 """
 
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Literal
 from uuid import uuid4
@@ -26,7 +26,7 @@ from drydock.core.messages import AgentResult, FrozenModel
 from drydock.core.plugins import NO_PLUGINS, Plugins
 from drydock.core.steering import user_guidance
 from drydock.core.subagent import MeteredSpawner, Spawner
-from drydock.core.tools import ToolRegistry
+from drydock.core.tools import Tool, ToolRegistry
 from drydock.core.untrusted import fenced, without_hidden_comments
 from drydock.integrations.tavily_client import TavilyClient
 from drydock.memory.memory import Memory
@@ -84,6 +84,21 @@ FEATURE_NOTE = (
 )
 
 
+def trace_baseline(spawner: Spawner, lost: Sequence[str], green: Sequence[str]) -> None:
+    for why in lost:
+        spawner.tracer.event("baseline_run_lost", why=why)
+    for why in green:
+        spawner.tracer.event("baseline_repro_did_not_fail", why=why)
+
+
+def no_baseline(lost: Sequence[str], green: Sequence[str]) -> str:
+    """Why no fix can be judged: the reproduction did not fail, or else the run lost last."""
+    if green:
+        return f"there is no baseline ({green[-1]}), so no fix can be judged"
+    which = f" ({lost[-1]})" if lost else ""
+    return f"the existing tests did not report results{which}, so no fix can be judged"
+
+
 async def fix_issue(
     issue: str,
     sandbox: ExecSandbox,
@@ -96,12 +111,14 @@ async def fix_issue(
     web: TavilyClient | None = None,
     plugins: Plugins = NO_PLUGINS,
     memory: Memory | None = None,
+    code_tools: Sequence[Tool] = (),
     approve_plan: bool = False,
 ) -> FixReport:
     """`sandbox` holds a copy of the repo at the base commit. Without `hints`, stop once the
     bug is reproduced. A board that already reached `RESUMABLE` goes straight to fixing.
     With `approve_plan`, stop once reproduced too: a resumed run fixes only when the board's
-    `PlanGate` says the user approved."""
+    `PlanGate` says the user approved. `code_tools` are read-only lookups for the localizer
+    and fixers."""
     if board.stage != "INTAKE" and board.stage not in RESUMABLE:
         raise ValueError(f"run is at {board.stage}; only {' or '.join(RESUMABLE)} can be resumed")
     issue = spawner.tracer.redact(issue)  # a pasted key must not reach the model
@@ -131,6 +148,7 @@ async def fix_issue(
             web=web,
             plugins=plugins,
             memory=memory,
+            code_tools=code_tools,
         )
     spent = 0.0
     triage: TriageReport | None = None
@@ -201,7 +219,7 @@ async def fix_issue(
             await spawner.spawn(
                 LOCALIZER,
                 f"{context}{known}\n\nCandidates:\n{listed}",
-                tools=ToolRegistry(readers),
+                tools=ToolRegistry([*readers, *code_tools]),
                 output_type=Localization,
             )
         )
@@ -322,6 +340,7 @@ async def fix_issue(
                 plugins=plugins,
                 runner=runner,
                 feature=feature,
+                code_tools=code_tools,
             )
     except _Stop as stop:
         # FIXING can only end in a verdict; anything earlier needs more information.
@@ -402,13 +421,19 @@ async def _fix_stage(
     plugins: Plugins,
     runner: TestRunner = PYTEST,
     feature: bool = False,
+    code_tools: Sequence[Tool] = (),
 ) -> tuple[tuple[Attempt, ...], Attempt | None]:
     if board.stage != "FIXING":
         board.advance("FIXING")
     test_path = repro.test_path
-    baseline = await measure_baseline(base, test_path, runner)
+    lost: list[str] = []
+    green: list[str] = []
+    baseline = await measure_baseline(
+        base, test_path, runner, note=lost.append, not_failing=green.append
+    )
+    trace_baseline(spawner, lost, green)
     if baseline is None:
-        raise _Stop("the existing tests did not report results, so no fix can be judged")
+        raise _Stop(no_baseline(lost, green))
     task = (
         f"{context}\n\nLocalization:\n{localization.model_dump_json()}\n\n"
         f"Reproduction test: {test_path}\n{fenced('test', spawner.tracer.redact(content))}\n"
@@ -429,7 +454,10 @@ async def _fix_stage(
         max_parallel=max_parallel,
         spent=spent,
         stopped=stopped,
-        extra_tools=[research_tool(web, spawner, spent, repo=base)] if web else (),
+        extra_tools=[
+            *([research_tool(web, spawner, spent, repo=base)] if web else []),
+            *code_tools,
+        ],
         plugins=plugins,
         feature=feature,
     )
@@ -460,6 +488,7 @@ async def _resume(
     web: TavilyClient | None,
     plugins: Plugins,
     memory: Memory | None,
+    code_tools: Sequence[Tool],
 ) -> FixReport:
     triage = board.get("triage", TriageReport)
     localization = board.get("localization", Localization)
@@ -527,6 +556,7 @@ async def _resume(
                 plugins=plugins,
                 runner=runner,
                 feature=feature,
+                code_tools=code_tools,
             )
             if winner is None:
                 reason = _no_patch(board)

@@ -9,9 +9,9 @@ All outputs are Pydantic models. Agents marked **read-only** get no write/shell-
 | 1 | **Orchestrator** | code, not LLM | spawn, fan_out, blackboard | Issue → FixReport |
 | 2 | **Triage** | fast | fs.read, fs.list, search.grep (read-only) | Issue → `TriageReport{type, severity, repro_hints, stack_trace, affected_area, is_actionable}` |
 | 3 | **Explorer ×4** | fast | fs.read, fs.list, search.grep (read-only) | TriageReport + strategy → `Candidates[{path, lines, reason, confidence}]` |
-| 4 | **Localizer** (reducer) | standard | fs.read, fs.list, search.grep (read-only) | all Candidates → `Localization{ranked_locations, root_cause_hypothesis}` |
+| 4 | **Localizer** (reducer) | standard | fs.read, fs.list, search.grep (read-only), code.graph (opt-in) | all Candidates → `Localization{ranked_locations, root_cause_hypothesis}` |
 | 5 | **Reproducer** | standard | read tools, tests.write, shell.run, tests.run, skills.load, research (with `--web`) | Localization → `Repro{test_path, explanation}`; code then proves it fails |
-| 6 | **Fixer ×K** | strong | read tools, fs.edit, fs.write, shell.run, tests.run, skills.load | Repro + Localization + hint → `Patch{rationale}`; the diff comes from its fs.edit and fs.write calls |
+| 6 | **Fixer ×K** | strong | read tools, fs.edit, fs.write, shell.run, tests.run, skills.load, code.graph (opt-in) | Repro + Localization + hint → `Patch{rationale}`; the diff comes from its fs.edit and fs.write calls |
 | 7 | **Verifier** (reducer) | code, not LLM | runs the test suite in the sandbox | changes → `Attempt`; the smallest accepted one wins |
 | 8 | **Reviewer ×4** | standard | fs.read, fs.list, search.grep (read-only) | diff + angle → `Findings[{path, line, severity, claim, evidence}]` |
 | 9 | **Review Checker** (adversarial) | strong | read tools; shell.run, tests.run with `--depth deep` | Finding → `Check{verdict, basis, severity, reason}` |
@@ -19,6 +19,10 @@ All outputs are Pydantic models. Agents marked **read-only** get no write/shell-
 | 11 | **Steward** | code, then fixers | none of its own: reuses the `fix-ci` pipeline | failed CI check → commit + comment with undo instructions |
 | 12 | **Approvals** | code, optional strong model | none | PR + policy → whether a human is needed (observe only) |
 | 13 | **Docs Researcher** | fast | web.search, web.extract (Tavily), deps.version (read-only, no shell/write) | question + repo deps → `DocsBrief{answer, citations[{url, snippet}], versions_checked, confidence}` |
+
+**`code.graph`** (read-only: definitions, callers, imports) is offered only with
+`DRYDOCK_CODE_GRAPH=true`, to the Localizer, the Fixers and the solo-mode solver. Its call maps are
+incomplete.
 
 Also used: a **repro judge** (fast, no tools) that can reject a reproduction, and a **labeller** (fast, no
 tools) behind `drydock triage`. `web.extract` in row 13 is not built.

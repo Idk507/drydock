@@ -60,6 +60,7 @@ from drydock.pipelines.solo import solve_issue
 from drydock.sandbox.base import ExecSandbox, SandboxError
 from drydock.sandbox.docker_provider import DockerSandbox
 from drydock.sandbox.policy import SandboxPolicy
+from drydock.tools.codegraph import code_graph
 
 SUBSET_SIZE = 50
 # django and sympy have their own test runners and test names. pytest's own repository can't be
@@ -296,6 +297,7 @@ async def evaluate_instance(
     *,
     hints: tuple[str, ...] = tuple(HINTS),
     mode: str = "pipeline",
+    graph: bool = False,
 ) -> CaseResult:
     """Without a `spawner`, grade the reference patch instead of running the agents."""
     started = time.monotonic()
@@ -329,14 +331,26 @@ async def evaluate_instance(
                 await checkout(clone, instance.base_commit, repo)
                 sandbox = await create(repo)
                 try:
-                    if mode == "solo":
-                        report = await solve_issue(
-                            instance.problem_statement, sandbox, metered, board
-                        )
-                    else:
-                        report = await fix_issue(
-                            instance.problem_statement, sandbox, metered, board, hints=hints
-                        )
+                    async with code_graph(
+                        repo, sandbox, enabled=graph, tracer=metered.tracer
+                    ) as code_tools:
+                        if mode == "solo":
+                            report = await solve_issue(
+                                instance.problem_statement,
+                                sandbox,
+                                metered,
+                                board,
+                                code_tools=code_tools,
+                            )
+                        else:
+                            report = await fix_issue(
+                                instance.problem_statement,
+                                sandbox,
+                                metered,
+                                board,
+                                hints=hints,
+                                code_tools=code_tools,
+                            )
                 finally:
                     await sandbox.close()
                 stage, reason = report.stage, why_stopped(report)
@@ -369,6 +383,7 @@ async def evaluate(
     hints: tuple[str, ...] = tuple(HINTS),
     mode: str = "pipeline",
     done: Callable[[Sequence[CaseResult]], None] | None = None,
+    graph: bool = False,
 ) -> list[CaseResult]:
     """One instance at a time. `done` gets the results so far after each, to save them."""
     results: list[CaseResult] = []
@@ -378,7 +393,14 @@ async def evaluate(
         try:
             async with asyncio.timeout(None if seconds is None else seconds + GRACE_S):
                 result = await evaluate_instance(
-                    instance, repos, images(instance), spawner, runs_dir, hints=hints, mode=mode
+                    instance,
+                    repos,
+                    images(instance),
+                    spawner,
+                    runs_dir,
+                    hints=hints,
+                    mode=mode,
+                    graph=graph,
                 )
         except TimeoutError:
             result = CaseResult(
@@ -464,6 +486,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         secrets: list[str] = []
         spawner: MeteredSpawner | None = None
         runs_dir, provider = Path("runs"), "none (gold patches)"
+        graph = False
         if not args.gold:
             # Only a model run reads the settings, and so `.env`.
             settings = Settings()
@@ -485,9 +508,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 caps=settings.caps(),
             )
             runs_dir, provider = settings.runs_dir, settings.llm_provider
+            graph = settings.code_graph
         how = "mode=solo" if args.mode == "solo" else f"fixers={args.fixers}"
         if args.gold:  # neither mode ran
             how = "gold patches"
+        if graph:
+            how += ", code graph on"
         variant = f"SWE-bench-Lite subset of {len(chosen)}, {how}, {args.image}"
 
         def save(results: Sequence[CaseResult]) -> None:
@@ -504,6 +530,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 hints=tuple(HINTS)[: args.fixers],
                 mode=args.mode,
                 done=save,
+                graph=graph,
             )
         )
     except (ConfigError, OSError, ValueError) as error:

@@ -152,6 +152,9 @@ def test_bad_repo_and_bad_tier(repo: Path, monkeypatch: pytest.MonkeyPatch) -> N
 class _NoContainer:
     closed = False
 
+    async def list_files(self) -> list[str]:
+        return []
+
     async def close(self) -> None:
         _NoContainer.closed = True
 
@@ -836,3 +839,28 @@ def test_a_run_says_which_notes_it_never_read(
     result = runner.invoke(cli.app, [*_fix_args(tmp_path, "it breaks"), "--steerable"])
 
     assert "1 note(s) were not read" in result.output, result.output
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_fix_gives_agents_the_code_graph_only_when_set(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, on: bool
+) -> None:
+    seen: list[str] = []
+
+    async def create(*args: object, **kwargs: object) -> _NoContainer:
+        return _NoContainer()
+
+    async def pipeline(*args: object, **kwargs: object) -> FixReport:
+        seen.extend(t.name for t in kwargs["code_tools"])  # type: ignore[attr-defined]
+        return FixReport(stage="NEEDS_INFO", reason="ran")
+
+    use(monkeypatch, FakeLLMClient([]))
+    if on:
+        monkeypatch.setenv("DRYDOCK_CODE_GRAPH", "true")
+    monkeypatch.setattr(cli.DockerSandbox, "create", create)
+    monkeypatch.setattr(cli, "fix_issue", pipeline)
+
+    result = runner.invoke(cli.app, _fix_args(repo, "it breaks"))
+
+    assert "ran" in result.output, result.output
+    assert seen == (["code.graph"] if on else [])

@@ -5,6 +5,7 @@ runs the toy code written here.
 """
 
 import asyncio
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ from drydock.core.caps import Caps
 from drydock.core.messages import Usage
 from drydock.core.plugins import NO_PLUGINS, Manifest, Plugin, PluginFixer, Plugins
 from drydock.core.subagent import MeteredSpawner, Spawner
+from drydock.core.tools import Tool
 from drydock.llm.client import LLMResponse
 from drydock.llm.fake import FakeLLMClient, FakeRequest
 from drydock.memory.memory import Memory
@@ -27,6 +29,8 @@ from drydock.pipelines.runners import TestRunner
 from drydock.pipelines.solo import solve_issue
 from drydock.pipelines.verify import Baseline
 from drydock.sandbox.base import ExecResult, ExecSandbox
+from drydock.sandbox.local_unsafe import LocalUnsafeSandbox
+from drydock.tools.codegraph import code_graph
 
 PATH = "tests/test_issue.py"
 PASSING = "def test_nothing():\n    assert True\n"
@@ -58,6 +62,7 @@ async def run(
     host: type[HostSandbox] = HostSandbox,
     plugins: Plugins = NO_PLUGINS,
     memory: Memory | None = None,
+    code_tools: Sequence[Tool] = (),
 ) -> tuple[FixReport, FakeLLMClient, Blackboard]:
     repo, scratch = tmp_path / "repo", tmp_path / "scratch"
     (repo / "tests").mkdir(parents=True)
@@ -75,6 +80,7 @@ async def run(
             board,
             plugins=plugins,
             memory=memory,
+            code_tools=code_tools,
         )
         assert sandbox.root.exists()  # the first sandbox is the caller's to close
     finally:
@@ -320,7 +326,9 @@ async def test_a_test_with_no_baseline_does_not_stay_in_the_base(
     seen: list[bool] = []
     real = solo.measure_baseline
 
-    async def measure(base: ExecSandbox, path: str, runner: TestRunner) -> Baseline | None:
+    async def measure(
+        base: ExecSandbox, path: str, runner: TestRunner, **_: object
+    ) -> Baseline | None:
         seen.append(first in await base.list_files())
         return None if len(seen) == 1 else await real(base, path, runner)
 
@@ -421,8 +429,16 @@ async def test_a_test_with_no_baseline_counts_toward_the_limit(
 ) -> None:
     measured: list[str] = []
 
-    async def measure(base: ExecSandbox, path: str, runner: TestRunner) -> Baseline | None:
+    async def measure(
+        base: ExecSandbox,
+        path: str,
+        runner: TestRunner,
+        *,
+        note: Callable[[str], None],
+        **_: object,
+    ) -> Baseline | None:
         measured.append(path)
+        note("suite run 1 timed out (exit code 124)")
         return None
 
     monkeypatch.setattr(solo, "measure_baseline", measure)
@@ -436,6 +452,7 @@ async def test_a_test_with_no_baseline_counts_toward_the_limit(
 
     assert report.stage == "NEEDS_INFO"
     assert len(measured) == 3
+    assert "suite run 1 timed out (exit code 124)" in report.reason
     assert "no more tests are judged" in results(client)
     assert client.remaining == 0
 
@@ -481,3 +498,16 @@ async def test_a_test_that_fails_ruff_is_refused_with_its_output(
     assert report.stage == "NEEDS_INFO"
     said = results(client)
     assert f"ruff check fails on {PATH}" in said and "E501 line too long" in said
+
+
+async def test_the_solver_gets_the_code_graph_only_when_given(tmp_path: Path) -> None:
+    (tmp_path / "host").mkdir()
+    (tmp_path / "host" / "calc.py").write_bytes(BUG.encode())
+    sandbox = LocalUnsafeSandbox(tmp_path / "host")
+
+    async with code_graph(tmp_path / "host", sandbox, enabled=True) as tools:
+        _, client, _ = await run(tmp_path / "on", [TRIAGE, GIVE_UP], code_tools=tools)
+    _, without, _ = await run(tmp_path / "off", [TRIAGE, GIVE_UP])
+
+    assert "code.graph" in {t.name for t in solver_requests(client)[0].tools}
+    assert "code.graph" not in {t.name for r in without.requests for t in r.tools}

@@ -34,6 +34,8 @@ from drydock.pipelines.fix_issue import (
     _prove,
     _recall,
     _remember,
+    no_baseline,
+    trace_baseline,
 )
 from drydock.pipelines.fixers import FEEDBACK_ROUNDS, NOT_ACCEPTED
 from drydock.pipelines.guidance import agent_guidance
@@ -240,11 +242,16 @@ class _Gates:
         trial = await self.base.snapshot()
         try:
             await trial.write_text(path, content)
-            baseline = await measure_baseline(trial, path, self.runner)
+            lost: list[str] = []
+            green: list[str] = []
+            baseline = await measure_baseline(
+                trial, path, self.runner, note=lost.append, not_failing=green.append
+            )
         finally:
             await trial.close()
+        trace_baseline(self.spawner, lost, green)
         if baseline is None:
-            self.why = "the existing tests did not report results, so no fix can be judged"
+            self.why = no_baseline(lost, green)
             return f"{self.why}. {_NO_MORE}"
         await self.base.write_text(path, content)
         # What commands changed so far must not reach the patch through a later fs.edit.
@@ -398,8 +405,11 @@ async def solve_issue(
     web: TavilyClient | None = None,
     plugins: Plugins = NO_PLUGINS,
     memory: Memory | None = None,
+    code_tools: Sequence[Tool] = (),
 ) -> FixReport:
-    """`sandbox` holds a copy of the repo at the base commit and becomes the agent's workspace.
+    """`code_tools` are read-only lookups for the solver.
+
+    `sandbox` holds a copy of the repo at the base commit and becomes the agent's workspace.
     A solo run can't be resumed: its conversation is not saved."""
     if board.stage != "INTAKE":
         raise ValueError(f"run is at {board.stage}; a solo run can't be resumed")
@@ -468,6 +478,7 @@ async def solve_issue(
 
         tools = [
             *readers,
+            *code_tools,
             write_test_tool(workspace, existing, gates.written, runner.name),
             *map(gates.guarded, writing_tools(workspace, gates.changes, protected, gates.writes)),
             *shell_tools(workspace, runner),
