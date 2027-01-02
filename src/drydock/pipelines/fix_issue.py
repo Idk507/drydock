@@ -27,6 +27,7 @@ from drydock.core.plugins import NO_PLUGINS, Plugins
 from drydock.core.steering import user_guidance
 from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.tools import Tool, ToolRegistry
+from drydock.core.trace import Tracer
 from drydock.core.untrusted import fenced, without_hidden_comments
 from drydock.integrations.tavily_client import TavilyClient
 from drydock.memory.memory import Memory
@@ -356,6 +357,7 @@ async def fix_issue(
             cost_usd=spent,
         )
         _remember(spawner, memory, board, issue, stopped_report)
+        trace_end(spawner.tracer, stopped_report)
         return stopped_report
     finally:
         if base is not None:
@@ -373,7 +375,18 @@ async def fix_issue(
         cost_usd=spent,
     )
     _remember(spawner, memory, board, issue, report)
+    trace_end(spawner.tracer, report)
     return report
+
+
+def trace_end(tracer: Tracer, report: FixReport) -> None:
+    """How the run ended, for `drydock runs`. The patches stay out of it."""
+    tracer.event(
+        "run_end",
+        stage=report.stage,
+        reason=report.reason,
+        attempts=[{"hint": a.hint, "ok": a.ok, "reason": a.reason} for a in report.attempts],
+    )
 
 
 def _recall(spawner: Spawner, memory: Memory | None, find: Callable[[Memory], str]) -> str:
@@ -582,6 +595,7 @@ async def _resume(
     )
     if fixing:
         _remember(spawner, memory, board, issue, report)
+    trace_end(spawner.tracer, report)
     return report
 
 

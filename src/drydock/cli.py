@@ -10,7 +10,7 @@ import re
 import sys
 import unicodedata
 from collections.abc import AsyncIterator, Coroutine, Iterator, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -25,6 +25,8 @@ from drydock.agents.localizer import Localization
 from drydock.agents.reproducer import Repro
 from drydock.cli_graph import register_graph
 from drydock.cli_memory import attach_pr, open_memory, register_memory
+from drydock.cli_runs import register_runs
+from drydock.cli_runs import tolerant_output as _tolerant_output
 from drydock.cli_ship import register_ship
 from drydock.cli_steer import register_steer
 from drydock.cli_steward import register_steward
@@ -108,6 +110,7 @@ register_steward(app)
 register_steer(app)
 register_ship(app)
 register_memory(app)
+register_runs(app)
 register_graph(app)
 
 
@@ -352,8 +355,12 @@ def fix(
     # that opened them.
     with asyncio.Runner() as runner:
         notes: Steering | None = None
+        tracer = Tracer()  # until the run's own can be opened
         try:
             tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
+            named = f"{github}#{issue_number}" if issue_file is None else str(issue_file)
+            title = next((x.strip() for x in issue.splitlines() if x.strip()), "")[:200]
+            tracer.event("run_start", repo=str(repo.resolve()), issue=named, title=title)
             board = Blackboard.open(settings.runs_dir, run_id)
             spawner = _metered(client, tracer, settings)
             memory = None if no_memory else open_memory(settings, repo, secrets)
@@ -408,7 +415,13 @@ def fix(
                 else:
                     typer.echo(_how_to_approve(run_id))
         except (LLMError, SandboxError, McpError, OSError) as error:
+            with suppress(OSError):  # the run's folder may be what failed
+                tracer.event("run_failed", error=str(error))
             _fail(redact(str(error), secrets))
+        except Exception as error:
+            with suppress(OSError):  # only the kind: its text may quote code or output
+                tracer.event("run_failed", error=type(error).__name__)
+            raise
         finally:
             if notes is not None:
                 _report_unread(notes)
@@ -465,6 +478,7 @@ def fix(
                 f"Warning: the review was not saved: {redact(str(error), secrets)}", err=True
             )
     if failed is not None:
+        _note_end(tracer, f"the review failed, so no PR was opened: {failed}")
         _fail(f"the patch is saved, but the review failed, so no PR was opened: {failed}")
     if report.stage != "VERIFIED":
         raise typer.Exit(1)
@@ -473,6 +487,7 @@ def fix(
         if not review.passed:
             why = "found something important" if review.report.blocking else "is incomplete"
             typer.echo(f"No PR opened: the review {why}.")
+            _note_end(tracer, f"No PR opened: the review {why}.")
             raise typer.Exit(1)
 
         async def publish() -> str:
@@ -491,6 +506,7 @@ def fix(
         try:
             url = asyncio.run(publish())
         except GitHubError as error:
+            _note_end(tracer, f"the pull request was not opened: {error}")
             _fail(redact(str(error), secrets))
         typer.echo(f"Draft PR: {url}")
         if memory is not None:
@@ -500,6 +516,12 @@ def fix(
         except OSError as error:  # the PR exists: don't report the run as failed
             why = redact(str(error), secrets)
             typer.echo(f"Warning: the run's state was not saved: {why}", err=True)
+
+
+def _note_end(tracer: Tracer, reason: str) -> None:
+    """Why no PR followed, for `drydock runs`. The pipeline has already recorded its own end."""
+    with suppress(OSError):
+        tracer.event("run_stopped", reason=reason)
 
 
 def _check_saved(runs_dir: Path, run_id: str) -> None:
@@ -1387,14 +1409,6 @@ def _secret_values(settings: Settings) -> list[str]:
 
 def _as_tier(tier: str) -> ModelTier:
     return "fast" if tier == "fast" else "strong" if tier == "strong" else "standard"
-
-
-def _tolerant_output() -> None:
-    # A redirected Windows console can't encode every character a model writes.
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is not None:
-            reconfigure(errors="replace")
 
 
 def _fail(message: str) -> Never:
