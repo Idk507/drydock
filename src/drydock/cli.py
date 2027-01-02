@@ -24,6 +24,7 @@ from drydock.agents.fixer import HINTS
 from drydock.agents.localizer import Localization
 from drydock.agents.reproducer import Repro
 from drydock.cli_graph import register_graph
+from drydock.cli_improve import register_improve
 from drydock.cli_memory import attach_pr, open_memory, register_memory
 from drydock.cli_ship import register_ship
 from drydock.cli_steer import register_steer
@@ -56,7 +57,7 @@ from drydock.integrations.tavily_client import TavilyClient
 from drydock.llm.client import LLMClient, LLMError
 from drydock.llm.factory import create_client
 from drydock.llm.pricing import cost_text
-from drydock.memory.memory import Memory
+from drydock.memory.memory import Memory, repo_key
 from drydock.pipelines.approvals import Decision, assess_pull, report_check
 from drydock.pipelines.fix_ci import CiReport, fix_ci
 from drydock.pipelines.fix_issue import RESUMABLE, FixReport, PlanGate, SavedTest, fix_issue
@@ -109,6 +110,7 @@ register_steer(app)
 register_ship(app)
 register_memory(app)
 register_graph(app)
+register_improve(app)
 
 
 @app.callback()
@@ -355,6 +357,8 @@ def fix(
         try:
             tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
             board = Blackboard.open(settings.runs_dir, run_id)
+            # `improve collect` finds this repository's runs by it.
+            tracer.event("run_repo", repo=repo_key(repo))
             spawner = _metered(client, tracer, settings)
             memory = None if no_memory else open_memory(settings, repo, secrets)
             if approve_plan and board.get("request", Request) is None:

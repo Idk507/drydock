@@ -348,6 +348,17 @@ uv run drydock memory sync --repo C:\path\to\repo     # learn from merged or clo
 
 Turn it off with `--no-memory` (`fix`, `steward-serve`, `issue-event`) or `DRYDOCK_MEMORY=false`.
 
+### Learning from feedback
+
+```powershell
+uv run drydock improve collect --repo C:\path\to\repo     # [--pr <url>]; no model is called
+```
+
+`collect` lists what was said about Drydock's work on that repository: comments by owners, members
+and collaborators on its pull requests, pull requests closed unmerged, and patches the gates
+rejected, each with the skills its run loaded. It is kept in `improve/` under `DRYDOCK_RUNS_DIR`
+(set that to an absolute folder outside the target repository).
+
 ### Measure
 
 These call your model many times, so start with one case.

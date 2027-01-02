@@ -59,6 +59,7 @@ All run as `uv run drydock <command>`.
 | `sandbox-image` | A trusted `--repo` (default: current folder) | A Docker image with the project's dependencies |
 | `memory` | `--repo` (default: current folder) | List, show, add, forget, export, import, sync |
 | `graph` | `--repo` (default: current folder) | `build` and `query` a code graph |
+| `improve` | `--repo`; `collect` (also `--pr`) | Signals from trusted PR comments, outcomes and rejected patches |
 | `eval`, `eval-review` | Built-in cases | Pass rates, optional HTML report |
 | `mcp-serve` | MCP calls over stdio | One tool, `fix_issue` |
 | `steer` | A run id and a note | The note is saved for a `fix --steerable` run |
