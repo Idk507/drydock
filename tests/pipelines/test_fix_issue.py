@@ -26,7 +26,7 @@ from drydock.llm.fake import FakeLLMClient
 from drydock.memory.memory import Memory
 from drydock.memory.store import MemoryStore
 from drydock.pipelines import fix_issue as fix_issue_module
-from drydock.pipelines.fix_issue import FixReport, fix_issue
+from drydock.pipelines.fix_issue import FixReport, PlanGate, fix_issue
 from drydock.pipelines.proof import PROVEN
 from drydock.pipelines.runners import UNITTEST
 from drydock.sandbox.base import ExecResult, SandboxError
@@ -1211,3 +1211,54 @@ async def test_a_baseline_with_no_failing_test_is_not_called_a_lost_run(tmp_path
     assert "did not report results" not in report.reason
     kinds = [e["kind"] for e in read_trace(tmp_path / "trace.jsonl")]
     assert "baseline_repro_did_not_fail" in kinds and "baseline_run_lost" not in kinds
+
+
+async def test_with_plan_approval_no_fixer_runs_until_approved(tmp_path: Path) -> None:
+    board = Blackboard.open(tmp_path, "r")
+    client = FakeLLMClient(script())  # no fixer reply is scripted
+
+    report = await fix_issue(
+        "add(1, 1) returns 0",
+        Suite(),
+        Spawner(client),
+        board,
+        strategies=("symbols",),
+        hints=("minimal",),
+        approve_plan=True,
+    )
+
+    assert report.stage == "REPRODUCED" and "approval" in report.reason
+    assert board.get("plan", PlanGate) == PlanGate(status="pending")
+    assert report.attempts == () and client.remaining == 0
+
+
+@pytest.mark.parametrize("status", ["pending", "rejected"])
+async def test_an_unapproved_plan_cannot_be_resumed_into_fixing(
+    tmp_path: Path, status: str
+) -> None:
+    await fix(tmp_path, (), [])
+    board = Blackboard.open(tmp_path, "r")
+    board.put("plan", PlanGate.model_validate({"status": status}))
+
+    with pytest.raises(ValueError, match="not approved"):
+        await resume(tmp_path, Suite())
+
+
+async def test_the_approval_note_reaches_the_fixer_and_not_the_judge(tmp_path: Path) -> None:
+    await fix(tmp_path, (), [])
+    board = Blackboard.open(tmp_path, "r")
+    board.put("plan", PlanGate(status="approved", note="keep the signature"))
+    client = FakeLLMClient([submit(matches_issue=True, reason="same bug"), *patched(GOOD)])
+
+    report = await fix_issue(
+        "add(1, 1) returns 0",
+        Suite(),
+        Spawner(client),
+        board,
+        hints=("minimal",),
+        max_parallel=1,
+    )
+
+    assert report.stage == "VERIFIED"
+    assert "keep the signature" not in task_of(client, 0)
+    assert "keep the signature" in task_of(client, 1)

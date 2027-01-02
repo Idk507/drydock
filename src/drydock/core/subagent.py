@@ -16,6 +16,7 @@ from drydock.core.caps import Caps
 from drydock.core.hooks import AgentStop, Hooks, default_hooks
 from drydock.core.messages import AgentResult, FrozenModel
 from drydock.core.skills import Skill, builtin_skills, catalog, select, skill_tool
+from drydock.core.steering import steerable
 from drydock.core.tools import Tool, ToolRegistry
 from drydock.core.trace import Tracer
 from drydock.llm.client import LLMClient
@@ -31,6 +32,9 @@ class Spawner:
     caps: Caps = field(default_factory=Caps, kw_only=True)  # the user's limits
     # More tools for an agent, chosen by its name (e.g. from the user's MCP servers).
     extra_tools: Callable[[str], Sequence[Tool]] = field(default=lambda name: (), kw_only=True)
+
+    # The user's notes so far (core/steering.py), for the agents that may hear them.
+    guidance: Callable[[], Sequence[str]] | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if self.hooks is None:
@@ -57,7 +61,8 @@ class Spawner:
             prompt = f"{spec.system_prompt}\n\n{catalog(offered)}"
             spec = spec.model_copy(update={"system_prompt": prompt})
         tools = tools.with_hooks(self.hooks)
-        agent = Agent(spec, self.client, tools, output_type, tracer=self.tracer)
+        heard = self.guidance if steerable(spec.name) else None
+        agent = Agent(spec, self.client, tools, output_type, tracer=self.tracer, guidance=heard)
         lost = True  # until a result says otherwise: a cancelled call may still be billed
         try:
             result = await agent.run(task, ledger=ledger)

@@ -11,6 +11,7 @@ acceptable patch at NO_VALID_FIX. The user's repository is never changed; the fi
 import sqlite3
 from collections.abc import Callable, Sequence
 from dataclasses import replace
+from typing import Literal
 from uuid import uuid4
 
 from drydock.agents.explorer import STRATEGIES, Candidates, explorer_spec
@@ -23,6 +24,7 @@ from drydock.core.blackboard import Blackboard, Stage
 from drydock.core.fanout import fan_out
 from drydock.core.messages import AgentResult, FrozenModel
 from drydock.core.plugins import NO_PLUGINS, Plugins
+from drydock.core.steering import user_guidance
 from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.tools import Tool, ToolRegistry
 from drydock.core.untrusted import fenced, without_hidden_comments
@@ -56,6 +58,13 @@ class FixReport(FrozenModel):
 
 class SavedTest(FrozenModel):
     content: str
+
+
+class PlanGate(FrozenModel):
+    """The user's say on the plan, for a run started with `--approve-plan`."""
+
+    status: Literal["pending", "approved", "rejected"] = "pending"
+    note: str = ""  # the user's guidance for the fixers
 
 
 class _Stop(Exception):
@@ -103,11 +112,13 @@ async def fix_issue(
     plugins: Plugins = NO_PLUGINS,
     memory: Memory | None = None,
     code_tools: Sequence[Tool] = (),
+    approve_plan: bool = False,
 ) -> FixReport:
-    """`code_tools` are read-only lookups for the localizer and fixers.
-
-    `sandbox` holds a copy of the repo at the base commit. Without `hints`, stop once the
-    bug is reproduced. A board that already reached `RESUMABLE` goes straight to fixing."""
+    """`sandbox` holds a copy of the repo at the base commit. Without `hints`, stop once the
+    bug is reproduced. A board that already reached `RESUMABLE` goes straight to fixing.
+    With `approve_plan`, stop once reproduced too: a resumed run fixes only when the board's
+    `PlanGate` says the user approved. `code_tools` are read-only lookups for the localizer
+    and fixers."""
     if board.stage != "INTAKE" and board.stage not in RESUMABLE:
         raise ValueError(f"run is at {board.stage}; only {' or '.join(RESUMABLE)} can be resumed")
     issue = spawner.tracer.redact(issue)  # a pasted key must not reach the model
@@ -124,6 +135,9 @@ async def fix_issue(
         if hints:  # no hints means "stop once reproduced", plugins or not
             hints = tuple(dict.fromkeys((*hints, *plugins.fixers)))
     if board.stage in RESUMABLE:
+        plan = board.get("plan", PlanGate)
+        if hints and plan is not None and plan.status != "approved":
+            raise ValueError(f"the plan of run {board.run_id} is {plan.status}, not approved")
         return await _resume(
             issue,
             sandbox,
@@ -303,10 +317,12 @@ async def fix_issue(
         await base.write_text(repro.test_path, content)
         board.put("repro", repro)
         board.put("test", SavedTest(content=content))  # before the stage that promises it
+        if approve_plan and hints:
+            board.put("plan", PlanGate())  # before the stage a resume could start from
         board.advance("REPRODUCED")
 
         winner: Attempt | None = None
-        if hints:
+        if hints and not approve_plan:
             learned = _recall(spawner, memory, lambda m: m.fix_hints(query, existing))
             attempts, winner = await _fix_stage(
                 base,
@@ -346,7 +362,7 @@ async def fix_issue(
             await base.close()
     report = FixReport(
         stage=board.stage,
-        reason=_no_patch(board) if hints and winner is None else "",
+        reason=_why_no_fix(board, approve_plan) if hints and winner is None else "",
         triage=triage,
         localization=localization,
         repro=repro,
@@ -492,6 +508,9 @@ async def _resume(
     )
     if feature:
         context = f"{context}\n\n{FEATURE_NOTE}"
+    plan = board.get("plan", PlanGate)
+    if plan and plan.note:  # for the fixers only: the judge's prompt is built on its own below
+        context = f"{context}\n\n{user_guidance(spawner.tracer.redact(plan.note))}"
     attempts: tuple[Attempt, ...] = ()
     winner: Attempt | None = None
     reason = ""
@@ -564,6 +583,12 @@ async def _resume(
     if fixing:
         _remember(spawner, memory, board, issue, report)
     return report
+
+
+def _why_no_fix(board: Blackboard, approve_plan: bool) -> str:
+    if approve_plan and board.stage == "REPRODUCED":
+        return "the plan is waiting for your approval"
+    return _no_patch(board)
 
 
 def _no_patch(board: Blackboard) -> str:
