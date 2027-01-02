@@ -20,9 +20,12 @@ import typer
 from pydantic import SecretStr, ValidationError
 
 from drydock.agents.fixer import HINTS
+from drydock.agents.localizer import Localization
+from drydock.agents.reproducer import Repro
 from drydock.cli_graph import register_graph
 from drydock.cli_memory import attach_pr, open_memory, register_memory
 from drydock.cli_ship import register_ship
+from drydock.cli_steer import register_steer
 from drydock.cli_steward import register_steward
 from drydock.config import ConfigError, ModelTier, SandboxBackend, Settings
 from drydock.core.agent import AgentSpec, Answer
@@ -30,6 +33,7 @@ from drydock.core.blackboard import Blackboard, run_lock
 from drydock.core.hooks import default_hooks
 from drydock.core.messages import AgentResult
 from drydock.core.plugins import NO_PLUGINS, Plugins, load_plugins
+from drydock.core.steering import MAX_NOTE_CHARS, Steering
 from drydock.core.subagent import MeteredSpawner, Spawner
 from drydock.core.tools import ToolRegistry
 from drydock.core.trace import Tracer, new_run_id, redact
@@ -54,7 +58,7 @@ from drydock.llm.pricing import cost_text
 from drydock.memory.memory import Memory
 from drydock.pipelines.approvals import Decision, assess_pull, report_check
 from drydock.pipelines.fix_ci import CiReport, fix_ci
-from drydock.pipelines.fix_issue import RESUMABLE, FixReport, fix_issue
+from drydock.pipelines.fix_issue import RESUMABLE, FixReport, PlanGate, SavedTest, fix_issue
 from drydock.pipelines.publish import describe_fix, issue_text, open_fix_pr, post_review
 from drydock.pipelines.review_fix import FixReview, pr_opened, review_fix
 from drydock.pipelines.review_pr import Depth, ReviewReport, render, review_pr, scrubbed
@@ -99,6 +103,7 @@ McpOption = Annotated[
 
 app = typer.Typer(no_args_is_help=True, add_completion=False)
 register_steward(app)
+register_steer(app)
 register_ship(app)
 register_memory(app)
 register_graph(app)
@@ -230,6 +235,22 @@ def fix(
         bool, typer.Option("--no-memory", help="Neither use nor save what earlier runs learned")
     ] = False,
     mcp_config: McpOption = None,
+    approve_plan: Annotated[
+        bool,
+        typer.Option(
+            "--approve-plan",
+            help="Show the plan after reproducing and wait for your approval before any fixer",
+        ),
+    ] = False,
+    approve: Annotated[
+        bool, typer.Option("--approve", help="With --resume: approve the waiting plan")
+    ] = False,
+    note: Annotated[
+        str | None, typer.Option(help="With --approve: guidance for the fixers")
+    ] = None,
+    steerable: Annotated[
+        bool, typer.Option("--steerable", help="Let `drydock steer` send notes to this run")
+    ] = False,
     max_usd: Annotated[float | None, typer.Option(help="Budget for the whole run")] = None,
     max_minutes: Annotated[float | None, typer.Option(help="Time for the whole run")] = None,
     max_patch_files: Annotated[int | None, typer.Option(help="Most files a fix may change")] = None,
@@ -251,6 +272,14 @@ def fix(
         _fail("--open-pr needs --github and --issue")
     if mode == "solo" and resume is not None:
         _fail("--resume is not available with --mode solo")
+    if mode == "solo" and approve_plan:
+        _fail("--approve-plan is not available with --mode solo: it has no plan stage")
+    if approve and resume is None:
+        _fail("--approve needs --resume")
+    if note is not None and not approve:
+        _fail("--note needs --approve")
+    if note is not None and len(note) > MAX_NOTE_CHARS:
+        _fail(f"--note is limited to {MAX_NOTE_CHARS} characters")
     issue = ""
     if issue_file is not None:
         try:
@@ -306,6 +335,7 @@ def fix(
         _fail(str(error))
     if resume is not None:
         _check_resumable(settings.runs_dir, resume)
+        _approval(settings.runs_dir, resume, secrets, gate=approve_plan, approve=approve, note=note)
     # The code the fix is verified on, kept for the review: --repo may change meanwhile.
     kept: list[DockerSandbox] | None = [] if open_pr else None
     # One loop for the fix and its review: the LLM client's connections belong to the loop
@@ -316,26 +346,49 @@ def fix(
             board = Blackboard.open(settings.runs_dir, run_id)
             spawner = _metered(client, tracer, settings)
             memory = None if no_memory else open_memory(settings, repo, secrets)
-            report = runner.run(
-                _within(
-                    _fix(
-                        issue,
-                        repo,
-                        policy,
-                        spawner,
-                        board,
-                        exclude=[settings.runs_dir],
-                        web=search,
-                        plugins=plugins,
-                        memory=memory,
-                        keep=kept,
-                        backend=settings.sandbox,
-                        servers=servers,
-                        mode=mode,
-                    ),
-                    settings.run_max_minutes,
+            if steerable:
+                spawner = replace(spawner, guidance=Steering(settings.runs_dir, run_id).notes)
+                how = f'drydock steer {run_id} "..."'
+                typer.echo(f"run {run_id}; to add a note: {how}", err=True)
+
+            def run_fix() -> FixReport:
+                return runner.run(
+                    _within(
+                        _fix(
+                            issue,
+                            repo,
+                            policy,
+                            spawner,
+                            board,
+                            exclude=[settings.runs_dir],
+                            web=search,
+                            plugins=plugins,
+                            memory=memory,
+                            keep=kept,
+                            backend=settings.sandbox,
+                            servers=servers,
+                            mode=mode,
+                            approve_plan=approve_plan,
+                        ),
+                        settings.run_max_minutes,
+                    )
                 )
-            )
+
+            report = run_fix()
+            earlier = 0.0  # what was spent before the plan was approved
+            if approve_plan and _waiting(board):
+                _show_plan(board, secrets)
+                if _interactive():
+                    asked = monotonic()
+                    approved = _ask_plan(board, secrets)
+                    # The run's time limit is not for the time the user took to answer.
+                    spawner = replace(spawner, started=spawner.started + monotonic() - asked)
+                    if approved:
+                        earlier, report = report.cost_usd, run_fix()
+                    else:
+                        report = report.model_copy(update={"reason": "you rejected the plan"})
+                else:
+                    typer.echo(_how_to_approve(run_id))
         except (LLMError, SandboxError, McpError, OSError) as error:
             _fail(redact(str(error), secrets))
 
@@ -356,7 +409,7 @@ def fix(
             patch.write_text(report.fix.diff, encoding="utf-8", errors="replace", newline="\n")
             typer.echo(f"\n{_printable(redact(report.fix.diff, secrets))}")
             typer.echo(f"Patch saved to: {patch}")
-        spent = report.cost_usd
+        spent = earlier + report.cost_usd
         before_review = spawner.cost_usd
         review: FixReview | None = None
         failed: str | None = None
@@ -443,6 +496,86 @@ def _check_resumable(runs_dir: Path, run_id: str) -> None:
         _fail(f"that run is at {stage}; only {' or '.join(RESUMABLE)} can be resumed")
 
 
+def _approval(
+    runs_dir: Path,
+    run_id: str,
+    secrets: list[str],
+    *,
+    gate: bool,
+    approve: bool,
+    note: str | None,
+) -> None:
+    """Before a resumed run spends anything: its plan, if it has one, must be approved."""
+    board = Blackboard.open(runs_dir, run_id)
+    plan = board.get("plan", PlanGate)
+    if plan is None and gate and board.stage == "REPRODUCED":
+        plan = PlanGate()
+        board.put("plan", plan)
+    if plan is None:
+        if approve:
+            _fail("that run has no plan waiting for approval")
+        return
+    if plan.status == "rejected":
+        _fail("the plan of that run was rejected; start a new run")
+    if approve:
+        words = redact(plan.note if note is None else note, secrets)
+        board.put("plan", PlanGate(status="approved", note=words))
+    elif plan.status == "pending":
+        _show_plan(board, secrets)
+        if not _interactive():
+            typer.echo(_how_to_approve(run_id))
+            raise typer.Exit(1)
+        if not _ask_plan(board, secrets):
+            typer.echo("You rejected the plan.")
+            raise typer.Exit(1)
+
+
+def _waiting(board: Blackboard) -> bool:
+    plan = board.get("plan", PlanGate)
+    return plan is not None and plan.status == "pending"
+
+
+def _interactive() -> bool:
+    return sys.stdin.isatty()
+
+
+def _show_plan(board: Blackboard, secrets: list[str]) -> None:
+    localization = board.get("localization", Localization)
+    repro, test = board.get("repro", Repro), board.get("test", SavedTest)
+    lines = ["", "Plan"]
+    if localization is not None:
+        lines.append(f"cause: {localization.root_cause_hypothesis}")
+        lines += [
+            f"file: {place.path}:{place.lines} ({place.reason})"
+            for place in localization.ranked_locations
+        ]
+    if repro is not None and test is not None:
+        lines += [f"repro test: {repro.test_path} ({repro.explanation})", test.content]
+    typer.echo(_printable(redact("\n".join(lines), secrets)))
+
+
+def _ask_plan(board: Blackboard, secrets: list[str]) -> bool:
+    """Until the user approves or rejects. A note is kept for the fixers if they approve."""
+    words = ""
+    while True:
+        answer = typer.prompt("[a]pprove, [r]eject or [n]ote").strip().lower()
+        if answer in ("a", "approve"):
+            board.put("plan", PlanGate(status="approved", note=words))
+            return True
+        if answer in ("r", "reject"):
+            board.put("plan", PlanGate(status="rejected"))
+            return False
+        if answer in ("n", "note"):
+            words = redact(typer.prompt("note for the fixers")[:MAX_NOTE_CHARS], secrets)
+
+
+def _how_to_approve(run_id: str) -> str:
+    return (
+        "\nWaiting for your approval. To continue, repeat this command with "
+        f'--resume {run_id} --approve (and --note "..." to add guidance).'
+    )
+
+
 async def _read_issue(repo: str, token: SecretStr | None, number: int) -> str:
     async with GitHub(repo, token) as client:
         issue = await client.issue(number)
@@ -476,6 +609,7 @@ async def _fix(
     backend: SandboxBackend,
     servers: Sequence[McpServerConfig] = (),
     mode: Literal["pipeline", "solo"] = "pipeline",
+    approve_plan: bool = False,
 ) -> FixReport:
     """With `keep`, a verified fix also leaves an untouched copy of the code there, for the
     caller to review on and close."""
@@ -485,10 +619,21 @@ async def _fix(
         if keep is not None:
             keep.append(await sandbox.snapshot())  # before any agent can change it
         async with _with_mcp(spawner, servers) as tooled:
-            solve = solve_issue if mode == "solo" else fix_issue
-            report = await solve(
-                issue, sandbox, tooled, board, web=web, plugins=plugins, memory=memory
-            )
+            if mode == "solo":
+                report = await solve_issue(
+                    issue, sandbox, tooled, board, web=web, plugins=plugins, memory=memory
+                )
+            else:
+                report = await fix_issue(
+                    issue,
+                    sandbox,
+                    tooled,
+                    board,
+                    web=web,
+                    plugins=plugins,
+                    memory=memory,
+                    approve_plan=approve_plan,
+                )
         verified = report.stage == "VERIFIED"
         return report
     finally:

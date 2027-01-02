@@ -164,6 +164,10 @@ uv run drydock fix --repo C:\path\to\project --issue-file bug.md
 uv run drydock fix --repo C:\path\to\checkout --github owner/name --issue 42 --open-pr
 uv run drydock fix --repo C:\path\to\project --issue-file bug.md --web
 uv run drydock fix --repo C:\path\to\project --resume <run id>
+uv run drydock fix --repo C:\path\to\project --issue-file bug.md --approve-plan
+uv run drydock fix --repo C:\path\to\project --issue-file bug.md --resume <run id> --approve --note "keep it small"
+uv run drydock fix --repo C:\path\to\project --issue-file bug.md --steerable
+uv run drydock steer <run id> "the bug is in the parser, not the CLI"    # from a second terminal
 uv run drydock fix --repo C:\path\to\project --issue-file bug.md --mode solo    # one agent, same checks
 uv run drydock fix --repo C:\path\to\project --issue-file bug.md --plugin C:\path\to\plugin
 ```
@@ -178,6 +182,12 @@ uv run drydock fix --repo C:\path\to\project --issue-file bug.md --plugin C:\pat
 - `--max-usd`, `--max-minutes`, `--max-patch-files` and `--max-patch-lines` override the limits.
 - `--web` sends the fixers' library questions to Tavily (needs `TAVILY_API_KEY`).
 - `--resume` continues a run that stopped after reproducing the bug.
+- `--approve-plan` stops after reproducing and shows the plan (cause, files, failing test) before
+  any fixer runs. At a terminal you approve, reject or add a note. Without one, the run stops and
+  `--resume <run id> --approve` (optionally `--note`) continues it. A rejected run stays rejected.
+- `--steerable` lets `drydock steer <run id> "..."` add a note while the run goes on. The agent at
+  work reads it before its next model call, marked as your guidance. The judges and reviewers never
+  see it, and the checks are the same. Notes come only from that command.
 - Read the test and the diff yourself: test code runs in the same process as the proof.
 
 `fix` also shows its fixers the repository's `CLAUDE.md` and `AGENTS.md`, taken from the base

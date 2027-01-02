@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 from drydock import cli
 from drydock.agents.labeller import TriageSuggestion
 from drydock.core.blackboard import Blackboard, Stage, run_lock
+from drydock.core.steering import Steering
 from drydock.core.subagent import MeteredSpawner
 from drydock.core.trace import read_trace
 from drydock.eval.run import CaseResult
@@ -18,7 +19,7 @@ from drydock.eval.seeded_bugs import SeededBug
 from drydock.integrations.github_api import PullRequest
 from drydock.llm.client import LLMError
 from drydock.llm.fake import FakeLLMClient
-from drydock.pipelines.fix_issue import FixReport
+from drydock.pipelines.fix_issue import FixReport, PlanGate
 from drydock.pipelines.review_pr import ReviewReport
 from drydock.pipelines.triage_issue import TriageResult
 from drydock.sandbox.base import SandboxError
@@ -575,3 +576,153 @@ def test_only_one_process_resumes_a_run(
         assert "it ran" in result.output, result.output
         with run_lock(runs, "abc"):  # released when the command ended
             pass
+
+
+def _reproduced(runs: Path, run_id: str, status: str = "pending") -> None:
+    board = Blackboard.open(runs, run_id)
+    for stage in ("TRIAGED", "REPRODUCED"):
+        board.advance(stage)  # type: ignore[arg-type]
+    board.put("plan", PlanGate.model_validate({"status": status}))
+
+
+def test_steer_saves_a_note_while_the_run_is_locked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    runs = tmp_path / "runs"
+    monkeypatch.setenv("DRYDOCK_RUNS_DIR", str(runs))
+    Blackboard.open(runs, "abc")
+
+    with run_lock(runs, "abc"):
+        result = runner.invoke(cli.app, ["steer", "abc", "look at app.py"])
+
+    assert result.exit_code == 0, result.output
+    assert Steering(runs, "abc").notes() == ("look at app.py",)
+
+
+@pytest.mark.parametrize("run_id", ["missing", "../escape", "done"])
+def test_steer_needs_a_run_that_is_not_over(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, run_id: str
+) -> None:
+    runs = tmp_path / "runs"
+    monkeypatch.setenv("DRYDOCK_RUNS_DIR", str(runs))
+    Blackboard.open(runs, "done").advance("NEEDS_INFO")
+
+    result = runner.invoke(cli.app, ["steer", run_id, "hello"])
+
+    assert result.exit_code == 2 and "Error:" in result.output
+
+
+def _gated(
+    monkeypatch: pytest.MonkeyPatch, runs: Path
+) -> list[tuple[Blackboard, dict[str, object]]]:
+    """A `fix_issue` that stops for approval the first time and fixes once approved."""
+    calls: list[tuple[Blackboard, dict[str, object]]] = []
+
+    async def create(*args: object, **kwargs: object) -> _NoContainer:
+        return _NoContainer()
+
+    async def pipeline(
+        issue: str, sandbox: object, spawner: object, board: Blackboard, **kwargs: object
+    ) -> FixReport:
+        calls.append((board, {**kwargs, "guidance": getattr(spawner, "guidance", None)}))
+        plan = board.get("plan", PlanGate)
+        if plan is not None and plan.status == "approved":
+            return FixReport(stage="VERIFIED")
+        for stage in ("TRIAGED", "REPRODUCED"):
+            board.advance(stage)  # type: ignore[arg-type]
+        board.put("plan", PlanGate())
+        return FixReport(stage="REPRODUCED", reason="waiting")
+
+    use(monkeypatch, FakeLLMClient([]))
+    monkeypatch.setenv("DRYDOCK_RUNS_DIR", str(runs))
+    monkeypatch.setattr(cli.DockerSandbox, "create", create)
+    monkeypatch.setattr(cli, "fix_issue", pipeline)
+    return calls
+
+
+def test_approve_plan_without_a_terminal_stops_resumable_then_approve_continues(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    runs = tmp_path / "runs"
+    calls = _gated(monkeypatch, runs)
+    args = _fix_args(tmp_path, "it breaks")
+
+    stopped = runner.invoke(cli.app, [*args, "--approve-plan"])
+
+    assert stopped.exit_code == 1 and "--approve" in stopped.output, stopped.output
+    assert len(calls) == 1 and calls[0][1]["approve_plan"] is True
+    run_id = calls[0][0].run_id
+
+    waiting = runner.invoke(cli.app, [*args, "--resume", run_id])
+    assert waiting.exit_code == 1 and len(calls) == 1  # nothing ran without --approve
+
+    done = runner.invoke(cli.app, [*args, "--resume", run_id, "--approve", "--note", "be small"])
+
+    assert done.exit_code == 0, done.output
+    assert Blackboard.open(runs, run_id).get("plan", PlanGate) == PlanGate(
+        status="approved", note="be small"
+    )
+
+
+@pytest.mark.parametrize(
+    ("typed", "status", "runs_of_the_pipeline"),
+    [("a\n", "approved", 2), ("r\n", "rejected", 1), ("n\nbe small\na\n", "approved", 2)],
+)
+def test_approve_plan_asks_at_a_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    typed: str,
+    status: str,
+    runs_of_the_pipeline: int,
+) -> None:
+    runs = tmp_path / "runs"
+    calls = _gated(monkeypatch, runs)
+    monkeypatch.setattr(cli, "_interactive", lambda: True)
+
+    result = runner.invoke(
+        cli.app, [*_fix_args(tmp_path, "it breaks"), "--approve-plan"], input=typed
+    )
+
+    plan = Blackboard.open(runs, calls[0][0].run_id).get("plan", PlanGate)
+    assert plan is not None and plan.status == status, result.output
+    assert plan.note == ("be small" if "small" in typed else "")
+    assert len(calls) == runs_of_the_pipeline
+    assert result.exit_code == (0 if status == "approved" else 1)
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [["--approve"], ["--note", "x"], ["--approve-plan", "--mode", "solo"]],
+)
+def test_approval_flags_are_checked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flags: list[str]
+) -> None:
+    use(monkeypatch, FakeLLMClient([]))
+
+    result = runner.invoke(cli.app, [*_fix_args(tmp_path, "it breaks"), *flags])
+
+    assert result.exit_code == 2 and "Error:" in result.output
+
+
+def test_a_rejected_plan_stays_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    calls = _gated(monkeypatch, runs)
+    _reproduced(runs, "abc", "rejected")
+
+    result = runner.invoke(
+        cli.app, [*_fix_args(tmp_path, "it breaks"), "--resume", "abc", "--approve"]
+    )
+
+    assert result.exit_code == 2 and "rejected" in result.output and not calls
+
+
+@pytest.mark.parametrize("flags", [[], ["--steerable"]])
+def test_only_a_steerable_run_reads_notes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flags: list[str]
+) -> None:
+    calls = _gated(monkeypatch, tmp_path / "runs")
+
+    result = runner.invoke(cli.app, [*_fix_args(tmp_path, "it breaks"), *flags])
+
+    assert (calls[0][1]["guidance"] is not None) is bool(flags), result.output
+    assert ("drydock steer" in result.output) is bool(flags)
