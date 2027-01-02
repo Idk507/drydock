@@ -22,6 +22,7 @@ def test_the_starter_skills_ship_with_the_package() -> None:
 
     assert names == [
         "minimal-diff",
+        "node-test-repro",
         "python-pytest-repro",
         "python-unittest-repro",
         "read-stack-trace",

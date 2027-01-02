@@ -12,12 +12,14 @@ from drydock.core.tools import Tool, tool
 from drydock.sandbox.base import ExecSandbox
 
 _TEST_PATH = re.compile(r"tests/(?:[A-Za-z0-9_]+/)*test_[A-Za-z0-9_]+\.py")
+_NODE_TEST_PATH = re.compile(r"tests/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.test\.(?:js|mjs|cjs|ts)")
 
 
 class Repro(FrozenModel):
     # Checked on submit, so a model that names the source file is told and can correct it.
     test_path: str = Field(
-        pattern=f"^{_TEST_PATH.pattern}$", description="The test file you wrote with tests.write"
+        pattern=f"^(?:{_TEST_PATH.pattern}|{_NODE_TEST_PATH.pattern})$",
+        description="The test file you wrote with tests.write",
     )
     explanation: str = Field(description="Why this test fails because of the reported bug")
 
@@ -28,16 +30,22 @@ class WriteTestArgs(FrozenModel):
 
 
 def write_test_tool(
-    sandbox: ExecSandbox, existing: Collection[str], written: MutableMapping[str, str]
+    sandbox: ExecSandbox,
+    existing: Collection[str],
+    written: MutableMapping[str, str],
+    runner: str = "pytest",
 ) -> Tool:
     """Write a new test file. Existing files are off limits, so no test can be weakened.
     What was written is recorded in `written`; only that can be offered as the reproduction."""
     taken = {path.lower() for path in existing}
+    pattern, wanted = _TEST_PATH, "tests/.../test_<name>.py"
+    if runner == "node":
+        pattern, wanted = _NODE_TEST_PATH, "tests/.../<name>.test.js (or .mjs, .cjs, .ts)"
 
     @tool("tests.write", "Create or rewrite your reproduction test under tests/.")
     async def write_test(args: WriteTestArgs) -> str:
-        if not _TEST_PATH.fullmatch(args.path):
-            raise ValueError("write only new files named tests/.../test_<name>.py")
+        if not pattern.fullmatch(args.path):
+            raise ValueError(f"write only new files named {wanted}")
         if args.path.lower() in taken:
             raise ValueError(f"{args.path} already exists; choose a new file name")
         await sandbox.write_text(args.path, args.content)
@@ -84,6 +92,10 @@ Deliverable: a Repro, submitted with submit_result.
 {UNTRUSTED}"""
 
 
+def repro_skill(runner: str) -> str:
+    return "node-test-repro" if runner == "node" else f"python-{runner}-repro"
+
+
 def reproducer_spec(runner: str, *, feature: bool = False) -> AgentSpec:
     """The reproducer for a repository whose tests `runner` runs."""
     spec = REPRODUCER
@@ -91,6 +103,7 @@ def reproducer_spec(runner: str, *, feature: bool = False) -> AgentSpec:
         spec = spec.model_copy(update={"system_prompt": _FEATURE_PROMPT})
     if runner == "pytest":
         return spec
-    prompt = spec.system_prompt.replace("one pytest test", f"one {runner} test case")
-    skills = (f"python-{runner}-repro", "read-stack-trace")
+    kind = "node:test" if runner == "node" else runner
+    prompt = spec.system_prompt.replace("one pytest test", f"one {kind} test case")
+    skills = (repro_skill(runner), "read-stack-trace")
     return spec.model_copy(update={"system_prompt": prompt, "skills": skills})

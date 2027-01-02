@@ -54,7 +54,7 @@ from drydock.tools.search import search_tools
 from drydock.tools.shell import format_result, shell_tools
 
 # The names of the hidden control tests (pipelines/forgery.py) are not for the model.
-_CONTROL = re.compile(r"[\w./-]*test_drydock_(?:copy|canary)_[\w.:\[\]-]*")
+_CONTROL = re.compile(r"[\w./-]*(?:test_)?drydock_(?:copy|canary)_[\w.:\[\]-]*")
 # A gate runs the test suite several times over.
 _GATE_COMMANDS = 20
 # As many patches as one fixer of the pipeline gets judged.
@@ -190,7 +190,7 @@ class _Gates:
         try:
             proven = Repro(test_path=path, explanation=explanation)
         except ValueError:
-            return self.reject("the test must be a new file tests/.../test_<name>.py")
+            return self.reject("the test must be a new test file under tests/")
 
         self.tests_left -= 1  # every try counts, whatever stops it: each one costs a run
 
@@ -468,7 +468,7 @@ async def solve_issue(
 
         tools = [
             *readers,
-            write_test_tool(workspace, existing, gates.written),
+            write_test_tool(workspace, existing, gates.written, runner.name),
             *map(gates.guarded, writing_tools(workspace, gates.changes, protected, gates.writes)),
             *shell_tools(workspace, runner),
             *gates.tools(),

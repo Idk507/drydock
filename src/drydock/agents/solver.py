@@ -7,6 +7,7 @@ judged by code in `pipelines/solo.py`, the same gates as the staged pipeline.
 from pydantic import Field
 
 from drydock.agents import UNTRUSTED
+from drydock.agents.reproducer import repro_skill
 from drydock.core.agent import AgentSpec
 from drydock.core.caps import Caps
 from drydock.core.messages import FrozenModel
@@ -41,7 +42,7 @@ def solver_spec(
         max_output_ceiling=64_000,
         max_usd=10.0,
         skills=tuple(
-            dict.fromkeys((f"python-{runner}-repro", "read-stack-trace", "minimal-diff", *skills))
+            dict.fromkeys((repro_skill(runner), "read-stack-trace", "minimal-diff", *skills))
         ),
         system_prompt=f"""You resolve one {kind} about the repository in your workspace: a sandboxed
 copy with no network. Commands run without a shell (no pipes or &&). Tests run with {runner}.
