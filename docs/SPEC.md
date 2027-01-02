@@ -63,6 +63,7 @@ All run as `uv run drydock <command>`.
 | `eval`, `eval-review` | Built-in cases | Pass rates, optional HTML report |
 | `mcp-serve` | MCP calls over stdio | One tool, `fix_issue` |
 | `steer` | A run id and a note | The note is saved for a `fix --steerable` run |
+| `runs list`, `runs show <run id> [--json]` | `runs/` | Read-only: why a run ended, its agents, tokens, cost (`unpriced` when unknown), rejected patches, lost baselines, plan and steering. Takes no lock. The trace is streamed, and its text is stripped of escapes and redacted again. Eval, SWE-bench and issue-job commands trace many runs into one folder; each run's folder gets its own events too. Older such runs show `agents not recorded in this folder` |
 
 Useful `fix` flags: `--open-pr` (needs `--github` and `--issue`), `--mode solo`, `--resume <run id>`, `--web`, `--plugin <folder>`,
 `--approve-plan`, `--approve` and `--note` (with `--resume`), `--steerable`, `--mcp-config <file>`, `--no-memory`, `--max-usd`, `--max-minutes`, `--max-patch-files`, `--max-patch-lines`.
@@ -620,7 +621,7 @@ Each file is a prompt, a budget and an output type. **Why separate agents:** fre
 | [eval/review_cases.py](../src/drydock/eval/review_cases.py), [review_run.py](../src/drydock/eval/review_run.py) | Labelled diffs for review precision and recall |
 | [eval/swebench_lite.py](../src/drydock/eval/swebench_lite.py) | SWE-bench Lite subset from your own files. `--gold` checks an image without a model. `--mode solo` compares designs |
 | [eval/report.py](../src/drydock/eval/report.py), [localize_check.py](../src/drydock/eval/localize_check.py) | HTML/CSV/JSON report. Offline test of the code graph |
-| [cli.py](../src/drydock/cli.py), `cli_*.py` | Typer commands |
+| [cli.py](../src/drydock/cli.py), `cli_*.py` | Typer commands. [cli_runs.py](../src/drydock/cli_runs.py) reads past runs from `trace.jsonl` and `state.json`; `fix` records `run_start`, `run_end` and `run_failed` for it |
 
 ## 7. Status and known limits
 

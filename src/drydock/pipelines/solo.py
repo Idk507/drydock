@@ -36,6 +36,7 @@ from drydock.pipelines.fix_issue import (
     _remember,
     no_baseline,
     trace_baseline,
+    trace_end,
 )
 from drydock.pipelines.fixers import FEEDBACK_ROUNDS, NOT_ACCEPTED
 from drydock.pipelines.guidance import agent_guidance
@@ -455,6 +456,7 @@ async def solve_issue(
         board.advance("NEEDS_INFO")
         report = FixReport(stage=board.stage, reason=stop, triage=triage, cost_usd=spent)
         _remember(spawner, memory, board, issue, report)
+        trace_end(spawner.tracer, report)
         return report
     board.advance("TRIAGED")
 
@@ -534,4 +536,5 @@ async def solve_issue(
         solo=True,
     )
     _remember(spawner, memory, board, issue, report)
+    trace_end(spawner.tracer, report)
     return report

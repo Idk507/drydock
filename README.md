@@ -211,6 +211,15 @@ untrusted text. A server runs on your machine, outside the sandbox, so list only
 Long agent runs also stay small: past 240,000 characters, old tool results are replaced by a
 short note saying which tool to call again.
 
+### See why a run ended
+
+```powershell
+uv run drydock runs list                       # newest first: stage, cost, issue, reason
+uv run drydock runs show <run id>              # agents, tokens, rejected patches; --json too
+```
+
+Both only read `runs/`, so they are safe beside a running command.
+
 ### Limits
 
 The defaults can be changed with `drydock.toml` in Drydock's own folder (or the file named by
