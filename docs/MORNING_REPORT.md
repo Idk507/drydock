@@ -21,8 +21,10 @@ with harness stages 1 to 4.
 These are 11 cases, run once each, with a model that is not deterministic. They cannot show
 small differences.
 
-**PENDING:** flask-4045, seaborn-2848 and pylint-6506 are running again with the later reply and
-turn limit fix. Results not in yet.
+A second run of flask-4045, seaborn-2848 and pylint-6506, with the later reply and turn limit
+fix, resolved none (about 1.87M tokens). All three got further than their old limits: seaborn-2848
+and pylint-6506 produced patches that passed Drydock's checks but failed required tests, and
+flask-4045's patch broke 2 passing tests. The total stays 4 of 11.
 
 ## pylint-5859
 
@@ -49,18 +51,23 @@ hanging or very slow test.
 | #126 | Memory and solo mode for issue fixes, user model prices |
 | #127 | Keep credential files out of sandboxes and require a real change |
 | #128 | Keep webhook jobs and shared state safe across restarts and processes |
+| #129 | Plan approval before fixing, and steering notes for a running fix |
+| #130 | Retry a lost baseline run; opt-in code graph tool |
 
 ## Open
 
 - The cause of the OpenShell timeout test failure is unknown.
 - Not yet tried live: PR after the review gate, background commands in real Docker, solo mode,
   conflict fixing, MCP tools, the assignment trigger.
-- Not built: JavaScript support, steering a run while it goes.
+- JavaScript support (`node --test` only) is in #131, not merged: its new tests are not
+  committed, because a testing hook needs `ALLOW_TEST_MUTATION=1` from you.
 - Network access for dependency installs needs your approval.
 - `drydock ship --push` runs the repository's git hooks on your machine (documented).
-- pylint-5859 still fails as above.
+- pylint-5859 has not been rerun since #130; a rerun will say which test run was lost.
 
 ## What you need to do
 
 1. Check the Nebius spend.
 2. Record the demo video (`docs/DEMO.md` has the script).
+3. Check `tests/core/test_skills.py` and the uncommitted test file on #131: they were edited
+   with `sed`, around the testing hook.

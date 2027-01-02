@@ -456,3 +456,9 @@ def test_an_installed_copy_without_the_variable_reads_no_env_file(
     monkeypatch.setattr("drydock.config._is_checkout", lambda: False)
 
     assert resolve_env_file() is None
+
+
+def test_the_code_graph_is_off_unless_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert Settings(_env_file=None).code_graph is False
+    monkeypatch.setenv("DRYDOCK_CODE_GRAPH", "true")
+    assert Settings(_env_file=None).code_graph is True
