@@ -33,6 +33,7 @@ from drydock.config import ConfigError, ModelTier, SandboxBackend, Settings
 from drydock.core.agent import AgentSpec, Answer
 from drydock.core.blackboard import Blackboard, run_lock
 from drydock.core.hooks import default_hooks
+from drydock.core.learned import NO_LEARNED, Learned
 from drydock.core.messages import AgentResult, FrozenModel
 from drydock.core.plugins import NO_PLUGINS, Plugins, load_plugins
 from drydock.core.steering import MAX_NOTE_CHARS, Steerable, Steering
@@ -44,6 +45,7 @@ from drydock.eval.review_cases import REVIEW_CASES, ReviewCase
 from drydock.eval.review_run import ReviewResult, evaluate_reviews, review_summary
 from drydock.eval.run import CaseResult, WebFactory, evaluate, summary
 from drydock.eval.seeded_bugs import CASES, SeededBug
+from drydock.improve.folder import load_learned
 from drydock.integrations.github_api import GitHub, GitHubError
 from drydock.integrations.local_git import GITHUB, GitError, pull_head_archive
 from drydock.integrations.mcp_client import (
@@ -358,8 +360,14 @@ def fix(
             tracer = Tracer.for_run(settings.runs_dir, run_id, secrets=secrets)
             board = Blackboard.open(settings.runs_dir, run_id)
             # `improve collect` finds this repository's runs by it.
-            tracer.event("run_repo", repo=repo_key(repo))
+            key = repo_key(repo)
+            tracer.event("run_repo", repo=key)
             spawner = _metered(client, tracer, settings)
+            spawner = replace(
+                spawner,
+                learned=_learned(settings.runs_dir, repo, key, secrets),
+                offered=plugins.offered,
+            )
             memory = None if no_memory else open_memory(settings, repo, secrets)
             if approve_plan and board.get("request", Request) is None:
                 board.put("request", _request(repo, issue))
@@ -504,6 +512,15 @@ def fix(
         except OSError as error:  # the PR exists: don't report the run as failed
             why = redact(str(error), secrets)
             typer.echo(f"Warning: the run's state was not saved: {why}", err=True)
+
+
+def _learned(runs_dir: Path, repo: Path, key: str, secrets: list[str]) -> Learned:
+    """A help, not a need: a folder that can't be trusted is named and left out."""
+    try:
+        return load_learned(runs_dir, repo, key)
+    except (OSError, ValueError) as error:
+        typer.echo(f"Warning: learned skills not used: {redact(str(error), secrets)}", err=True)
+        return NO_LEARNED
 
 
 def _check_saved(runs_dir: Path, run_id: str) -> None:

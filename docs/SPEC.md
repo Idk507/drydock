@@ -505,6 +505,10 @@ The Docker sandbox ([docker_provider.py](../src/drydock/sandbox/docker_provider.
 Nothing falls back from one backend to the other. Dependencies come from an image built by
 `sandbox-image` ([image.py](../src/drydock/sandbox/image.py)) from `uv.lock`, `requirements*.txt` or `pyproject.toml`, using hashed wheels only.
 
+Learned skills ([core/learned.py](../src/drydock/core/learned.py),
+[improve/folder.py](../src/drydock/improve/folder.py)): per target repository, in Drydock's data folder, put into the
+prompts of fixers, reviewers, the reproducer and the solver (never judges or checkers), 2000 characters at most.
+
 ### 5.6 Memory
 
 [memory/](../src/drydock/memory/) keeps records in `runs/memory.db` (SQLite with full-text search).

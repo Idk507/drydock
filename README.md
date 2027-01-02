@@ -359,6 +359,19 @@ and collaborators on its pull requests, pull requests closed unmerged, and patch
 rejected, each with the skills its run loaded. It is kept in `improve/` under `DRYDOCK_RUNS_DIR`
 (set that to an absolute folder outside the target repository).
 
+**Learned skills.** `fix` (pipeline and `--mode solo`) loads a folder kept for the target
+repository, `improve/<name>-<hash>/learned/` under `DRYDOCK_RUNS_DIR` (`collect` prints the parent):
+
+```text
+learned/plugin.toml        name, version, description, fixer_skills, reviewer_skills, reproducer_skills
+learned/skills/<name>.md   a skill with its usual name/description header
+```
+
+The named skills are put into those agents' prompts, at most 2000 characters per agent, and traced
+as `skill_injected`. The folder can't add agents, tools, protected files or budgets, and the gates
+don't read it. With no folder nothing changes. It is never read from inside the target repository.
+Plugins can also name `fixer_skills` and `reviewer_skills`; those are listed for the agent to load.
+
 ### Measure
 
 These call your model many times, so start with one case.

@@ -7,13 +7,14 @@ output type.
 """
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from time import monotonic
 
 from drydock.core.agent import Agent, AgentSpec
 from drydock.core.caps import Caps
 from drydock.core.hooks import AgentStop, Hooks, default_hooks
+from drydock.core.learned import NO_LEARNED, Learned, digest, notes, roles_of
 from drydock.core.messages import AgentResult, FrozenModel
 from drydock.core.skills import Skill, builtin_skills, catalog, select, skill_tool
 from drydock.core.steering import steerable
@@ -36,6 +37,11 @@ class Spawner:
     # The user's notes so far (core/steering.py), for the agents that may hear them.
     guidance: Callable[[], Sequence[str]] | None = field(default=None, kw_only=True)
 
+    # The target repository's learned skills (core/learned.py), put into prompts.
+    learned: Learned = field(default=NO_LEARNED, kw_only=True)
+    # Plugins' guides for a kind of agent (`fixer`, `reviewer`), listed beside its own.
+    offered: Mapping[str, tuple[Skill, ...]] = field(default_factory=dict, kw_only=True)
+
     def __post_init__(self) -> None:
         if self.hooks is None:
             object.__setattr__(self, "hooks", default_hooks(self.tracer))
@@ -55,10 +61,20 @@ class Spawner:
         ledger = ledger or CostLedger(prices_of(self.client))
         if extra := self.extra_tools(spec.name):
             tools = tools.with_tools(*extra)
-        if spec.skills:  # names and descriptions now, a body only if the child asks
-            offered = select(spec.skills, self.skills)
-            tools = tools.with_tools(skill_tool(offered, self.tracer, spec.name))
-            prompt = f"{spec.system_prompt}\n\n{catalog(offered)}"
+        guides = {skill.name: skill for skill in select(spec.skills, self.skills)}
+        for role in roles_of(spec.name):
+            guides.update({skill.name: skill for skill in self.offered.get(role, ())})
+        if guides:  # names and descriptions now, a body only if the child asks
+            listed = tuple(guides.values())
+            tools = tools.with_tools(skill_tool(listed, self.tracer, spec.name))
+            prompt = f"{spec.system_prompt}\n\n{catalog(listed)}"
+            spec = spec.model_copy(update={"system_prompt": prompt})
+        if given := self.learned.for_agent(spec.name):  # already in the prompt, not on demand
+            for skill in given:
+                self.tracer.event(
+                    "skill_injected", agent=spec.name, skill=skill.name, digest=digest(skill)
+                )
+            prompt = f"{spec.system_prompt}\n\n{notes(given)}"
             spec = spec.model_copy(update={"system_prompt": prompt})
         tools = tools.with_hooks(self.hooks)
         heard = self.guidance if steerable(spec.name) else None
@@ -183,6 +199,8 @@ class MeteredSpawner(Spawner):
             skills=self.skills,
             caps=self.caps,
             extra_tools=self.extra_tools,
+            learned=self.learned,
+            offered=self.offered,
             max_usd=self.max_usd,
             max_seconds=self.max_seconds,
             max_tokens=self.max_tokens,
