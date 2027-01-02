@@ -14,7 +14,7 @@ from drydock.core.blackboard import Blackboard, RunState, Stage
 from drydock.core.messages import FrozenModel
 from drydock.core.programs import find_program
 from drydock.core.subagent import MeteredSpawner, Spawner
-from drydock.core.trace import new_run_id
+from drydock.core.trace import new_run_id, traced_run
 from drydock.eval.seeded_bugs import HIDDEN_TEST, SeededBug
 from drydock.integrations.tavily_client import TavilyClient
 from drydock.llm.client import LLMError
@@ -81,13 +81,14 @@ async def evaluate_case(
     board = History.open(runs_dir, new_run_id())
     assert isinstance(board, History)
     try:
-        sandbox = await create(repo)
-        try:
-            report = await fix_issue(
-                case.issue, sandbox, metered, board, hints=hints, web=web() if web else None
-            )
-        finally:
-            await sandbox.close()
+        with traced_run(metered.tracer, runs_dir / board.run_id, issue=case.name):
+            sandbox = await create(repo)
+            try:
+                report = await fix_issue(
+                    case.issue, sandbox, metered, board, hints=hints, web=web() if web else None
+                )
+            finally:
+                await sandbox.close()
     except (LLMError, SandboxError, OSError) as error:
         return CaseResult(
             name=case.name,

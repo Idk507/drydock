@@ -42,7 +42,7 @@ from drydock.config import ConfigError, Settings
 from drydock.core.hooks import default_hooks
 from drydock.core.programs import find_program
 from drydock.core.subagent import MeteredSpawner, Spawner
-from drydock.core.trace import Tracer, new_run_id, redact
+from drydock.core.trace import Tracer, new_run_id, redact, traced_run
 from drydock.eval.report import check_report_path, new_eval_run, save_report
 from drydock.eval.run import (
     GRACE_S,
@@ -329,30 +329,36 @@ async def evaluate_instance(
                 board = opened
                 repo = work / "base"
                 await checkout(clone, instance.base_commit, repo)
-                sandbox = await create(repo)
-                try:
-                    async with code_graph(
-                        repo, sandbox, enabled=graph, tracer=metered.tracer
-                    ) as code_tools:
-                        if mode == "solo":
-                            report = await solve_issue(
-                                instance.problem_statement,
-                                sandbox,
-                                metered,
-                                board,
-                                code_tools=code_tools,
-                            )
-                        else:
-                            report = await fix_issue(
-                                instance.problem_statement,
-                                sandbox,
-                                metered,
-                                board,
-                                hints=hints,
-                                code_tools=code_tools,
-                            )
-                finally:
-                    await sandbox.close()
+                with traced_run(
+                    metered.tracer,
+                    runs_dir / board.run_id,
+                    repo=instance.repo,
+                    issue=instance.instance_id,
+                ):
+                    sandbox = await create(repo)
+                    try:
+                        async with code_graph(
+                            repo, sandbox, enabled=graph, tracer=metered.tracer
+                        ) as code_tools:
+                            if mode == "solo":
+                                report = await solve_issue(
+                                    instance.problem_statement,
+                                    sandbox,
+                                    metered,
+                                    board,
+                                    code_tools=code_tools,
+                                )
+                            else:
+                                report = await fix_issue(
+                                    instance.problem_statement,
+                                    sandbox,
+                                    metered,
+                                    board,
+                                    hints=hints,
+                                    code_tools=code_tools,
+                                )
+                    finally:
+                        await sandbox.close()
                 stage, reason = report.stage, why_stopped(report)
                 diff = report.fix.diff if report.fix else None
             if diff is not None:

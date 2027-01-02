@@ -62,7 +62,7 @@ All run as `uv run drydock <command>`.
 | `eval`, `eval-review` | Built-in cases | Pass rates, optional HTML report |
 | `mcp-serve` | MCP calls over stdio | One tool, `fix_issue` |
 | `steer` | A run id and a note | The note is saved for a `fix --steerable` run |
-| `runs list`, `runs show <run id> [--json]` | `runs/` | Read-only: why a run ended, its agents, tokens, cost (`unpriced` when unknown), rejected patches, lost baselines, plan and steering. Takes no lock. The trace is streamed, and its text is stripped of escapes and redacted again |
+| `runs list`, `runs show <run id> [--json]` | `runs/` | Read-only: why a run ended, its agents, tokens, cost (`unpriced` when unknown), rejected patches, lost baselines, plan and steering. Takes no lock. The trace is streamed, and its text is stripped of escapes and redacted again. Eval, SWE-bench and issue-job commands trace many runs into one folder; each run's folder gets its own events too. Older such runs show `agents not recorded in this folder` |
 
 Useful `fix` flags: `--open-pr` (needs `--github` and `--issue`), `--mode solo`, `--resume <run id>`, `--web`, `--plugin <folder>`,
 `--approve-plan`, `--approve` and `--note` (with `--resume`), `--steerable`, `--mcp-config <file>`, `--no-memory`, `--max-usd`, `--max-minutes`, `--max-patch-files`, `--max-patch-lines`.

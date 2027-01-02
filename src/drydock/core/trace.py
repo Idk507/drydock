@@ -7,7 +7,9 @@ itself holds, passed in by value, and anything shaped like a common API key.
 
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -67,6 +69,12 @@ def new_run_id() -> str:
     return f"{datetime.now(UTC):%Y%m%d-%H%M%S}-{uuid4().hex[:6]}"
 
 
+# A second file for the events of the run in hand: a command that does many runs keeps one trace
+# of all of them, and each run's folder gets its own too. A context variable, so that runs side by
+# side don't write into each other's.
+_ALSO: ContextVar[Path | None] = ContextVar("drydock_also_trace", default=None)
+
+
 class Tracer:
     """Appends events to a JSONL file. With no path, events are dropped (tests, dry runs)."""
 
@@ -86,13 +94,15 @@ class Tracer:
         return cls(runs_dir / run_id / "trace.jsonl", secrets=secrets)
 
     def event(self, kind: str, **data: Any) -> None:
-        if self.path is None:
+        paths = dict.fromkeys(p for p in (self.path, _ALSO.get()) if p is not None)
+        if not paths:
             return
         record = {"ts": datetime.now(UTC).isoformat(), "kind": kind, **data}
         line = json.dumps(self.clean(record), ensure_ascii=False)
         # errors="replace": model text can hold lone surrogates, which strict UTF-8 refuses.
-        with self.path.open("a", encoding="utf-8", errors="replace") as handle:
-            handle.write(line + "\n")
+        for path in paths:
+            with path.open("a", encoding="utf-8", errors="replace") as handle:
+                handle.write(line + "\n")
 
     def clean(self, value: Any) -> Any:
         """JSON-ready copy of `value` with every string redacted."""
@@ -107,6 +117,29 @@ class Tracer:
         if value is None or isinstance(value, bool | int | float):
             return value
         return redact(str(value), self._secrets)
+
+
+@contextmanager
+def also_to(path: Path) -> Iterator[None]:
+    """Every event of this context is written to `path` as well. Its folder must exist."""
+    token = _ALSO.set(path)
+    try:
+        yield
+    finally:
+        _ALSO.reset(token)
+
+
+@contextmanager
+def traced_run(tracer: Tracer, folder: Path, **start: Any) -> Iterator[None]:
+    """One run of several that share `tracer`: `folder`, which must exist, gets its events."""
+    with also_to(folder / "trace.jsonl"):
+        tracer.event("run_start", run=folder.name, **start)
+        try:
+            yield
+        except BaseException as error:  # a time limit cancels: that is how the run ended too
+            # Only the kind: its text may quote code or output.
+            tracer.event("run_failed", error=type(error).__name__)
+            raise
 
 
 def read_trace(path: Path) -> list[dict[str, Any]]:

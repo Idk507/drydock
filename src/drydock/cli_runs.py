@@ -69,7 +69,7 @@ class RunView(BaseModel):
     repo: str = ""
     agents: list[AgentRow] = []
     agents_omitted: int = 0
-    totals: Totals = Totals()
+    totals: Totals | None = None  # None: this folder has none of the run's agents
     rejected: list[Rejection] = []  # patches a fixer was told to redo
     attempts: list[Rejection] = []  # the final patches that were not accepted
     lost_baselines: list[str] = []
@@ -89,9 +89,9 @@ def load_run(runs_dir: Path, run_id: str, secrets: tuple[str, ...]) -> RunView |
     folder = _folder(runs_dir, run_id)
     if folder is None:
         return None
-    trace, state = _file(folder, "trace.jsonl"), _file(folder, "state.json")
-    if trace is None and state is None:
+    if not _is_run(folder):
         return None
+    trace, state = _file(folder, "trace.jsonl"), _file(folder, "state.json")
     reader = _Reader(run_id, secrets)
     if trace is not None:
         try:
@@ -121,6 +121,13 @@ def _file(folder: Path, name: str) -> Path | None:
         return path if path.is_file() and path.resolve().parent == folder else None
     except OSError:
         return None
+
+
+def _is_run(folder: Path) -> bool:
+    """It has a trace or a run's state. Not so the steward's folder, whose state is its own."""
+    return _file(folder, "trace.jsonl") is not None or "stage" in _state(
+        _file(folder, "state.json")
+    )
 
 
 def _lines(path: Path) -> Iterator[bytes | None]:
@@ -202,6 +209,7 @@ class _Reader:
         self.last: datetime | None = None
         self.costs = 0
         self.started = 0
+        self.runs: dict[str, None] = {}  # those a shared trace says it holds, in order
 
     def clean(self, value: object, limit: int = MAX_TEXT) -> str:
         """One printable line, without secrets. Redacted after the escapes are gone, so that
@@ -252,6 +260,8 @@ class _Reader:
         elif kind == "stage":
             self.last_stage = self.clean(found.get("stage"), 40)
         elif kind == "run_start":
+            if (run := self.clean(found.get("run"), 100)) and len(self.runs) < MAX_ITEMS:
+                self.runs[run] = None
             # A resume: what ended the run before no longer does.
             self.end_stage = self.end_reason = self.stopped = ""
             self.view.attempts = []
@@ -310,14 +320,14 @@ class _Reader:
 
     def finish(self, state: Mapping[str, Any], folder: Path) -> RunView:
         view, totals = self.view, self.totals
-        totals.unpriced = totals.unpriced or not self.costs  # nothing recorded is not free
+        totals.unpriced = totals.unpriced or (not self.costs and self.started > 0)
         totals.cost = (
             "unpriced"
             if totals.unpriced and not totals.cost_usd
             else cost_text(totals.cost_usd, totals.unpriced)
         )
         totals.seconds = _between(self.first, self.last)
-        view.totals = totals
+        view.totals = totals if self.costs or self.started else None
         view.rejected, view.lost_baselines = list(self.rejected), list(self.lost)
 
         entries = _map(state.get("entries"))
@@ -332,7 +342,13 @@ class _Reader:
         view.issue = view.issue or self.clean(_map(entries.get("triage")).get("summary"), 500)
         view.repo = view.repo or self.clean(_map(entries.get("request")).get("repo"), 500)
 
-        if view.plan == "rejected":
+        others = [run for run in self.runs if run != view.run_id]
+        if others and not state:  # an eval's or a job's trace: no one run's stage or reason
+            view.stage = "shared"
+            view.reason = f"a trace shared by the runs {', '.join(others)}; show each of them"
+            view.issue = view.repo = ""
+            view.attempts = []
+        elif view.plan == "rejected":
             view.reason = "you rejected the plan"
         elif view.stage == "NO_VALID_FIX" and self.end_stage == "VERIFIED":
             view.reason = "the review found something important in the verified fix"
@@ -372,8 +388,7 @@ def list_runs(
             (
                 path.name
                 for path in (runs_dir.iterdir() if runs_dir.is_dir() else ())
-                if (folder := _folder(runs_dir, path.name)) is not None
-                and (_file(folder, "trace.jsonl") or _file(folder, "state.json"))
+                if (folder := _folder(runs_dir, path.name)) is not None and _is_run(folder)
             ),
             reverse=True,
         )
@@ -383,7 +398,8 @@ def list_runs(
         typer.echo("No runs yet.")
     for name in names[:limit]:
         if view := load_run(runs_dir, name, secrets):
-            line = f"{name}  {view.stage:12}  {view.totals.cost}  {view.issue[:60]}"
+            cost = view.totals.cost if view.totals else "not recorded"
+            line = f"{name}  {view.stage:12}  {cost}  {view.issue[:60]}"
             typer.echo(f"{line.rstrip()}  {view.reason[:100]}".rstrip())
     if len(names) > limit:
         typer.echo(f"({len(names) - limit} more; see --limit)")
@@ -429,12 +445,14 @@ def _text(view: RunView) -> str:
             lines += ["", title, *(f"  {r.who}: {r.reason[:600]}" for r in found)]
     if view.lost_baselines:
         lines += ["", "lost baseline runs", *(f"  {why[:600]}" for why in view.lost_baselines)]
-    total = view.totals
-    lines += [
-        "",
-        f"total: {total.input_tokens} in, {total.output_tokens} out, {total.cache_tokens} "
-        f"cached, cost {total.cost}, {_duration(total.seconds)}",
-    ]
+    if total := view.totals:
+        lines += [
+            "",
+            f"total: {total.input_tokens} in, {total.output_tokens} out, {total.cache_tokens} "
+            f"cached, cost {total.cost}, {_duration(total.seconds)}",
+        ]
+    else:
+        lines += ["", "agents not recorded in this folder"]
     if view.skipped_lines:
         lines.append(f"({view.skipped_lines} unreadable trace lines skipped)")
     return "\n".join(lines)
