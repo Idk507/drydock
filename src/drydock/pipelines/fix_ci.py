@@ -62,6 +62,8 @@ async def fix_ci(
             f"the sandbox image lacks modules the tests import: {', '.join(absent[:10])}. "
             "Build one with `drydock sandbox-image` and pass it as --image"
         )
+        if runner.name == "node":  # `sandbox-image` installs Python packages only
+            why = why.split(". ")[0] + ". Install them in your own image: see docs/JAVASCRIPT.md"
         return CiReport(outcome="MISSING_DEPENDENCIES", reason=why)
     # A file that can't be imported is as red as a failing test.
     red_first, red_second = {*first.failed, *first.broken}, {*second.failed, *second.broken}

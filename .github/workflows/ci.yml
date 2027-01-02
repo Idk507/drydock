@@ -37,6 +37,11 @@ jobs:
           version: "0.11.32"
           python-version: "3.12"
 
+      # The node runner's tests skip on a Node it doesn't support; a test fails CI if they would.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
       # --locked fails if uv.lock is out of date with pyproject.toml.
       - name: Install dependencies
         run: uv sync --locked

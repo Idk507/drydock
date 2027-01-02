@@ -638,7 +638,7 @@ are unsupported (django, sympy, pytest), and the grading script is not the offic
 
 | Area | Limit |
 |---|---|
-| Languages | Python only for proof and verification. The JS plugin reproduces through a pytest file that runs node |
+| Languages | Proof and verification: Python, and JavaScript/TypeScript whose `test` script is exactly `node --test` ([JAVASCRIPT.md](JAVASCRIPT.md)). No Jest or Vitest. The JS plugin reproduces through a pytest file that runs node |
 | Reproduction test | Must be a new file under a top-level `tests/` folder |
 | Forgery checks | Tests and code share a process. A determined patch could still lie. Read the diff |
 | Source change | `verify` rejects a patch of only tests and documents, so a documentation-only feature request is never `VERIFIED`. Any other file counts, whether or not the program uses it. Documents are: README, CHANGELOG, LICENSE and the like; non-Python files under `docs/`; Markdown and reStructuredText outside `src/`, `templates/`, `prompts/` and `skills/` |
@@ -676,6 +676,7 @@ According to the [progress log](ROADMAP.md), these have only fake-model or fake-
 - `drydock ask`/`fix` with a real MCP server (`--mcp-config`), and `mcp-serve` from a real MCP host beyond a stdio client.
 - `review` fetching a PR head from real GitHub (token auth unverified).
 - The JavaScript sandbox image and Jest itself.
+- Node projects: no Docker run and no live model run.
 - The GitHub Actions example workflow.
 - Direct OpenShell use on Linux (only via WSL2).
 

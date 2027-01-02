@@ -16,6 +16,7 @@ from drydock.codegraph.resolve import is_test_path
 from drydock.core.caps import Caps
 from drydock.core.messages import FrozenModel
 from drydock.pipelines.forgery import make_controls, suspicious_lines
+from drydock.pipelines.node_proof import UNSUPPORTED_NODE
 from drydock.pipelines.proof import SuiteResult, new_tag_file, parse_results, without_marks
 from drydock.pipelines.runners import PYTEST, TestRunner, get_runner
 from drydock.pipelines.tidy import lint_output, tidy
@@ -28,6 +29,7 @@ NOT_A_FIX = (
     "only tests or documentation were changed: a fix must change the code, data or settings "
     "that the program uses"
 )
+_OFF_LIMITS = "it changes tests or the test runner configuration"
 _DOC_SUFFIXES = (".md", ".markdown", ".rst", ".adoc")
 _DOC_NAMES = frozenset({"readme", "changelog", "license", "authors", "contributing", "notice"})
 # Markdown in these folders is usually read by the program: a prompt or a page template.
@@ -95,6 +97,8 @@ async def _run_suite(
         tag_file = new_tag_file()
         await copy.write_text(tag_file, nonce)
         result = await copy.exec(runner.suite_command(tag_file, *paths))
+        if runner.name == "node" and result.exit_code == UNSUPPORTED_NODE:
+            raise SandboxError(result.stderr.strip())  # say why, not "no results"
         found = None if result.timed_out else parse_results(result.stdout, nonce)
         return found, result
     finally:
@@ -203,6 +207,8 @@ async def verify(
     changed = [path for path, text in changes.items() if files_before.get(path) != text]
     if all(map(is_test_or_document, changed)):
         return attempt(NOT_A_FIX)
+    if forbidden := sorted(filter(runner.off_limits, changed)):
+        return attempt(f"{_OFF_LIMITS}: {forbidden[0]}")
     if failing_lint:
         return attempt(f"ruff check fails on {', '.join(failing_lint)}", lint=failing_lint)
     if set(changes) & {path.split("::")[0] for path in paths}:
@@ -307,6 +313,8 @@ async def still_passes(
 ) -> str:
     """Why `changes` on `base` are not safe to push, or "". For work with no failing test of its
     own: every test in `required` must pass, and nothing outside `broken_before` may fail."""
+    if forbidden := sorted(filter(runner.off_limits, changes)):
+        return f"{_OFF_LIMITS}: {forbidden[0]}"
     if not required:
         return "no test passes on the unchanged code, so the change can't be checked"
 

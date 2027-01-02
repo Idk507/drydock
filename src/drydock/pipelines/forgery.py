@@ -4,7 +4,8 @@ The tests run in the same process that reports them, so code under test can lie.
 process can be made unforgeable, so these checks make a lie show:
 
 * A **canary**: a test with a random name that always fails. Any report that shows it passing,
-  or leaves it out, was not written by pytest.
+  or leaves it out, was not written by pytest. For node, whose files run apart, it is added
+  to a copy of the reproduction so that it shares a process with the code under test.
 * **Copies** of the reproduction test under random names. A fix has to pass those too, so a patch
   that hard-codes the test's name is caught. A copy is used only if it fails on the unfixed code,
   as the original does.
@@ -71,18 +72,16 @@ async def make_controls(
     runner: TestRunner = PYTEST,
 ) -> Controls:
     tag = uuid4().hex[:10]
-    first = dirname(paths[0].split("::")[0]) if paths else ""
-    canary_path, source, name = runner.canary(first, tag)
-    canary_id = f"{canary_path}::{name}"
-    files = {canary_path: source}
+    originals = sorted({p.split("::")[0] for p in paths})
+    first = originals[0] if originals else ""
     copies: dict[str, str] = {}
     expected: set[str] = set()
-    for number, original in enumerate(sorted({p.split("::")[0] for p in paths})):
+    for number, original in enumerate(originals):
         try:
             source = (await base.read_bytes(original)).decode("utf-8")
         except (SandboxError, UnicodeDecodeError):
             continue
-        copy = join(dirname(original), f"test_drydock_copy_{tag}_{number}.py")
+        copy = join(dirname(original), runner.copy_name(original, tag, number))
         copies[copy] = source
         for test in failing:
             module, _, rest = test.partition("::")
@@ -90,6 +89,12 @@ async def make_controls(
                 expected.add(f"{copy}::{rest}")
     # On the unfixed code every copy must fail, as the original does, or it proves nothing.
     check = await run(copies, *copies) if copies else None
-    if check is None or not expected or not expected <= set(check.failed):
-        return Controls(canary_path, canary_id, files)
-    return Controls(canary_path, canary_id, {**files, **copies}, tuple(copies), frozenset(expected))
+    usable = check is not None and bool(expected) and expected <= set(check.failed)
+    # A canary holding the tests is only sound where the copies are: all of them must then pass.
+    held = next(iter(copies.values())) if usable else ""  # of `first`: both are sorted
+    canary_path, source, name = runner.canary(dirname(first), tag, first, held)
+    canary_id = f"{canary_path}::{name}"
+    if not usable:
+        return Controls(canary_path, canary_id, {canary_path: source})
+    files = {canary_path: source, **copies}
+    return Controls(canary_path, canary_id, files, tuple(copies), frozenset(expected))

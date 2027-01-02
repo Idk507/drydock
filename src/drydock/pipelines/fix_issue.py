@@ -230,7 +230,7 @@ async def fix_issue(
         # can't prove that the test fails on unchanged code.
         base = await sandbox.snapshot()
         written: dict[str, str] = {}
-        writer = write_test_tool(sandbox, existing, written)
+        writer = write_test_tool(sandbox, existing, written, runner.name)
         # A plugin's guides first: models tend to load the first one that looks close.
         spec = reproducer_spec(runner.name, feature=feature)
         skills = tuple(dict.fromkeys((*plugins.reproducer_skills, *spec.skills)))
